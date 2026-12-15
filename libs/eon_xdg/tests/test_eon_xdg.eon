@@ -1,0 +1,899 @@
+module eon_xdg_tests.main;
+
+import core.col;
+import std.rt;
+import std.fs;
+import std.process;
+import eon_xdg.lib as xdg;
+import eon_xdg.base_dirs as bd;
+import eon_xdg.desktop as dsk;
+import eon_xdg.mime as mime;
+import eon_xdg.mimeapps as ma;
+import eon_xdg.trash as tr;
+import eon_xdg.icon_theme as ic;
+import eon_xdg.thumbnail as th;
+
+// ============================================================================
+// Comprehensive Unit & Security Test Suite for `libs/eon_xdg`
+// Verified under `--release --audit-tcb` and `--sanitize` (0 leaks!).
+// ============================================================================
+
+fn fail(msg: *str) -> i32 {
+    rt.eprint_str("FAIL: ");
+    rt.eprint_str(msg);
+    rt.eprint_nl();
+    return 1_i32;
+}
+
+fn eq_str(b: *[u8], expected: *str) -> bool {
+    return xdg.bytes_eq(b, expected.as_bytes());
+}
+
+fn write_file_bytes(fs_cap: *FsCap, path: *[u8], data: *[u8]) -> bool {
+    var f = fs.File.create_write_bytes(fs_cap, path) catch { return false; };
+    var ok = true;
+    f.write_all(data) catch { ok = false; };
+    f.close();
+    return ok;
+}
+
+fn make_temp_root(fs_cap: *FsCap, alloc: *mut AllocCap) -> col.DynBuf[u8] ! xdg.XdgError {
+    var root = try xdg.dbuf(alloc, 64_usize);
+    errdefer root.destroy(alloc);
+    try xdg.push_s(alloc, &mut root, "/tmp/eon_xdg_test_".as_bytes());
+    let pid_u = process.getpid().widen.[i64]().bitcast.[u64]();
+    try xdg.push_u64_dec(alloc, &mut root, pid_u);
+    try xdg.push_b(alloc, &mut root, b'_');
+    try xdg.push_u64_dec(alloc, &mut root, process.getrandom_u64() & 0xFFFFFF_u64);
+    fs.create_dir_mode_bytes(fs_cap, root.as_slice(), 0x1C0_u32) catch |e| {
+        try xdg.raise_io_err(e);
+        return .IoFailure;
+    };
+    return root;
+}
+
+// ============================================================================
+// 1. Base Dirs & `user-dirs.dirs`
+// ============================================================================
+
+fn test_base_dirs(fs_cap: *FsCap, alloc: *mut AllocCap, tmp_root: *[u8]) -> i32 {
+    // Valid overrides + relative override fallback + trailing slash trim + colon splitting
+    let dirs = bd.BaseDirs.from_overrides(
+        alloc,
+        "/home/alice/".as_bytes(),
+        "/custom/cfg/".as_bytes(),
+        "relative/ignored".as_bytes(),
+        "".as_bytes(),
+        "/var/state".as_bytes(),
+        "/run/user/1000/".as_bytes(),
+        "rel_dir:/opt/share/:/usr/share".as_bytes(),
+        "bad_rel".as_bytes(),
+    ) catch { return fail("BaseDirs.from_overrides failed"); };
+    defer dirs.destroy(alloc);
+
+    if !eq_str(dirs.home.as_slice(), "/home/alice") { return fail("home trim mismatch"); }
+    if !eq_str(dirs.config_home.as_slice(), "/custom/cfg") { return fail("config_home mismatch"); }
+    if !eq_str(dirs.data_home.as_slice(), "/home/alice/.local/share") { return fail("data_home fallback mismatch"); }
+    if !eq_str(dirs.cache_home.as_slice(), "/home/alice/.cache") { return fail("cache_home fallback mismatch"); }
+    if !eq_str(dirs.state_home.as_slice(), "/var/state") { return fail("state_home mismatch"); }
+    if !eq_str(dirs.runtime_dir.as_slice(), "/run/user/1000") { return fail("runtime_dir mismatch"); }
+
+    // Check data_dirs NUL segments: "/opt/share", "/usr/share"
+    var cur: usize = 0_usize;
+    let d1 = xdg.next_nul_span(dirs.data_dirs.as_slice(), &mut cur) orelse return fail("missing data_dir[0]");
+    if !eq_str(xdg.slice_span(dirs.data_dirs.as_slice(), d1), "/opt/share") { return fail("data_dir[0] mismatch"); }
+    let d2 = xdg.next_nul_span(dirs.data_dirs.as_slice(), &mut cur) orelse return fail("missing data_dir[1]");
+    if !eq_str(xdg.slice_span(dirs.data_dirs.as_slice(), d2), "/usr/share") { return fail("data_dir[1] mismatch"); }
+    if let _ = xdg.next_nul_span(dirs.data_dirs.as_slice(), &mut cur) { return fail("extra data_dir"); }
+
+    // config_dirs fell back to /etc/xdg
+    var ccur: usize = 0_usize;
+    let c1 = xdg.next_nul_span(dirs.config_dirs.as_slice(), &mut ccur) orelse return fail("missing config_dir[0]");
+    if !eq_str(xdg.slice_span(dirs.config_dirs.as_slice(), c1), "/etc/xdg") { return fail("config_dir fallback mismatch"); }
+
+    // Live env smoke check
+    let live = bd.BaseDirs.from_env(alloc) catch { return fail("BaseDirs.from_env failed"); };
+    let live_ok = live.home.len() > 0_usize && live.config_home.len() > 0_usize && live.cache_home.len() > 0_usize;
+    live.destroy(alloc);
+    if !live_ok { return fail("BaseDirs.from_env returned empty paths"); }
+
+    // user-dirs.dirs parser
+    let ud_txt = "# Comment line\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOCUMENTS_DIR=\"$HOME/My \\\"Docs\\\"\"\nXDG_DOWNLOAD_DIR=\"${HOME}/Downloads/\"\nXDG_MUSIC_DIR=\"/mnt/media/Music\"\nXDG_PICTURES_DIR=\"relative/bad\"\nXDG_VIDEOS_DIR=\"$HOME/Videos\"\nXDG_TEMPLATES_DIR=\"$HOME/\"\n".as_bytes();
+    var ud = bd.UserDirs.parse_bytes(alloc, ud_txt, "/home/alice".as_bytes()) catch { return fail("UserDirs.parse_bytes failed"); };
+    defer ud.destroy(alloc);
+
+    if !eq_str(ud.desktop.as_slice(), "/home/alice/Desktop") { return fail("ud.desktop mismatch"); }
+    if !eq_str(ud.documents.as_slice(), "/home/alice/My \"Docs\"") { return fail("ud.documents escape mismatch"); }
+    if !eq_str(ud.downloads.as_slice(), "/home/alice/Downloads") { return fail("ud.downloads mismatch"); }
+    if !eq_str(ud.music.as_slice(), "/mnt/media/Music") { return fail("ud.music mismatch"); }
+    if ud.pictures.len() != 0_usize { return fail("relative ud.pictures should be ignored"); }
+    if !eq_str(ud.videos.as_slice(), "/home/alice/Videos") { return fail("ud.videos mismatch"); }
+    if ud.templates.len() != 0_usize { return fail("disabled $HOME/ ud.templates should be empty"); }
+
+    ud.apply_defaults(alloc, "/home/alice".as_bytes()) catch { return fail("apply_defaults failed"); };
+    if !eq_str(ud.pictures.as_slice(), "/home/alice/Pictures") { return fail("apply_defaults pictures failed"); }
+
+    // File load test in temp dir
+    var ud_file = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); };
+    defer ud_file.destroy(alloc);
+    xdg.join_path(alloc, tmp_root, "user-dirs.dirs".as_bytes(), &mut ud_file) catch { return fail("join"); };
+    if !write_file_bytes(fs_cap, ud_file.as_slice(), "XDG_DOWNLOAD_DIR=\"$HOME/DL\"\n".as_bytes()) { return fail("write user-dirs"); }
+    let loaded = bd.UserDirs.load(fs_cap, alloc, tmp_root, "/home/bob".as_bytes()) catch { return fail("UserDirs.load failed"); };
+    let loaded_ok = eq_str(loaded.downloads.as_slice(), "/home/bob/DL");
+    loaded.destroy(alloc);
+    _ = fs.remove_file_bytes(fs_cap, ud_file.as_slice()) catch {};
+    if !loaded_ok { return fail("UserDirs.load value mismatch"); }
+    return 0_i32;
+}
+
+// ============================================================================
+// 2. `.desktop` v1.5 Parser & Shell-Free `expand_exec_argv` Security Suite
+// ============================================================================
+
+fn test_desktop_and_exec_security(alloc: *mut AllocCap) -> i32 {
+    let desktop_src = "# Sample Desktop Entry\n[Desktop Entry]\nType=Application\nName=Rix Viewer\nGenericName=Image\\sViewer\nIcon=rix-viewer\nTryExec=/usr/bin/rix-view\nExec=/usr/bin/rix-view --title \"Hi \\\\$USER \\\\\"World\\\\\" \\\\\\\\path \\\\`id\\\\`\" %i --name=%c --src=%k --pct=100%% %d %f\nMimeType=image/png;image/jpeg;application/pdf;\nTerminal=false\nNoDisplay=false\nHidden=false\n\n[Desktop Action NewWindow]\nName=New Window\nExec=/usr/bin/rix-view --new\n".as_bytes();
+
+    let entry = dsk.DesktopEntry.parse(
+        alloc,
+        "org.rixde.viewer.desktop".as_bytes(),
+        "/usr/share/applications/org.rixde.viewer.desktop".as_bytes(),
+        desktop_src,
+    ) catch { return fail("DesktopEntry.parse failed"); };
+    defer entry.destroy(alloc);
+
+    if !eq_str(entry.name.as_slice(), "Rix Viewer") { return fail("entry.name mismatch"); }
+    if !eq_str(entry.generic_name.as_slice(), "Image Viewer") { return fail("entry.generic_name unescape mismatch"); }
+    if !eq_str(entry.icon_name.as_slice(), "rix-viewer") { return fail("entry.icon_name mismatch"); }
+    if !eq_str(entry.try_exec.as_slice(), "/usr/bin/rix-view") { return fail("entry.try_exec mismatch"); }
+    if entry.needs_terminal || entry.no_display || entry.hidden || !entry.is_visible() { return fail("entry flags mismatch"); }
+    if !entry.supports_mime("image/png".as_bytes()) || !entry.supports_mime("IMAGE/JPEG".as_bytes()) { return fail("supports_mime true failed"); }
+    if entry.supports_mime("video/mp4".as_bytes()) { return fail("supports_mime false failed"); }
+
+    // Shell-injection test 1: `$(rm -rf ~).pdf` via `%f` stays a single literal argv token!
+    let evil1 = "/tmp/$(rm -rf ~).pdf".as_bytes();
+    let argv1 = dsk.expand_exec_argv_single(alloc, &entry, evil1) catch { return fail("expand_exec_argv 1 failed"); };
+    defer xdg.destroy_string_list(argv1, alloc);
+
+    if argv1.len() != 9_usize { return fail("argv1 count mismatch"); }
+    let a0 = argv1.get(0_usize) orelse return fail("a0");
+    let a1 = argv1.get(1_usize) orelse return fail("a1");
+    let a2 = argv1.get(2_usize) orelse return fail("a2");
+    let a3 = argv1.get(3_usize) orelse return fail("a3");
+    let a4 = argv1.get(4_usize) orelse return fail("a4");
+    let a5 = argv1.get(5_usize) orelse return fail("a5");
+    let a6 = argv1.get(6_usize) orelse return fail("a6");
+    let a7 = argv1.get(7_usize) orelse return fail("a7");
+    let a8 = argv1.get(8_usize) orelse return fail("a8");
+
+    if !eq_str(a0.as_slice(), "/usr/bin/rix-view") { return fail("a0 mismatch"); }
+    if !eq_str(a1.as_slice(), "--title") { return fail("a1 mismatch"); }
+    if !eq_str(a2.as_slice(), "Hi $USER \"World\" \\path `id`") { return fail("a2 Desktop Entry quote unescape mismatch"); }
+    if !eq_str(a3.as_slice(), "--icon") { return fail("a3 %i --icon mismatch"); }
+    if !eq_str(a4.as_slice(), "rix-viewer") { return fail("a4 %i value mismatch"); }
+    if !eq_str(a5.as_slice(), "--name=Rix Viewer") { return fail("a5 %c mismatch"); }
+    if !eq_str(a6.as_slice(), "--src=/usr/share/applications/org.rixde.viewer.desktop") { return fail("a6 %k mismatch"); }
+    if !eq_str(a7.as_slice(), "--pct=100%") { return fail("a7 %% mismatch"); }
+    if !eq_str(a8.as_slice(), "/tmp/$(rm -rf ~).pdf") { return fail("a8 shell injection filename mutated!"); }
+
+    // Shell-injection test 2: multi-file `%F` with backticks, semicolons, newlines, quotes
+    let entry_multi = dsk.DesktopEntry.parse(
+        alloc, "multi.desktop".as_bytes(), "".as_bytes(),
+        "[Desktop Entry]\nType=Application\nName=Ed\nExec=/usr/bin/ed %F\n".as_bytes(),
+    ) catch { return fail("multi parse failed"); };
+    defer entry_multi.destroy(alloc);
+
+    var tlist2 = LinearBuf.[col.DynBuf[u8]].init(alloc, 4_usize) catch { return fail("oom"); };
+    defer xdg.destroy_string_list(tlist2, alloc);
+    var tb1 = xdg.dbuf(alloc, 32_usize) catch { return fail("oom"); };
+    xdg.push_s(alloc, &mut tb1, "/tmp/`whoami`.txt".as_bytes()) catch { tb1.destroy(alloc); return fail("oom"); };
+    xdg.push_string_list(alloc, &mut tlist2, tb1) catch { return fail("oom"); };
+    var tb2 = xdg.dbuf(alloc, 32_usize) catch { return fail("oom"); };
+    xdg.push_s(alloc, &mut tb2, "/tmp/a;b&c\nd 'q' \"z\"".as_bytes()) catch { tb2.destroy(alloc); return fail("oom"); };
+    xdg.push_string_list(alloc, &mut tlist2, tb2) catch { return fail("oom"); };
+
+    let argv2 = dsk.expand_exec_argv(alloc, &entry_multi, tlist2.as_slice()) catch { return fail("expand %F failed"); };
+    defer xdg.destroy_string_list(argv2, alloc);
+    if argv2.len() != 3_usize { return fail("argv2 %F len mismatch"); }
+    let m1 = argv2.get(1_usize) orelse return fail("m1");
+    let m2 = argv2.get(2_usize) orelse return fail("m2");
+    if !eq_str(m1.as_slice(), "/tmp/`whoami`.txt") { return fail("backtick token corrupted"); }
+    if !eq_str(m2.as_slice(), "/tmp/a;b&c\nd 'q' \"z\"") { return fail("metachar/newline token corrupted"); }
+
+    // Test `%u` and `%U` URI encoding
+    let entry_u = dsk.DesktopEntry.parse(
+        alloc, "u.desktop".as_bytes(), "".as_bytes(),
+        "[Desktop Entry]\nType=Application\nName=Br\nExec=browser %U\n".as_bytes(),
+    ) catch { return fail("u parse failed"); };
+    defer entry_u.destroy(alloc);
+    let u_packed = "/tmp/test file.pnghttps://rixde.org/docs".as_bytes();
+    let u_spans: [2]xdg.ByteSpan = [
+        xdg.ByteSpan.{ start: 0_usize, end: 18_usize },
+        xdg.ByteSpan.{ start: 18_usize, end: 40_usize },
+    ];
+    let argv_u = dsk.expand_exec_argv_spans(alloc, &entry_u, u_packed, &u_spans) catch { return fail("expand %U failed"); };
+    defer xdg.destroy_string_list(argv_u, alloc);
+    if argv_u.len() != 3_usize { return fail("argv_u len mismatch"); }
+    let u1 = argv_u.get(1_usize) orelse return fail("u1");
+    let u2 = argv_u.get(2_usize) orelse return fail("u2");
+    if !eq_str(u1.as_slice(), "file:///tmp/test%20file.png") { return fail("%U file URI mismatch"); }
+    if !eq_str(u2.as_slice(), "https://rixde.org/docs") { return fail("%U https URI mismatch"); }
+
+    // Standalone `%f` with 0 targets omits the argument cleanly (no empty "" token)
+    let argv_empty = dsk.expand_exec_argv_single(alloc, &entry_multi, "".as_bytes()) catch { return fail("expand 0 targets failed"); };
+    defer xdg.destroy_string_list(argv_empty, alloc);
+    if argv_empty.len() != 1_usize { return fail("0 targets %F must yield only executable"); }
+    let e0 = argv_empty.get(0_usize) orelse return fail("e0");
+    if !eq_str(e0.as_slice(), "/usr/bin/ed") { return fail("e0 mismatch"); }
+
+    // Quoted field-code expansion (`"%f"`, `"%u"`, `"%F"`, `"%U"`) stays 100% shell-free!
+    let entry_q = dsk.DesktopEntry.parse(
+        alloc, "quoted.desktop".as_bytes(), "".as_bytes(),
+        "[Desktop Entry]\nType=Application\nName=Q\nExec=/usr/bin/qapp --open=\"%f\" \"%u\" \"%F\" \"%U\"\n".as_bytes(),
+    ) catch { return fail("quoted parse failed"); };
+    defer entry_q.destroy(alloc);
+    let q_packed = "/tmp/$(id) a.pdf/tmp/b c.txt".as_bytes();
+    let q_spans: [2]xdg.ByteSpan = [
+        xdg.ByteSpan.{ start: 0_usize, end: 16_usize },
+        xdg.ByteSpan.{ start: 16_usize, end: 28_usize },
+    ];
+    let argv_q = dsk.expand_exec_argv_spans(alloc, &entry_q, q_packed, &q_spans) catch { return fail("expand quoted %f/%F/%u/%U failed"); };
+    defer xdg.destroy_string_list(argv_q, alloc);
+    if argv_q.len() != 7_usize { return fail("argv_q len mismatch"); }
+    let qa1 = argv_q.get(1_usize) orelse return fail("qa1");
+    let qa2 = argv_q.get(2_usize) orelse return fail("qa2");
+    let qa3 = argv_q.get(3_usize) orelse return fail("qa3");
+    let qa4 = argv_q.get(4_usize) orelse return fail("qa4");
+    let qa5 = argv_q.get(5_usize) orelse return fail("qa5");
+    let qa6 = argv_q.get(6_usize) orelse return fail("qa6");
+    if !eq_str(qa1.as_slice(), "--open=/tmp/$(id) a.pdf") { return fail("quoted %f mismatch"); }
+    if !eq_str(qa2.as_slice(), "file:///tmp/%24%28id%29%20a.pdf") { return fail("quoted %u mismatch"); }
+    if !eq_str(qa3.as_slice(), "/tmp/$(id) a.pdf") { return fail("quoted %F[0] mismatch"); }
+    if !eq_str(qa4.as_slice(), "/tmp/b c.txt") { return fail("quoted %F[1] mismatch"); }
+    if !eq_str(qa5.as_slice(), "file:///tmp/%24%28id%29%20a.pdf") { return fail("quoted %U[0] mismatch"); }
+    if !eq_str(qa6.as_slice(), "file:///tmp/b%20c.txt") { return fail("quoted %U[1] mismatch"); }
+
+    // Negative security checks: unterminated quote & NUL byte rejection
+    let bad_q = dsk.DesktopEntry.parse(
+        alloc, "bad.desktop".as_bytes(), "".as_bytes(),
+        "[Desktop Entry]\nType=Application\nExec=app \"unterminated\n".as_bytes(),
+    ) catch { return fail("bad_q parse"); };
+    defer bad_q.destroy(alloc);
+    var caught_bad_q = false;
+    let r_bad_q = dsk.expand_exec_argv_single(alloc, &bad_q, "".as_bytes()) catch {
+        caught_bad_q = true;
+        let eb = LinearBuf.[col.DynBuf[u8]].init(alloc, 1_usize) catch { return fail("oom"); };
+        eb
+    };
+    xdg.destroy_string_list(r_bad_q, alloc);
+    if !caught_bad_q { return fail("unterminated quote should fail"); }
+
+    let nul_bytes: [4]u8 = [b'/', b'a', 0_u8, b'b'];
+    var caught_nul = false;
+    let r_nul = dsk.expand_exec_argv_single(alloc, &entry_multi, &nul_bytes) catch |e| {
+        match e { .SecurityViolation => { caught_nul = true; } _ => {} }
+        let eb = LinearBuf.[col.DynBuf[u8]].init(alloc, 1_usize) catch { return fail("oom"); };
+        eb
+    };
+    xdg.destroy_string_list(r_nul, alloc);
+    if !caught_nul { return fail("NUL target path must trigger SecurityViolation"); }
+
+    return 0_i32;
+}
+
+// ============================================================================
+// 3. Shared MIME Detector (Magic-First, Glob, Aliases, Subclasses, Wildcards)
+// ============================================================================
+
+fn test_mime(fs_cap: *FsCap, alloc: *mut AllocCap) -> i32 {
+    var db = mime.MimeDb.init(alloc) catch { return fail("MimeDb.init failed"); };
+    defer db.destroy(alloc);
+
+    // Magic-first overrides lying filename
+    let png_head: [12]u8 = [0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8, 0_u8, 0_u8, 0_u8, 13_u8];
+    if !eq_str(db.detect_name("lying.txt".as_bytes(), &png_head), "image/png") { return fail("PNG magic must beat .txt"); }
+    if !eq_str(db.detect_name("fake.jpg".as_bytes(), &png_head), "image/png") { return fail("PNG magic must beat .jpg"); }
+    if !eq_str(db.detect_name("evil.png".as_bytes(), "%PDF-1.7\n".as_bytes()), "application/pdf") { return fail("PDF magic must beat .png"); }
+    let elf_head: [4]u8 = [0x7F_u8, b'E', b'L', b'F'];
+    if !eq_str(db.detect_name("notes.txt".as_bytes(), &elf_head), "application/x-executable") { return fail("ELF magic failed"); }
+
+    // Container refinement: ZIP + .docx -> docx; XML + .svg -> image/svg+xml
+    let zip_head: [4]u8 = [0x50_u8, 0x4B_u8, 0x03_u8, 0x04_u8];
+    if !eq_str(db.detect_name("report.docx".as_bytes(), &zip_head), "application/vnd.openxmlformats-officedocument.wordprocessingml.document") {
+        return fail("ZIP + .docx refinement failed");
+    }
+    if !eq_str(db.detect_name("plain.zip".as_bytes(), &zip_head), "application/zip") { return fail("plain ZIP magic failed"); }
+    if !eq_str(db.detect_name("icon.svg".as_bytes(), "<?xml version=\"1.0\"?><g/>".as_bytes()), "image/svg+xml") {
+        return fail("XML + .svg refinement failed");
+    }
+
+    // Glob fallback (compound `.tar.gz` weight 60 beats `.gz` weight 50)
+    let empty = "".as_bytes();
+    if !eq_str(db.detect_name("/opt/src/release.tar.gz".as_bytes(), empty), "application/x-compressed-tar") { return fail(".tar.gz glob failed"); }
+    if !eq_str(db.detect_name("README.MD".as_bytes(), empty), "text/markdown") { return fail("case-insensitive .MD glob failed"); }
+    if !eq_str(db.detect_name("noext".as_bytes(), "hello utf8 text\n".as_bytes()), "text/plain") { return fail("text heuristic failed"); }
+    let bin_head: [4]u8 = [0x01_u8, 0x00_u8, 0xFE_u8, 0xFF_u8];
+    if !eq_str(db.detect_name("noext".as_bytes(), &bin_head), "application/octet-stream") { return fail("binary fallback failed"); }
+
+    // Custom globs2 (character class + case-sensitive flag), aliases, subclasses + cycle safety
+    db.load_globs2_bytes(alloc, "60:application/x-sharedlib:*.so.[0-9]*\n70:text/x-c++src:*.C:cs\n".as_bytes()) catch { return fail("load_globs2 failed"); };
+    if !eq_str(db.detect_name("librix.so.2".as_bytes(), empty), "application/x-sharedlib") { return fail("glob char class failed"); }
+    if !eq_str(db.detect_name("main.C".as_bytes(), empty), "text/x-c++src") { return fail("cs glob .C failed"); }
+    if !eq_str(db.detect_name("main.c".as_bytes(), empty), "text/x-csrc") { return fail("cs glob must not match .c"); }
+
+    // Alias & transitive subtype checks
+    let canon = db.canonicalize("application/javascript".as_bytes()) orelse return fail("alias lookup failed");
+    if !eq_str(db.mime_name(canon), "text/javascript") { return fail("alias canonicalization mismatch"); }
+    if !db.is_subtype_of("image/svg+xml".as_bytes(), "application/xml".as_bytes()) { return fail("svg subtype of xml"); }
+    if !db.is_subtype_of("image/svg+xml".as_bytes(), "text/plain".as_bytes()) { return fail("svg transitive subtype of text/plain"); }
+    if db.is_subtype_of("image/png".as_bytes(), "text/plain".as_bytes()) { return fail("png must not be subtype of text/plain"); }
+
+    // Subclass cycle immunity
+    db.load_subclasses_bytes(alloc, "x/cycle-a x/cycle-b\nx/cycle-b x/cycle-a\n".as_bytes()) catch { return fail("cycle load failed"); };
+    if db.is_subtype_of("x/cycle-a".as_bytes(), "text/plain".as_bytes()) { return fail("cycle must terminate false"); }
+
+    // MIME wildcard filter matching
+    if !mime.match_mime_filter("image/png".as_bytes(), "image/*".as_bytes()) { return fail("image/* -> image/png"); }
+    if !mime.match_mime_filter("image/svg+xml".as_bytes(), "IMAGE/*".as_bytes()) { return fail("IMAGE/* -> image/svg+xml"); }
+    if mime.match_mime_filter("application/pdf".as_bytes(), "image/*".as_bytes()) { return fail("image/* must reject pdf"); }
+    if !mime.match_mime_filter("application/pdf".as_bytes(), "application/pdf".as_bytes()) { return fail("exact pdf filter"); }
+    if !mime.match_mime_filter("text/plain".as_bytes(), "*/*".as_bytes()) { return fail("*/* filter"); }
+    if mime.match_mime_filter("invalid".as_bytes(), "*/*".as_bytes()) { return fail("*/* must reject non-mime"); }
+
+    // Optional live host `/usr/share/mime` load verification (cleanly handles absence)
+    let _ = db.load_system_dir(fs_cap, alloc, "/usr/share/mime".as_bytes()) catch {};
+    return 0_i32;
+}
+
+// ============================================================================
+// 4. `mimeapps.list` Cascading Reader & Atomic Writer
+// ============================================================================
+
+fn test_mimeapps(fs_cap: *FsCap, alloc: *mut AllocCap, tmp_root: *[u8]) -> i32 {
+    var cfg_dir = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer cfg_dir.destroy(alloc);
+    var sys_data = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer sys_data.destroy(alloc);
+    var sys_apps = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer sys_apps.destroy(alloc);
+    var sys_file = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer sys_file.destroy(alloc);
+    var usr_file = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer usr_file.destroy(alloc);
+    var out_app = xdg.dbuf(alloc, 64_usize) catch { return fail("oom"); }; defer out_app.destroy(alloc);
+
+    xdg.join_path(alloc, tmp_root, "cfg".as_bytes(), &mut cfg_dir) catch { return fail("join"); };
+    xdg.join_path(alloc, tmp_root, "sysdata".as_bytes(), &mut sys_data) catch { return fail("join"); };
+    xdg.join_path(alloc, sys_data.as_slice(), "applications".as_bytes(), &mut sys_apps) catch { return fail("join"); };
+    xdg.join_path(alloc, sys_apps.as_slice(), "mimeapps.list".as_bytes(), &mut sys_file) catch { return fail("join"); };
+    xdg.join_path(alloc, cfg_dir.as_slice(), "mimeapps.list".as_bytes(), &mut usr_file) catch { return fail("join"); };
+
+    xdg.mkdir_all_mode_bytes(fs_cap, alloc, sys_apps.as_slice(), 0x1C0_u32) catch { return fail("mkdir sys_apps"); };
+    if !write_file_bytes(fs_cap, sys_file.as_slice(), "[Default Applications]\nimage/png=sys-viewer.desktop;\napplication/pdf=sys-pdf.desktop\n".as_bytes()) {
+        return fail("write sys mimeapps");
+    }
+
+    let dirs = bd.BaseDirs.from_overrides(
+        alloc, tmp_root, cfg_dir.as_slice(), tmp_root, tmp_root, tmp_root,
+        "".as_bytes(), sys_data.as_slice(), "".as_bytes(),
+    ) catch { return fail("BaseDirs for mimeapps"); };
+    defer dirs.destroy(alloc);
+
+    // Before user override: falls back to system mimeapps.list
+    let f1 = ma.default_app_for_mime_in_dirs(fs_cap, alloc, &dirs, "image/png".as_bytes(), &mut out_app) catch { return fail("lookup 1"); };
+    if !f1 || !eq_str(out_app.as_slice(), "sys-viewer.desktop") { return fail("expected sys-viewer.desktop"); }
+
+    // Seed user mimeapps with Removed Associations & another MIME to verify preservation
+    xdg.mkdir_all_mode_bytes(fs_cap, alloc, cfg_dir.as_slice(), 0x1C0_u32) catch { return fail("mkdir cfg"); };
+    if !write_file_bytes(fs_cap, usr_file.as_slice(), "# user prefs\n[Default Applications]\ntext/plain=org.rixde.edit.desktop\n[Removed Associations]\nimage/png=org.rixde.img.desktop;other.desktop;\n".as_bytes()) {
+        return fail("write usr mimeapps");
+    }
+
+    // Atomic update of image/png default
+    ma.set_default_atomic_at(fs_cap, alloc, usr_file.as_slice(), "image/png".as_bytes(), "org.rixde.img.desktop".as_bytes()) catch {
+        return fail("set_default_atomic_at failed");
+    };
+
+    // Read-back: user override wins for image/png, text/plain preserved, pdf still cascades to system!
+    let f2 = ma.default_app_for_mime_in_dirs(fs_cap, alloc, &dirs, "image/png".as_bytes(), &mut out_app) catch { return fail("lookup 2"); };
+    if !f2 || !eq_str(out_app.as_slice(), "org.rixde.img.desktop") { return fail("user atomic override mismatch"); }
+    let f3 = ma.default_app_for_mime_in_dirs(fs_cap, alloc, &dirs, "text/plain".as_bytes(), &mut out_app) catch { return fail("lookup 3"); };
+    if !f3 || !eq_str(out_app.as_slice(), "org.rixde.edit.desktop") { return fail("existing text/plain entry lost"); }
+    let f4 = ma.default_app_for_mime_in_dirs(fs_cap, alloc, &dirs, "application/pdf".as_bytes(), &mut out_app) catch { return fail("lookup 4"); };
+    if !f4 || !eq_str(out_app.as_slice(), "sys-pdf.desktop") { return fail("system pdf cascade broken"); }
+
+    // Verify Removed Associations stripped newly defaulted app while keeping sibling entry
+    let usr_raw = xdg.read_file_bounded(fs_cap, alloc, usr_file.as_slice(), 4096_usize) catch { return fail("read usr_file back"); };
+    let has_other_rem = usr_raw.len() > 0_usize;
+    var saw_rem_other = false;
+    var saw_rem_img = false;
+    var rcur: usize = 0_usize;
+    var in_rem = false;
+    loop {
+        let lsp = xdg.next_line_span(usr_raw.as_slice(), &mut rcur) orelse break;
+        let ln = xdg.slice_span(usr_raw.as_slice(), lsp);
+        if eq_str(ln, "[Removed Associations]") { in_rem = true; continue; }
+        if ln.len > 0_usize && ln[0_usize] == b'[' { in_rem = false; continue; }
+        if in_rem && eq_str(ln, "image/png=other.desktop;") { saw_rem_other = true; }
+        if in_rem && eq_str(ln, "image/png=org.rixde.img.desktop;other.desktop;") { saw_rem_img = true; }
+    }
+    usr_raw.destroy(alloc);
+    if !has_other_rem || !saw_rem_other || saw_rem_img { return fail("Removed Associations cleanup failed"); }
+
+    // Verify no orphan temp files exist in cfg_dir!
+    var ds = fs.DirStream.open_bytes(fs_cap, alloc, cfg_dir.as_slice()) catch { return fail("open cfg_dir"); };
+    var ent = fs.RawDirEntry.empty();
+    var file_count: usize = 0_usize;
+    loop {
+        let has = ds.next(&mut ent) catch { ds.close(alloc); return fail("readdir cfg_dir"); };
+        if !has { break; }
+        if !fs.is_dot_entry(ent.name()) { file_count = file_count +% 1_usize; }
+    }
+    ds.close(alloc);
+    if file_count != 1_usize { return fail("orphan temp file left behind by set_default_atomic_at"); }
+
+    // Verify invalid MIME key rejected
+    var bad_mime_err = false;
+    ma.set_default_atomic_at(fs_cap, alloc, usr_file.as_slice(), "bad_mime_no_slash".as_bytes(), "a.desktop".as_bytes()) catch { bad_mime_err = true; };
+    if !bad_mime_err { return fail("invalid MIME must fail"); }
+
+    // Cleanup temp subdir
+    _ = fs.remove_file_bytes(fs_cap, usr_file.as_slice()) catch {};
+    _ = fs.remove_file_bytes(fs_cap, sys_file.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, cfg_dir.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, sys_apps.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, sys_data.as_slice()) catch {};
+    return 0_i32;
+}
+
+// ============================================================================
+// 5. Freedesktop Trash v1.0 (Raw `%FF`, `%00`/`..` Rejection, Ownership & Move)
+// ============================================================================
+
+fn test_trash(fs_cap: *FsCap, alloc: *mut AllocCap, tmp_root: *[u8]) -> i32 {
+    // Raw non-UTF-8 byte `%FF` round-trip
+    let raw_bytes: [14]u8 = [b'/', b't', b'm', b'p', b'/', b'f', 0xFF_u8, 0x80_u8, b' ', b'%', b'.', b'b', b'i', b'n'];
+    var enc = xdg.dbuf(alloc, 64_usize) catch { return fail("oom"); }; defer enc.destroy(alloc);
+    var dec = xdg.dbuf(alloc, 64_usize) catch { return fail("oom"); }; defer dec.destroy(alloc);
+
+    tr.percent_encode(alloc, &raw_bytes, &mut enc) catch { return fail("percent_encode failed"); };
+    if !eq_str(enc.as_slice(), "/tmp/f%FF%80%20%25.bin") { return fail("percent_encode %FF mismatch"); }
+    tr.percent_decode(alloc, enc.as_slice(), &mut dec) catch { return fail("percent_decode failed"); };
+    if !xdg.bytes_eq(dec.as_slice(), &raw_bytes) { return fail("percent_decode %FF round-trip mismatch"); }
+
+    // `.trashinfo` format + parse round-trip with raw `0xFF` bytes
+    var ti_buf = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer ti_buf.destroy(alloc);
+    tr.format_trashinfo(alloc, &raw_bytes, 1796633095_i64, &mut ti_buf) catch { return fail("format_trashinfo failed"); };
+    let ti = tr.parse_trashinfo(alloc, ti_buf.as_slice()) catch { return fail("parse_trashinfo failed"); };
+    let ti_ok = xdg.bytes_eq(ti.path_bytes.as_slice(), &raw_bytes) && eq_str(ti.deletion_date.as_slice(), "2026-12-07T08:44:55");
+    ti.destroy(alloc);
+    if !ti_ok { return fail("trashinfo round-trip mismatch"); }
+
+    // Security rejections: `%00`, literal `..`, percent-encoded `%2E%2E`!
+    var rej_nul = false;
+    let t_nul = tr.parse_trashinfo(alloc, "[Trash Info]\nPath=/tmp/a%00b\nDeletionDate=2026-01-01T00:00:00\n".as_bytes()) catch |e| {
+        match e { .SecurityViolation => { rej_nul = true; } _ => {} }
+        let p = xdg.dbuf(alloc, 8_usize) catch { return fail("oom"); };
+        let d = xdg.dbuf(alloc, 8_usize) catch { p.destroy(alloc); return fail("oom"); };
+        tr.TrashInfo.{ path_bytes: p, deletion_date: d }
+    };
+    t_nul.destroy(alloc);
+    if !rej_nul { return fail("%00 in .trashinfo Path= must trigger SecurityViolation"); }
+
+    var rej_dotdot = false;
+    let t_dd = tr.parse_trashinfo(alloc, "[Trash Info]\nPath=/tmp/a/../etc/passwd\nDeletionDate=2026-01-01T00:00:00\n".as_bytes()) catch |e| {
+        match e { .SecurityViolation => { rej_dotdot = true; } _ => {} }
+        let p = xdg.dbuf(alloc, 8_usize) catch { return fail("oom"); };
+        let d = xdg.dbuf(alloc, 8_usize) catch { p.destroy(alloc); return fail("oom"); };
+        tr.TrashInfo.{ path_bytes: p, deletion_date: d }
+    };
+    t_dd.destroy(alloc);
+    if !rej_dotdot { return fail(".. in .trashinfo Path= must trigger SecurityViolation"); }
+
+    var rej_enc_dd = false;
+    tr.percent_decode(alloc, "/tmp/%2E%2E/secret".as_bytes(), &mut dec) catch |e| {
+        match e { .SecurityViolation => { rej_enc_dd = true; } _ => {} }
+    };
+    if !rej_enc_dd { return fail("percent-encoded %2E%2E must trigger SecurityViolation"); }
+
+    var rej_mal_pct = false;
+    tr.percent_decode(alloc, "/tmp/bad%ZZname".as_bytes(), &mut dec) catch |e| {
+        match e { .Malformed => { rej_mal_pct = true; } _ => {} }
+    };
+    if !rej_mal_pct { return fail("malformed %ZZ must trigger Malformed"); }
+
+    // `.Trash-$UID` ownership, mode `0700`, and symlink (`O_NOFOLLOW`) verification!
+    let my_uid = process.geteuid();
+    var mnt_trash = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer mnt_trash.destroy(alloc);
+    tr.mount_trash_dir_uid(alloc, tmp_root, my_uid, &mut mnt_trash) catch { return fail("mount_trash_dir_uid"); };
+    fs.create_dir_mode_bytes(fs_cap, mnt_trash.as_slice(), 0x1C0_u32) catch { return fail("mkdir .Trash-uid"); };
+
+    // Valid 0700 owned by geteuid() -> PASS
+    tr.verify_user_trash_dir(fs_cap, mnt_trash.as_slice(), my_uid) catch { return fail("valid .Trash-$UID rejected"); };
+
+    // Wrong UID -> SecurityViolation
+    var rej_uid = false;
+    tr.verify_user_trash_dir(fs_cap, mnt_trash.as_slice(), my_uid +% 1_u32) catch |e| {
+        match e { .SecurityViolation => { rej_uid = true; } _ => {} }
+    };
+    if !rej_uid { return fail("wrong UID must trigger SecurityViolation"); }
+
+    // Symlink to valid .Trash-$UID -> SecurityViolation (`O_NOFOLLOW`)
+    var sym_trash = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer sym_trash.destroy(alloc);
+    xdg.join_path(alloc, tmp_root, "sym_trash".as_bytes(), &mut sym_trash) catch { return fail("join"); };
+    fs.symlink_bytes(fs_cap, mnt_trash.as_slice(), sym_trash.as_slice()) catch { return fail("symlink"); };
+    var rej_sym = false;
+    tr.verify_user_trash_dir(fs_cap, sym_trash.as_slice(), my_uid) catch |e| {
+        match e { .SecurityViolation => { rej_sym = true; } _ => {} }
+    };
+    _ = fs.remove_file_bytes(fs_cap, sym_trash.as_slice()) catch {};
+    if !rej_sym { return fail("symlink trash dir must trigger SecurityViolation"); }
+
+    // Permissive mode 0755 -> SecurityViolation (`(mode & 0o077) != 0`)
+    fs.chmod_bytes(fs_cap, mnt_trash.as_slice(), 0x1ED_u32) catch { return fail("chmod 0755"); };
+    var rej_mode = false;
+    tr.verify_user_trash_dir(fs_cap, mnt_trash.as_slice(), my_uid) catch |e| {
+        match e { .SecurityViolation => { rej_mode = true; } _ => {} }
+    };
+    fs.chmod_bytes(fs_cap, mnt_trash.as_slice(), 0x1C0_u32) catch { return fail("restore chmod 0700"); };
+    if !rej_mode { return fail("0755 trash dir must trigger SecurityViolation"); }
+
+    // Shared `.Trash` sticky-bit check
+    var shared_t = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer shared_t.destroy(alloc);
+    var shared_u = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer shared_u.destroy(alloc);
+    var uid_s = xdg.dbuf(alloc, 16_usize) catch { return fail("oom"); }; defer uid_s.destroy(alloc);
+    xdg.push_u64_dec(alloc, &mut uid_s, my_uid.widen.[u64]()) catch { return fail("oom"); };
+    xdg.join_path(alloc, tmp_root, ".Trash".as_bytes(), &mut shared_t) catch { return fail("join"); };
+    xdg.join_path(alloc, shared_t.as_slice(), uid_s.as_slice(), &mut shared_u) catch { return fail("join"); };
+    fs.create_dir_mode_bytes(fs_cap, shared_t.as_slice(), 0x1ED_u32) catch { return fail("mkdir .Trash"); };
+    fs.create_dir_mode_bytes(fs_cap, shared_u.as_slice(), 0x1C0_u32) catch { return fail("mkdir .Trash/uid"); };
+
+    var rej_nosticky = false;
+    tr.verify_shared_trash_dir(fs_cap, alloc, shared_t.as_slice(), my_uid) catch |e| {
+        match e { .SecurityViolation => { rej_nosticky = true; } _ => {} }
+    };
+    if !rej_nosticky { return fail("non-sticky .Trash must trigger SecurityViolation"); }
+
+    fs.chmod_bytes(fs_cap, shared_t.as_slice(), 0x3FF_u32) catch { return fail("chmod 1777"); }; // 01777 sticky!
+    tr.verify_shared_trash_dir(fs_cap, alloc, shared_t.as_slice(), my_uid) catch { return fail("valid sticky .Trash/$UID rejected"); };
+    _ = fs.remove_dir_bytes(fs_cap, shared_u.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, shared_t.as_slice()) catch {};
+
+    // Full `move_to_trash_in_dir` + collision `.2` + `restore_from_trash` round-trip
+    var sample_file = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer sample_file.destroy(alloc);
+    xdg.join_path(alloc, tmp_root, "hello.txt".as_bytes(), &mut sample_file) catch { return fail("join"); };
+    if !write_file_bytes(fs_cap, sample_file.as_slice(), "payload-1".as_bytes()) { return fail("write hello.txt"); }
+
+    let r1 = tr.move_to_trash_in_dir(fs_cap, alloc, mnt_trash.as_slice(), sample_file.as_slice(), 1796633095_i64) catch {
+        return fail("move_to_trash_in_dir 1 failed");
+    };
+    defer r1.destroy(alloc);
+    if !eq_str(r1.trash_name.as_slice(), "hello.txt") { return fail("r1 trash_name mismatch"); }
+
+    // Create another hello.txt and trash again -> must auto-suffix `hello.txt.2`!
+    if !write_file_bytes(fs_cap, sample_file.as_slice(), "payload-2".as_bytes()) { return fail("write hello.txt #2"); }
+    let r2 = tr.move_to_trash_in_dir(fs_cap, alloc, mnt_trash.as_slice(), sample_file.as_slice(), 1796633096_i64) catch {
+        return fail("move_to_trash_in_dir 2 failed");
+    };
+    defer r2.destroy(alloc);
+    if !eq_str(r2.trash_name.as_slice(), "hello.txt.2") { return fail("r2 collision suffix mismatch"); }
+
+    // Restore first file
+    let restored = tr.restore_from_trash(fs_cap, alloc, mnt_trash.as_slice(), r1.trash_name.as_slice()) catch {
+        return fail("restore_from_trash failed");
+    };
+    let rest_ok = xdg.bytes_eq(restored.as_slice(), sample_file.as_slice());
+    restored.destroy(alloc);
+    if !rest_ok { return fail("restored path mismatch"); }
+
+    let content_back = xdg.read_file_bounded(fs_cap, alloc, sample_file.as_slice(), 1024_usize) catch { return fail("read restored"); };
+    let payload_ok = eq_str(content_back.as_slice(), "payload-1");
+    content_back.destroy(alloc);
+    if !payload_ok { return fail("restored payload mismatch"); }
+
+    // Restoring r2 while sample_file already exists MUST refuse clobbering (.AlreadyExists)!
+    var rej_clobber = false;
+    let r2_clob = tr.restore_from_trash(fs_cap, alloc, mnt_trash.as_slice(), r2.trash_name.as_slice()) catch |e| {
+        match e { .AlreadyExists => { rej_clobber = true; } _ => {} }
+        let eb = xdg.dbuf(alloc, 8_usize) catch { return fail("oom"); };
+        eb
+    };
+    r2_clob.destroy(alloc);
+    if !rej_clobber { return fail("restore_from_trash must refuse clobbering existing file"); }
+
+    // Mount-relative Trash v1.0 `Path=rel_sub/item.txt` restore (resolved relative to mount root)
+    var rel_sub = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer rel_sub.destroy(alloc);
+    var rel_dest = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer rel_dest.destroy(alloc);
+    var rel_tf = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer rel_tf.destroy(alloc);
+    var rel_ti = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer rel_ti.destroy(alloc);
+    xdg.join_path(alloc, tmp_root, "rel_sub".as_bytes(), &mut rel_sub) catch { return fail("join"); };
+    xdg.join_path(alloc, rel_sub.as_slice(), "item.txt".as_bytes(), &mut rel_dest) catch { return fail("join"); };
+    xdg.join_path(alloc, mnt_trash.as_slice(), "files/rel_item.txt".as_bytes(), &mut rel_tf) catch { return fail("join"); };
+    xdg.join_path(alloc, mnt_trash.as_slice(), "info/rel_item.txt.trashinfo".as_bytes(), &mut rel_ti) catch { return fail("join"); };
+    fs.create_dir_mode_bytes(fs_cap, rel_sub.as_slice(), 0x1C0_u32) catch { return fail("mkdir rel_sub"); };
+    if !write_file_bytes(fs_cap, rel_tf.as_slice(), "mount-rel-ok".as_bytes()) { return fail("write rel_tf"); }
+    if !write_file_bytes(fs_cap, rel_ti.as_slice(), "[Trash Info]\nPath=rel_sub/item.txt\nDeletionDate=2026-12-07T09:00:00\n".as_bytes()) { return fail("write rel_ti"); }
+
+    let rel_rest = tr.restore_from_trash(fs_cap, alloc, mnt_trash.as_slice(), "rel_item.txt".as_bytes()) catch {
+        return fail("mount-relative restore_from_trash failed");
+    };
+    let rel_path_ok = xdg.bytes_eq(rel_rest.as_slice(), rel_dest.as_slice());
+    rel_rest.destroy(alloc);
+    if !rel_path_ok { return fail("mount-relative restored path mismatch"); }
+    let rel_data = xdg.read_file_bounded(fs_cap, alloc, rel_dest.as_slice(), 128_usize) catch { return fail("read rel_dest"); };
+    let rel_body_ok = eq_str(rel_data.as_slice(), "mount-rel-ok");
+    rel_data.destroy(alloc);
+    _ = fs.remove_file_bytes(fs_cap, rel_dest.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, rel_sub.as_slice()) catch {};
+    if !rel_body_ok { return fail("mount-relative restored body mismatch"); }
+
+    // Cleanup trash test artifacts
+    _ = fs.remove_file_bytes(fs_cap, sample_file.as_slice()) catch {};
+    _ = fs.remove_file_bytes(fs_cap, r2.files_path.as_slice()) catch {};
+    _ = fs.remove_file_bytes(fs_cap, r2.info_path.as_slice()) catch {};
+    var td_files = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer td_files.destroy(alloc);
+    var td_info = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer td_info.destroy(alloc);
+    xdg.join_path(alloc, mnt_trash.as_slice(), "files".as_bytes(), &mut td_files) catch { return fail("join"); };
+    xdg.join_path(alloc, mnt_trash.as_slice(), "info".as_bytes(), &mut td_info) catch { return fail("join"); };
+    _ = fs.remove_dir_bytes(fs_cap, td_files.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, td_info.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, mnt_trash.as_slice()) catch {};
+    return 0_i32;
+}
+
+// ============================================================================
+// 6. Icon Theme v0.13 (`index.theme` Inheritance + `hicolor` + Cycle Immunity)
+// ============================================================================
+
+fn test_icon_theme(fs_cap: *FsCap, alloc: *mut AllocCap, tmp_root: *[u8]) -> i32 {
+    var icons_root = xdg.dbuf(alloc, 128_usize) catch { return fail("oom"); }; defer icons_root.destroy(alloc);
+    xdg.join_path(alloc, tmp_root, "icons".as_bytes(), &mut icons_root) catch { return fail("join"); };
+
+    // Build 3 themes: ChildTheme -> ParentTheme (-> ChildTheme cycle!) -> implicit hicolor
+    var p_child = xdg.dbuf(alloc, 160_usize) catch { return fail("oom"); }; defer p_child.destroy(alloc);
+    var p_parent = xdg.dbuf(alloc, 160_usize) catch { return fail("oom"); }; defer p_parent.destroy(alloc);
+    var p_hicolor = xdg.dbuf(alloc, 160_usize) catch { return fail("oom"); }; defer p_hicolor.destroy(alloc);
+    var f_tmp = xdg.dbuf(alloc, 192_usize) catch { return fail("oom"); }; defer f_tmp.destroy(alloc);
+
+    xdg.join_path(alloc, icons_root.as_slice(), "ChildTheme/16x16@2/apps".as_bytes(), &mut p_child) catch { return fail("join"); };
+    xdg.join_path(alloc, icons_root.as_slice(), "ParentTheme/scalable/apps".as_bytes(), &mut p_parent) catch { return fail("join"); };
+    xdg.join_path(alloc, icons_root.as_slice(), "hicolor/24x24/apps".as_bytes(), &mut p_hicolor) catch { return fail("join"); };
+    xdg.mkdir_all_mode_bytes(fs_cap, alloc, p_child.as_slice(), 0x1C0_u32) catch { return fail("mkdir child"); };
+    xdg.mkdir_all_mode_bytes(fs_cap, alloc, p_parent.as_slice(), 0x1C0_u32) catch { return fail("mkdir parent"); };
+    xdg.mkdir_all_mode_bytes(fs_cap, alloc, p_hicolor.as_slice(), 0x1C0_u32) catch { return fail("mkdir hicolor"); };
+
+    let child_idx = "[Icon Theme]\nName=Child Theme\nInherits=ParentTheme\nDirectories=16x16@2/apps\n\n[16x16@2/apps]\nSize=16\nScale=2\nType=Fixed\n\n[../evil]\nSize=16\nType=Fixed\n".as_bytes();
+    let parent_idx = "[Icon Theme]\nName=Parent Theme\nInherits=ChildTheme\nDirectories=scalable/apps\n\n[scalable/apps]\nSize=48\nMinSize=16\nMaxSize=256\nType=Scalable\n".as_bytes();
+    let hicolor_idx = "[Icon Theme]\nName=Hicolor\nHidden=true\nDirectories=24x24/apps\n\n[24x24/apps]\nSize=24\nThreshold=2\nType=Threshold\n".as_bytes();
+
+    // Direct parser unit test: rejects `../evil` subdir!
+    let parsed = ic.IconThemeIndex.parse(alloc, child_idx) catch { return fail("IconThemeIndex.parse failed"); };
+    let parsed_ok = eq_str(parsed.name.as_slice(), "Child Theme") && parsed.dir_count() == 1_usize;
+    parsed.destroy(alloc);
+    if !parsed_ok { return fail("IconThemeIndex parser must ignore ../evil and keep 1 dir"); }
+
+    xdg.join_path(alloc, icons_root.as_slice(), "ChildTheme/index.theme".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    if !write_file_bytes(fs_cap, f_tmp.as_slice(), child_idx) { return fail("write child index"); }
+    xdg.join_path(alloc, icons_root.as_slice(), "ParentTheme/index.theme".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    if !write_file_bytes(fs_cap, f_tmp.as_slice(), parent_idx) { return fail("write parent index"); }
+    xdg.join_path(alloc, icons_root.as_slice(), "hicolor/index.theme".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    if !write_file_bytes(fs_cap, f_tmp.as_slice(), hicolor_idx) { return fail("write hicolor index"); }
+
+    xdg.join_path(alloc, p_child.as_slice(), "app-a.png".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    if !write_file_bytes(fs_cap, f_tmp.as_slice(), "png".as_bytes()) { return fail("write app-a"); }
+    xdg.join_path(alloc, p_parent.as_slice(), "app-b.svg".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    if !write_file_bytes(fs_cap, f_tmp.as_slice(), "<svg/>".as_bytes()) { return fail("write app-b"); }
+    xdg.join_path(alloc, p_hicolor.as_slice(), "app-c.png".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    if !write_file_bytes(fs_cap, f_tmp.as_slice(), "png".as_bytes()) { return fail("write app-c"); }
+
+    var out_p = xdg.dbuf(alloc, 192_usize) catch { return fail("oom"); }; defer out_p.destroy(alloc);
+
+    // 1. Exact scaled match in ChildTheme
+    let h1 = ic.find_icon_in_search_dirs(fs_cap, alloc, icons_root.as_slice(), "ChildTheme".as_bytes(), "app-a".as_bytes(), 16_u16, 2_u16, &mut out_p) catch { return fail("find app-a"); };
+    if !h1 || !xdg.ends_with(out_p.as_slice(), "ChildTheme/16x16@2/apps/app-a.png".as_bytes()) { return fail("app-a lookup mismatch"); }
+
+    // 2. Inherited scalable icon in ParentTheme
+    let h2 = ic.find_icon_in_search_dirs(fs_cap, alloc, icons_root.as_slice(), "ChildTheme".as_bytes(), "app-b".as_bytes(), 32_u16, 1_u16, &mut out_p) catch { return fail("find app-b"); };
+    if !h2 || !xdg.ends_with(out_p.as_slice(), "ParentTheme/scalable/apps/app-b.svg".as_bytes()) { return fail("app-b inheritance lookup mismatch"); }
+
+    // 3. Implicit `hicolor` fallback (despite Child <-> Parent cycle!), testing Threshold +/-2 (22px matches 24px +/-2!)
+    let h3 = ic.find_icon_in_search_dirs(fs_cap, alloc, icons_root.as_slice(), "ChildTheme".as_bytes(), "app-c".as_bytes(), 22_u16, 1_u16, &mut out_p) catch { return fail("find app-c"); };
+    if !h3 || !xdg.ends_with(out_p.as_slice(), "hicolor/24x24/apps/app-c.png".as_bytes()) { return fail("app-c hicolor fallback mismatch"); }
+
+    // 3b. Closest-size distance fallback when exact size/scale isn't matched (asking 48@1 finds ChildTheme 16@2 or best candidate)
+    let h3b = ic.find_icon_in_search_dirs(fs_cap, alloc, icons_root.as_slice(), "ChildTheme".as_bytes(), "app-a".as_bytes(), 32_u16, 1_u16, &mut out_p) catch { return fail("find app-a distance"); };
+    if !h3b || !xdg.ends_with(out_p.as_slice(), "ChildTheme/16x16@2/apps/app-a.png".as_bytes()) { return fail("app-a closest distance fallback mismatch"); }
+
+    // 4. Missing icon terminates cleanly despite Child <-> Parent cycle
+    let h4 = ic.find_icon_in_search_dirs(fs_cap, alloc, icons_root.as_slice(), "ChildTheme".as_bytes(), "nonexistent-icon".as_bytes(), 24_u16, 1_u16, &mut out_p) catch { return fail("find missing"); };
+    if h4 { return fail("nonexistent icon must return false"); }
+
+    // Cleanup icon fixture tree
+    xdg.join_path(alloc, p_child.as_slice(), "app-a.png".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_file_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, p_parent.as_slice(), "app-b.svg".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_file_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, p_hicolor.as_slice(), "app-c.png".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_file_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "ChildTheme/index.theme".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_file_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "ParentTheme/index.theme".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_file_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "hicolor/index.theme".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_file_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, p_child.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, p_parent.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, p_hicolor.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "ChildTheme/16x16@2".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_dir_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "ChildTheme".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_dir_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "ParentTheme/scalable".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_dir_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "ParentTheme".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_dir_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "hicolor/24x24".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_dir_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    xdg.join_path(alloc, icons_root.as_slice(), "hicolor".as_bytes(), &mut f_tmp) catch { return fail("join"); };
+    _ = fs.remove_dir_bytes(fs_cap, f_tmp.as_slice()) catch {};
+    _ = fs.remove_dir_bytes(fs_cap, icons_root.as_slice()) catch {};
+    return 0_i32;
+}
+
+// ============================================================================
+// 7. Thumbnail Managing Standard v0.8.0 (Exact Freedesktop MD5 Vectors + PNG tEXt)
+// ============================================================================
+
+fn push_be32(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u32) -> !xdg.XdgError {
+    try xdg.push_b(alloc, out, ((v >> 24_u32) & 0xFF_u32).trunc.[u8]());
+    try xdg.push_b(alloc, out, ((v >> 16_u32) & 0xFF_u32).trunc.[u8]());
+    try xdg.push_b(alloc, out, ((v >> 8_u32) & 0xFF_u32).trunc.[u8]());
+    try xdg.push_b(alloc, out, (v & 0xFF_u32).trunc.[u8]());
+    return;
+}
+
+fn append_png_text_chunk(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], key: *[u8], val: *[u8]) -> !xdg.XdgError {
+    let clen = (key.len +% 1_usize +% val.len).trunc.[u32]();
+    try push_be32(alloc, out, clen);
+    try xdg.push_s(alloc, out, "tEXt".as_bytes());
+    try xdg.push_s(alloc, out, key);
+    try xdg.push_b(alloc, out, 0_u8);
+    try xdg.push_s(alloc, out, val);
+    try push_be32(alloc, out, 0_u32); // CRC placeholder
+    return;
+}
+
+fn test_thumbnail(alloc: *mut AllocCap) -> i32 {
+    // Official Freedesktop Thumbnail v0.8.0 spec vector: `/home/jens/persönlich/bild.png`
+    // UTF-8 for `ö` is 0xC3 0xB6 -> `file:///home/jens/pers%C3%B6nlich/bild.png`
+    let jens_path: [31]u8 = [
+        b'/', b'h', b'o', b'm', b'e', b'/', b'j', b'e', b'n', b's', b'/',
+        b'p', b'e', b'r', b's', 0xC3_u8, 0xB6_u8, b'n', b'l', b'i', b'c', b'h',
+        b'/', b'b', b'i', b'l', b'd', b'.', b'p', b'n', b'g',
+    ];
+    var uri = xdg.dbuf(alloc, 64_usize) catch { return fail("oom"); }; defer uri.destroy(alloc);
+    th.encode_file_uri(alloc, &jens_path, &mut uri) catch { return fail("encode_file_uri jens failed"); };
+    if !eq_str(uri.as_slice(), "file:///home/jens/pers%C3%B6nlich/bild.png") {
+        return fail("jens file:// URI mismatch");
+    }
+    var hex: [32]u8 = [0_u8; 32];
+    th.path_md5_hex(alloc, &jens_path, &mut hex) catch { return fail("path_md5_hex jens failed"); };
+    if !eq_str(&hex, "f8082d6ca565d858022214fcd3fa7c6c") {
+        return fail("jens MD5 vector mismatch");
+    }
+
+    // Standard RFC 3986 vector: `/tmp/test file.png`
+    let cp_large = th.cache_path_in(alloc, "/home/u/.cache".as_bytes(), "/tmp/test file.png".as_bytes(), .Large) catch {
+        return fail("cache_path_in failed");
+    };
+    let ok_large = eq_str(cp_large.as_slice(), "/home/u/.cache/thumbnails/large/cc23316fd016c6a0216dd1da03e6c872.png");
+    cp_large.destroy(alloc);
+    if !ok_large { return fail("large cache_path_in vector mismatch"); }
+
+    // Percent-escaping vector & XLarge tier
+    let cp_xl = th.cache_path_in(alloc, "/home/u/.cache".as_bytes(), "/home/user/photos/cat%100.jpg".as_bytes(), .XLarge) catch {
+        return fail("cache_path_in xlarge failed");
+    };
+    let ok_xl = eq_str(cp_xl.as_slice(), "/home/u/.cache/thumbnails/x-large/595d12d24b55e9bc6aff6140357513d4.png");
+    cp_xl.destroy(alloc);
+    if !ok_xl { return fail("x-large cache_path_in vector mismatch"); }
+
+    // Fail path check + dot-entry traversal rejection (`.` and `..`)
+    let fp = th.fail_path_in(alloc, "/home/u/.cache".as_bytes(), "rix-files".as_bytes(), "/tmp/test file.png".as_bytes()) catch {
+        return fail("fail_path_in failed");
+    };
+    let ok_fp = eq_str(fp.as_slice(), "/home/u/.cache/thumbnails/fail/rix-files/cc23316fd016c6a0216dd1da03e6c872.png");
+    fp.destroy(alloc);
+    if !ok_fp { return fail("fail_path_in mismatch"); }
+
+    var rej_fp_dot = false;
+    let fp_dot = th.fail_path_in(alloc, "/home/u/.cache".as_bytes(), ".".as_bytes(), "/tmp/a.png".as_bytes()) catch {
+        rej_fp_dot = true;
+        xdg.dbuf(alloc, 8_usize) catch { return fail("oom"); }
+    };
+    fp_dot.destroy(alloc);
+    if !rej_fp_dot { return fail("fail_path_in must reject app_name '.'"); }
+
+    var rej_fp_dd = false;
+    let fp_dd = th.fail_path_in(alloc, "/home/u/.cache".as_bytes(), "..".as_bytes(), "/tmp/a.png".as_bytes()) catch {
+        rej_fp_dd = true;
+        xdg.dbuf(alloc, 8_usize) catch { return fail("oom"); }
+    };
+    fp_dd.destroy(alloc);
+    if !rej_fp_dd { return fail("fail_path_in must reject app_name '..'"); }
+
+    // Overflowing Thumb::MTime must be rejected without i64 wraparound
+    var png_ovf = xdg.dbuf(alloc, 256_usize) catch { return fail("oom"); }; defer png_ovf.destroy(alloc);
+    let png_sig0: [8]u8 = [0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8];
+    xdg.push_s(alloc, &mut png_ovf, &png_sig0) catch { return fail("oom"); };
+    append_png_text_chunk(alloc, &mut png_ovf, "Thumb::URI".as_bytes(), "file:///tmp/a.png".as_bytes()) catch { return fail("oom"); };
+    append_png_text_chunk(alloc, &mut png_ovf, "Thumb::MTime".as_bytes(), "18446744073709551616".as_bytes()) catch { return fail("oom"); };
+    push_be32(alloc, &mut png_ovf, 0_u32) catch { return fail("oom"); };
+    xdg.push_s(alloc, &mut png_ovf, "IEND".as_bytes()) catch { return fail("oom"); };
+    push_be32(alloc, &mut png_ovf, 0_u32) catch { return fail("oom"); };
+    if th.is_png_thumbnail_valid(png_ovf.as_slice(), "file:///tmp/a.png".as_bytes(), 0_i64) {
+        return fail("overflowing Thumb::MTime must not wrap to 0");
+    }
+
+    // PNG `tEXt::Thumb::URI` / `Thumb::MTime` validation
+    var png_doc = xdg.dbuf(alloc, 256_usize) catch { return fail("oom"); }; defer png_doc.destroy(alloc);
+    let png_sig: [8]u8 = [0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8];
+    xdg.push_s(alloc, &mut png_doc, &png_sig) catch { return fail("oom"); };
+    append_png_text_chunk(alloc, &mut png_doc, "Thumb::URI".as_bytes(), "file:///tmp/test%20file.png".as_bytes()) catch { return fail("oom"); };
+    append_png_text_chunk(alloc, &mut png_doc, "Thumb::MTime".as_bytes(), "1796633095".as_bytes()) catch { return fail("oom"); };
+    push_be32(alloc, &mut png_doc, 0_u32) catch { return fail("oom"); };
+    xdg.push_s(alloc, &mut png_doc, "IEND".as_bytes()) catch { return fail("oom"); };
+    push_be32(alloc, &mut png_doc, 0_u32) catch { return fail("oom"); };
+
+    if !th.is_png_thumbnail_valid(png_doc.as_slice(), "file:///tmp/test%20file.png".as_bytes(), 1796633095_i64) {
+        return fail("valid PNG tEXt thumbnail rejected");
+    }
+    if th.is_png_thumbnail_valid(png_doc.as_slice(), "file:///tmp/test%20file.png".as_bytes(), 1796633096_i64) {
+        return fail("stale mtime PNG thumbnail must be rejected");
+    }
+    if th.is_png_thumbnail_valid(png_doc.as_slice(), "file:///tmp/other.png".as_bytes(), 1796633095_i64) {
+        return fail("mismatched URI PNG thumbnail must be rejected");
+    }
+    return 0_i32;
+}
+
+fn run_all_tests(alloc: *mut AllocCap, fs_cap: *FsCap) -> i32 {
+    let tmp_root = make_temp_root(fs_cap, alloc) catch { return fail("make_temp_root failed"); };
+    defer tmp_root.destroy(alloc);
+
+    rt.print_str("[1/7] base_dirs + user-dirs.dirs...\n");
+    let r1 = test_base_dirs(fs_cap, alloc, tmp_root.as_slice());
+    if r1 != 0_i32 { _ = fs.remove_dir_bytes(fs_cap, tmp_root.as_slice()) catch {}; return r1; }
+
+    rt.print_str("[2/7] desktop + shell-free expand_exec_argv...\n");
+    let r2 = test_desktop_and_exec_security(alloc);
+    if r2 != 0_i32 { _ = fs.remove_dir_bytes(fs_cap, tmp_root.as_slice()) catch {}; return r2; }
+
+    rt.print_str("[3/7] mime magic-first + glob + filter...\n");
+    let r3 = test_mime(fs_cap, alloc);
+    if r3 != 0_i32 { _ = fs.remove_dir_bytes(fs_cap, tmp_root.as_slice()) catch {}; return r3; }
+
+    rt.print_str("[4/7] mimeapps.list cascading + atomic write...\n");
+    let r4 = test_mimeapps(fs_cap, alloc, tmp_root.as_slice());
+    if r4 != 0_i32 { _ = fs.remove_dir_bytes(fs_cap, tmp_root.as_slice()) catch {}; return r4; }
+
+    rt.print_str("[5/7] trash v1.0 %FF + anti-escape + .Trash-$UID...\n");
+    let r5 = test_trash(fs_cap, alloc, tmp_root.as_slice());
+    if r5 != 0_i32 { _ = fs.remove_dir_bytes(fs_cap, tmp_root.as_slice()) catch {}; return r5; }
+
+    rt.print_str("[6/7] icon_theme v0.13 inheritance -> hicolor...\n");
+    let r6 = test_icon_theme(fs_cap, alloc, tmp_root.as_slice());
+    if r6 != 0_i32 { _ = fs.remove_dir_bytes(fs_cap, tmp_root.as_slice()) catch {}; return r6; }
+
+    rt.print_str("[7/7] thumbnail v0.8.0 MD5 vectors + PNG tEXt...\n");
+    let r7 = test_thumbnail(alloc);
+    _ = fs.remove_dir_bytes(fs_cap, tmp_root.as_slice()) catch {};
+    return r7;
+}
+
+pub fn main(env_cap: *mut Env) -> i32 {
+    let rc = run_all_tests(&mut env_cap.alloc, &env_cap.fs);
+    if rc != 0_i32 {
+        return rc;
+    }
+    if env_cap.alloc.live_allocs() != 0_usize {
+        return fail("memory leak detected: live_allocs() != 0");
+    }
+    rt.print_str("PASS: all 7 eon_xdg suites passed with 0 live_allocs (0 leaks)!");
+    rt.print_nl();
+    return 0_i32;
+}

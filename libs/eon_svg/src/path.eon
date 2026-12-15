@@ -1,0 +1,1174 @@
+module eon_svg.path;
+
+import core.col;
+import core.color;
+import core.math;
+import core.math_vec;
+
+// ============================================================================
+// Pure-Eon SVG Path Parser, 2D Affine Transforms & Adaptive Bezier Flattener
+// (`libs/eon_svg/src/path.eon`) — 100% freestanding `core/`-only, 0 `@hal`/`raw`.
+// Supports all 20 SVG path commands (M/m L/l H/h V/v C/c S/s Q/q T/t A/a Z/z),
+// compact number syntax (`M10-5.5.2`), compact arc flags (`a2 2 0 012-2`),
+// exact SVG F.6.5/F.6.6 arc parameterization, and adaptive flattening (<=0.15px).
+// ============================================================================
+
+pub const MAX_COMMANDS: usize = 16384_usize;
+pub const MAX_DEPTH: u32 = 32_u32;
+pub const MAX_SHAPES: usize = 16384_usize;
+pub const MAX_SVG_BYTES: usize = 16777216_usize; // 16 MiB
+pub const MAX_FLAT_PTS: usize = 262144_usize;
+
+@inline
+pub fn is_finite_f32(x: f32) -> bool @noalloc {
+    return (math.f32_to_bits(x) & 0x7F800000_u32) != 0x7F800000_u32;
+}
+
+pub const LINE_CAP_BUTT: u8 = 0_u8;
+pub const LINE_CAP_ROUND: u8 = 1_u8;
+pub const LINE_CAP_SQUARE: u8 = 2_u8;
+
+pub const LINE_JOIN_MITER: u8 = 0_u8;
+pub const LINE_JOIN_ROUND: u8 = 1_u8;
+pub const LINE_JOIN_BEVEL: u8 = 2_u8;
+
+pub const FILL_RULE_NONZERO: u8 = 0_u8;
+pub const FILL_RULE_EVENODD: u8 = 1_u8;
+
+pub const TINT_LITERAL: u8 = 0_u8;
+pub const TINT_PRIMARY: u8 = 1_u8;
+pub const TINT_SECONDARY: u8 = 2_u8;
+
+pub error PathErr {
+    InvalidPath,
+    InvalidNumber,
+    ComplexityLimitExceeded,
+    OutOfMemory,
+}
+
+/// 2x3 2D affine matrix `[a c e; b d f; 0 0 1]`.
+pub struct Transform2D {
+    pub a: f32;
+    pub b: f32;
+    pub c: f32;
+    pub d: f32;
+    pub e: f32;
+    pub f: f32;
+}
+
+impl Transform2D {
+    @inline
+    pub fn identity() -> Transform2D @noalloc {
+        return Transform2D.{
+            a: 1.0_f32, b: 0.0_f32,
+            c: 0.0_f32, d: 1.0_f32,
+            e: 0.0_f32, f: 0.0_f32,
+        };
+    }
+
+    @inline
+    pub fn translate(tx: f32, ty: f32) -> Transform2D @noalloc {
+        return Transform2D.{
+            a: 1.0_f32, b: 0.0_f32,
+            c: 0.0_f32, d: 1.0_f32,
+            e: tx, f: ty,
+        };
+    }
+
+    @inline
+    pub fn scale(sx: f32, sy: f32) -> Transform2D @noalloc {
+        return Transform2D.{
+            a: sx, b: 0.0_f32,
+            c: 0.0_f32, d: sy,
+            e: 0.0_f32, f: 0.0_f32,
+        };
+    }
+
+    pub fn rotate_deg(deg: f32) -> Transform2D @noalloc {
+        let rad = deg.widen.[f64]() * 0.017453292519943295_f64;
+        let cs = math.cos(rad).trunc.[f32]();
+        let sn = math.sin(rad).trunc.[f32]();
+        return Transform2D.{
+            a: cs, b: sn,
+            c: -sn, d: cs,
+            e: 0.0_f32, f: 0.0_f32,
+        };
+    }
+
+    pub fn skew_x_deg(deg: f32) -> Transform2D @noalloc {
+        let rad = deg.widen.[f64]() * 0.017453292519943295_f64;
+        let t = math.tan(rad).trunc.[f32]();
+        return Transform2D.{
+            a: 1.0_f32, b: 0.0_f32,
+            c: t, d: 1.0_f32,
+            e: 0.0_f32, f: 0.0_f32,
+        };
+    }
+
+    pub fn skew_y_deg(deg: f32) -> Transform2D @noalloc {
+        let rad = deg.widen.[f64]() * 0.017453292519943295_f64;
+        let t = math.tan(rad).trunc.[f32]();
+        return Transform2D.{
+            a: 1.0_f32, b: t,
+            c: 0.0_f32, d: 1.0_f32,
+            e: 0.0_f32, f: 0.0_f32,
+        };
+    }
+
+    /// Check that all 6 affine entries are finite `f32` values (no NaN/Inf).
+    @inline
+    pub fn is_finite(self: *Self) -> bool @noalloc {
+        return is_finite_f32(self.a) && is_finite_f32(self.b)
+            && is_finite_f32(self.c) && is_finite_f32(self.d)
+            && is_finite_f32(self.e) && is_finite_f32(self.f);
+    }
+
+    /// Matrix multiplication `self * rhs` (applies `rhs` first, then `self`).
+    @inline
+    pub fn mul(self: *Self, rhs: *Transform2D) -> Transform2D @noalloc {
+        let sa = self.a.widen.[f64](); let sb = self.b.widen.[f64]();
+        let sc = self.c.widen.[f64](); let sd = self.d.widen.[f64]();
+        let se = self.e.widen.[f64](); let sf = self.f.widen.[f64]();
+        let ra = rhs.a.widen.[f64]();  let rb = rhs.b.widen.[f64]();
+        let rc = rhs.c.widen.[f64]();  let rd = rhs.d.widen.[f64]();
+        let re = rhs.e.widen.[f64]();  let rf = rhs.f.widen.[f64]();
+        return Transform2D.{
+            a: (sa * ra + sc * rb).trunc.[f32](),
+            b: (sb * ra + sd * rb).trunc.[f32](),
+            c: (sa * rc + sc * rd).trunc.[f32](),
+            d: (sb * rc + sd * rd).trunc.[f32](),
+            e: (sa * re + sc * rf + se).trunc.[f32](),
+            f: (sb * re + sd * rf + sf).trunc.[f32](),
+        };
+    }
+
+    @inline
+    pub fn apply_x(self: *Self, x: f32, y: f32) -> f32 @noalloc {
+        return (self.a.widen.[f64]() * x.widen.[f64]()
+            + self.c.widen.[f64]() * y.widen.[f64]()
+            + self.e.widen.[f64]()).trunc.[f32]();
+    }
+
+    @inline
+    pub fn apply_y(self: *Self, x: f32, y: f32) -> f32 @noalloc {
+        return (self.b.widen.[f64]() * x.widen.[f64]()
+            + self.d.widen.[f64]() * y.widen.[f64]()
+            + self.f.widen.[f64]()).trunc.[f32]();
+    }
+
+    /// RMS uniform scale factor of the 2x2 linear part computed in `f64` (no f32 overflow).
+    @inline
+    pub fn approx_scale(self: *Self) -> f32 @noalloc {
+        let a = self.a.widen.[f64]();
+        let b = self.b.widen.[f64]();
+        let c = self.c.widen.[f64]();
+        let d = self.d.widen.[f64]();
+        let s2 = 0.5_f64 * (a * a + b * b + c * c + d * d);
+        if !math.is_finite_f64(s2) {
+            return 0.0_f32;
+        }
+        let sf = @sqrt(s2).trunc.[f32]();
+        return if is_finite_f32(sf) { sf } else { 0.0_f32 };
+    }
+}
+
+pub enum PathCmdKind : u8 {
+    MoveTo = 0,
+    LineTo = 1,
+    CubicTo = 2,
+    Close = 3,
+}
+
+/// Flat POD path command stored contiguously in `SvgDoc.cmds` (0 per-command heap allocs).
+pub struct PathCmd {
+    pub kind: PathCmdKind;
+    pub x1: f32;
+    pub y1: f32;
+    pub x2: f32;
+    pub y2: f32;
+    pub x: f32;
+    pub y: f32;
+}
+
+/// Flat POD shape record stored contiguously in `SvgDoc.shapes`.
+pub struct ShapeRec {
+    pub fill: color.Rgba;
+    pub has_fill: bool;
+    pub stroke: color.Rgba;
+    pub has_stroke: bool;
+    pub stroke_width: f32;
+    pub line_cap: u8;
+    pub line_join: u8;
+    pub fill_rule: u8;
+    pub opacity: f32;
+    pub fill_opacity: f32;
+    pub stroke_opacity: f32;
+    pub miter_limit: f32;
+    pub fill_tint_mode: u8;
+    pub stroke_tint_mode: u8;
+    pub xform: Transform2D;
+    pub cmd_start: u32;
+    pub cmd_len: u32;
+}
+
+pub struct PolyPoint {
+    pub x: f32;
+    pub y: f32;
+}
+
+pub struct SubpathSpan {
+    pub start: u32;
+    pub len: u32;
+    pub closed: bool;
+}
+
+// ---------------------------------------------------------------------------
+// Compact SVG Number & Separator Parsing
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn is_wsp(b: u8) -> bool @noalloc {
+    return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
+}
+
+@inline
+pub fn is_digit(b: u8) -> bool @noalloc {
+    return b >= b'0' && b <= b'9';
+}
+
+@inline
+pub fn is_num_start(b: u8) -> bool @noalloc {
+    return is_digit(b) || b == b'+' || b == b'-' || b == b'.';
+}
+
+@inline
+pub fn skip_wsp(data: *[u8], pos: *mut usize) @noalloc {
+    var i = pos.*;
+    while i < data.len && is_wsp(data[i]) {
+        i = i +% 1_usize;
+    }
+    pos.* = i;
+}
+
+/// Skip optional whitespace and at most one comma separator (`comma-wsp`).
+@inline
+pub fn skip_wsp_comma(data: *[u8], pos: *mut usize) @noalloc {
+    skip_wsp(data, pos);
+    let i = pos.*;
+    if i < data.len && data[i] == b',' {
+        pos.* = i +% 1_usize;
+        skip_wsp(data, pos);
+    }
+}
+
+pub struct ParsedNum {
+    pub val: f32;
+    pub ok: bool;
+}
+
+fn pow10_f64(exp: i32) -> f64 @noalloc {
+    var e = exp;
+    var neg = false;
+    if e < 0_i32 {
+        neg = true;
+        e = 0_i32 -% e;
+    }
+    if e > 308_i32 {
+        return if neg { 0.0_f64 } else { 1.0e308_f64 * 10.0_f64 };
+    }
+    var res: f64 = 1.0_f64;
+    var base: f64 = 10.0_f64;
+    var ue = e.bitcast.[u32]();
+    while ue > 0_u32 {
+        if (ue & 1_u32) != 0_u32 {
+            res = res * base;
+        }
+        ue = ue >> 1_u32;
+        if ue > 0_u32 {
+            base = base * base;
+        }
+    }
+    return if neg { 1.0_f64 / res } else { res };
+}
+
+/// Parse an SVG floating-point number starting at `pos.*`, stopping immediately
+/// before a second `.` or sign so compact strings like `M10-5.5.2` parse cleanly.
+pub fn parse_number_at(data: *[u8], pos: *mut usize) -> ParsedNum @noalloc {
+    skip_wsp_comma(data, pos);
+    var i = pos.*;
+    if i >= data.len {
+        return ParsedNum.{ val: 0.0_f32, ok: false };
+    }
+    var neg = false;
+    if data[i] == b'-' {
+        neg = true;
+        i = i +% 1_usize;
+    } else if data[i] == b'+' {
+        i = i +% 1_usize;
+    }
+
+    var mant: f64 = 0.0_f64;
+    var has_digits = false;
+    while i < data.len && is_digit(data[i]) {
+        has_digits = true;
+        mant = mant * 10.0_f64 + (data[i] -% b'0').widen.[i32]().to_float.[f64]();
+        i = i +% 1_usize;
+    }
+
+    if i < data.len && data[i] == b'.' {
+        i = i +% 1_usize;
+        var frac_scale: f64 = 0.1_f64;
+        while i < data.len && is_digit(data[i]) {
+            has_digits = true;
+            mant = mant + (data[i] -% b'0').widen.[i32]().to_float.[f64]() * frac_scale;
+            frac_scale = frac_scale * 0.1_f64;
+            i = i +% 1_usize;
+        }
+    }
+
+    if !has_digits {
+        return ParsedNum.{ val: 0.0_f32, ok: false };
+    }
+
+    // Optional scientific notation exponent (only consume if valid digits follow)
+    if i < data.len && (data[i] == b'e' || data[i] == b'E') {
+        var ei = i +% 1_usize;
+        var exp_neg = false;
+        if ei < data.len && (data[ei] == b'-' || data[ei] == b'+') {
+            exp_neg = data[ei] == b'-';
+            ei = ei +% 1_usize;
+        }
+        if ei < data.len && is_digit(data[ei]) {
+            var exp_val: i32 = 0_i32;
+            while ei < data.len && is_digit(data[ei]) {
+                if exp_val < 1000_i32 {
+                    exp_val = exp_val *% 10_i32 +% (data[ei] -% b'0').widen.[i32]();
+                }
+                ei = ei +% 1_usize;
+            }
+            if exp_neg {
+                exp_val = 0_i32 -% exp_val;
+            }
+            mant = mant * pow10_f64(exp_val);
+            i = ei;
+        }
+    }
+
+    if neg {
+        mant = -mant;
+    }
+    if !math.is_finite_f64(mant) {
+        return ParsedNum.{ val: 0.0_f32, ok: false };
+    }
+    let fv = mant.trunc.[f32]();
+    if !is_finite_f32(fv) {
+        return ParsedNum.{ val: 0.0_f32, ok: false };
+    }
+    pos.* = i;
+    return ParsedNum.{ val: fv, ok: true };
+}
+
+struct ParsedFlag {
+    val: u8;
+    ok: bool;
+}
+
+/// Parse a single SVG elliptical arc flag (`0` or `1`) — consumes exactly 1 digit
+/// so minified arcs like `a2 2 0 012-2` work identically to `a2 2 0 0 1 2 -2`.
+fn parse_arc_flag_at(data: *[u8], pos: *mut usize) -> ParsedFlag @noalloc {
+    skip_wsp_comma(data, pos);
+    let i = pos.*;
+    if i >= data.len {
+        return ParsedFlag.{ val: 0_u8, ok: false };
+    }
+    let ch = data[i];
+    if ch == b'0' {
+        pos.* = i +% 1_usize;
+        return ParsedFlag.{ val: 0_u8, ok: true };
+    }
+    if ch == b'1' {
+        pos.* = i +% 1_usize;
+        return ParsedFlag.{ val: 1_u8, ok: true };
+    }
+    return ParsedFlag.{ val: 0_u8, ok: false };
+}
+
+// ---------------------------------------------------------------------------
+// Command Emission Helpers (Enforcing MAX_COMMANDS Hard Cap)
+// ---------------------------------------------------------------------------
+
+pub fn push_cmd(
+    alloc: *mut AllocCap,
+    cmds: *mut col.DynBuf[PathCmd],
+    total_count: *mut usize,
+    cmd: PathCmd,
+) -> !PathErr {
+    if total_count.* >= MAX_COMMANDS || cmds.len() >= MAX_COMMANDS {
+        return .ComplexityLimitExceeded;
+    }
+    cmds.push(alloc, cmd) catch {
+        return .OutOfMemory;
+    };
+    total_count.* = total_count.* +% 1_usize;
+    return;
+}
+
+fn push_move(alloc: *mut AllocCap, cmds: *mut col.DynBuf[PathCmd], total: *mut usize, x: f32, y: f32) -> !PathErr {
+    if !is_finite_f32(x) || !is_finite_f32(y) { return .InvalidNumber; }
+    try push_cmd(alloc, cmds, total, PathCmd.{ kind: .MoveTo, x1: 0.0_f32, y1: 0.0_f32, x2: 0.0_f32, y2: 0.0_f32, x: x, y: y });
+    return;
+}
+
+fn push_line(alloc: *mut AllocCap, cmds: *mut col.DynBuf[PathCmd], total: *mut usize, x: f32, y: f32) -> !PathErr {
+    if !is_finite_f32(x) || !is_finite_f32(y) { return .InvalidNumber; }
+    try push_cmd(alloc, cmds, total, PathCmd.{ kind: .LineTo, x1: 0.0_f32, y1: 0.0_f32, x2: 0.0_f32, y2: 0.0_f32, x: x, y: y });
+    return;
+}
+
+fn push_cubic(
+    alloc: *mut AllocCap,
+    cmds: *mut col.DynBuf[PathCmd],
+    total: *mut usize,
+    x1: f32, y1: f32,
+    x2: f32, y2: f32,
+    x: f32, y: f32,
+) -> !PathErr {
+    if !is_finite_f32(x1) || !is_finite_f32(y1) || !is_finite_f32(x2) || !is_finite_f32(y2)
+        || !is_finite_f32(x) || !is_finite_f32(y) {
+        return .InvalidNumber;
+    }
+    try push_cmd(alloc, cmds, total, PathCmd.{ kind: .CubicTo, x1: x1, y1: y1, x2: x2, y2: y2, x: x, y: y });
+    return;
+}
+
+fn push_close(alloc: *mut AllocCap, cmds: *mut col.DynBuf[PathCmd], total: *mut usize) -> !PathErr {
+    try push_cmd(alloc, cmds, total, PathCmd.{ kind: .Close, x1: 0.0_f32, y1: 0.0_f32, x2: 0.0_f32, y2: 0.0_f32, x: 0.0_f32, y: 0.0_f32 });
+    return;
+}
+
+/// Convert SVG elliptical arc (F.6.5 & F.6.6 endpoint-to-center parameterization)
+/// into 1..4 cubic Bezier segments.
+fn append_arc_cubics(
+    alloc: *mut AllocCap,
+    cmds: *mut col.DynBuf[PathCmd],
+    total: *mut usize,
+    x1_f: f32, y1_f: f32,
+    rx_in: f32, ry_in: f32,
+    x_rot_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+    x2_f: f32, y2_f: f32,
+) -> !PathErr {
+    if !is_finite_f32(x1_f) || !is_finite_f32(y1_f) || !is_finite_f32(rx_in)
+        || !is_finite_f32(ry_in) || !is_finite_f32(x_rot_deg)
+        || !is_finite_f32(x2_f) || !is_finite_f32(y2_f) {
+        return .InvalidPath;
+    }
+    let x1 = x1_f.widen.[f64]();
+    let y1 = y1_f.widen.[f64]();
+    let x2 = x2_f.widen.[f64]();
+    let y2 = y2_f.widen.[f64]();
+
+    let dx_end = x2 - x1;
+    let dy_end = y2 - y1;
+    if dx_end * dx_end + dy_end * dy_end < 1.0e-12_f64 {
+        return;
+    }
+
+    var rx = math.abs_f64(rx_in.widen.[f64]());
+    var ry = math.abs_f64(ry_in.widen.[f64]());
+    if rx < 1.0e-6_f64 || ry < 1.0e-6_f64 {
+        try push_line(alloc, cmds, total, x2_f, y2_f);
+        return;
+    }
+
+    let phi = x_rot_deg.widen.[f64]() * 0.017453292519943295_f64;
+    let cos_phi = math.cos(phi);
+    let sin_phi = math.sin(phi);
+
+    // Step 1: midpoint in rotated frame
+    let hx = (x1 - x2) * 0.5_f64;
+    let hy = (y1 - y2) * 0.5_f64;
+    let x1p = cos_phi * hx + sin_phi * hy;
+    let y1p = -sin_phi * hx + cos_phi * hy;
+
+    // Step 2: ensure radii are large enough (SVG F.6.6.3)
+    var rx2 = rx * rx;
+    var ry2 = ry * ry;
+    let x1p2 = x1p * x1p;
+    let y1p2 = y1p * y1p;
+    let lam = x1p2 / rx2 + y1p2 / ry2;
+    if lam > 1.0_f64 {
+        let s = @sqrt(lam);
+        rx = rx * s;
+        ry = ry * s;
+        rx2 = rx * rx;
+        ry2 = ry * ry;
+    }
+
+    // Step 3: center in rotated frame
+    let denom = rx2 * y1p2 + ry2 * x1p2;
+    if denom < 1.0e-18_f64 {
+        try push_line(alloc, cmds, total, x2_f, y2_f);
+        return;
+    }
+    var num = rx2 * ry2 - denom;
+    if num < 0.0_f64 {
+        num = 0.0_f64;
+    }
+    var coef = @sqrt(num / denom);
+    if large_arc == sweep {
+        coef = -coef;
+    }
+    let cxp = coef * (rx * y1p / ry);
+    let cyp = coef * (-(ry * x1p / rx));
+
+    // Step 4: center in SVG coordinates
+    let cx = cos_phi * cxp - sin_phi * cyp + (x1 + x2) * 0.5_f64;
+    let cy = sin_phi * cxp + cos_phi * cyp + (y1 + y2) * 0.5_f64;
+
+    // Step 5: start angle and sweep angle via stable atan2
+    let ux = (x1p - cxp) / rx;
+    let uy = (y1p - cyp) / ry;
+    let vx = (-x1p - cxp) / rx;
+    let vy = (-y1p - cyp) / ry;
+
+    let theta1 = math.atan2(uy, ux);
+    var dtheta = math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+    let two_pi = 6.2831853071795864769_f64;
+    let half_pi = 1.5707963267948966192_f64;
+    if !sweep && dtheta > 0.0_f64 {
+        dtheta = dtheta - two_pi;
+    } else if sweep && dtheta < 0.0_f64 {
+        dtheta = dtheta + two_pi;
+    }
+
+    // Step 6: split into <= 90-degree cubic Bezier segments
+    let segs_f = math.ceil_f64(math.abs_f64(dtheta) / half_pi);
+    var n_segs: u32 = segs_f.trunc_to_int.[i32]().bitcast.[u32]();
+    if n_segs < 1_u32 { n_segs = 1_u32; }
+    if n_segs > 4_u32 { n_segs = 4_u32; }
+
+    let delta = dtheta / n_segs.to_float.[f64]();
+    let alpha_tan = (4.0_f64 / 3.0_f64) * math.tan(delta * 0.25_f64);
+
+    var si: u32 = 0_u32;
+    while si < n_segs {
+        let a0 = theta1 + delta * si.to_float.[f64]();
+        let a1 = a0 + delta;
+        let c0 = math.cos(a0);
+        let s0 = math.sin(a0);
+        let c1 = math.cos(a1);
+        let s1 = math.sin(a1);
+
+        // Unit circle cubic control points
+        let p1u = c0 - alpha_tan * s0;
+        let p1v = s0 + alpha_tan * c0;
+        let p2u = c1 + alpha_tan * s1;
+        let p2v = s1 - alpha_tan * c1;
+
+        let cp1x = (cx + cos_phi * (rx * p1u) - sin_phi * (ry * p1v)).trunc.[f32]();
+        let cp1y = (cy + sin_phi * (rx * p1u) + cos_phi * (ry * p1v)).trunc.[f32]();
+        let cp2x = (cx + cos_phi * (rx * p2u) - sin_phi * (ry * p2v)).trunc.[f32]();
+        let cp2y = (cy + sin_phi * (rx * p2u) + cos_phi * (ry * p2v)).trunc.[f32]();
+        let ex = if si +% 1_u32 == n_segs {
+            x2_f
+        } else {
+            (cx + cos_phi * (rx * c1) - sin_phi * (ry * s1)).trunc.[f32]()
+        };
+        let ey = if si +% 1_u32 == n_segs {
+            y2_f
+        } else {
+            (cy + sin_phi * (rx * c1) + cos_phi * (ry * s1)).trunc.[f32]()
+        };
+
+        if !is_finite_f32(cp1x) || !is_finite_f32(cp1y) || !is_finite_f32(cp2x)
+            || !is_finite_f32(cp2y) || !is_finite_f32(ex) || !is_finite_f32(ey) {
+            return .InvalidPath;
+        }
+        try push_cubic(alloc, cmds, total, cp1x, cp1y, cp2x, cp2y, ex, ey);
+        si = si +% 1_u32;
+    }
+    return;
+}
+
+/// Parse an SVG path `d` attribute string into flat `PathCmd` commands.
+pub fn parse_path_d(
+    alloc: *mut AllocCap,
+    d: *[u8],
+    cmds: *mut col.DynBuf[PathCmd],
+    total_count: *mut usize,
+) -> !PathErr {
+    var pos: usize = 0_usize;
+    skip_wsp(d, &mut pos);
+    if pos >= d.len {
+        return;
+    }
+
+    // Per SVG 1.1 §8.3.2, a non-empty path must start with 'M' or 'm'.
+    if d[pos] != b'M' && d[pos] != b'm' {
+        return .InvalidPath;
+    }
+
+    var cur_x: f32 = 0.0_f32;
+    var cur_y: f32 = 0.0_f32;
+    var start_x: f32 = 0.0_f32;
+    var start_y: f32 = 0.0_f32;
+    var prev_ccp_x: f32 = 0.0_f32;
+    var prev_ccp_y: f32 = 0.0_f32;
+    var prev_qcp_x: f32 = 0.0_f32;
+    var prev_qcp_y: f32 = 0.0_f32;
+    var prev_was_cubic = false;
+    var prev_was_quad = false;
+    var cur_cmd: u8 = 0_u8;
+    var parsed_ops: usize = 0_usize;
+
+    while pos < d.len {
+        skip_wsp(d, &mut pos);
+        if pos >= d.len {
+            break;
+        }
+        let ch = d[pos];
+        let is_letter = (ch >= b'A' && ch <= b'Z') || (ch >= b'a' && ch <= b'z');
+        if is_letter {
+            cur_cmd = ch;
+            pos = pos +% 1_usize;
+        } else if cur_cmd == 0_u8 || cur_cmd == b'Z' || cur_cmd == b'z' {
+            return .InvalidPath;
+        } else if ch == b',' {
+            // Comma between repeated argument tuples
+            pos = pos +% 1_usize;
+            skip_wsp(d, &mut pos);
+            if pos >= d.len || !is_num_start(d[pos]) {
+                return .InvalidPath;
+            }
+        } else if !is_num_start(ch) {
+            return .InvalidPath;
+        }
+
+        if parsed_ops >= MAX_COMMANDS {
+            return .ComplexityLimitExceeded;
+        }
+        parsed_ops = parsed_ops +% 1_usize;
+
+        if cur_cmd == b'M' || cur_cmd == b'm' {
+            let rel = cur_cmd == b'm';
+            let nx = parse_number_at(d, &mut pos);
+            let ny = parse_number_at(d, &mut pos);
+            if !nx.ok || !ny.ok {
+                return .InvalidPath;
+            }
+            cur_x = if rel { cur_x + nx.val } else { nx.val };
+            cur_y = if rel { cur_y + ny.val } else { ny.val };
+            start_x = cur_x;
+            start_y = cur_y;
+            try push_move(alloc, cmds, total_count, cur_x, cur_y);
+            prev_was_cubic = false;
+            prev_was_quad = false;
+            // Implicit subsequent pairs after M/m are L/l
+            cur_cmd = if rel { b'l' } else { b'L' };
+        } else if cur_cmd == b'L' || cur_cmd == b'l' {
+            let rel = cur_cmd == b'l';
+            let nx = parse_number_at(d, &mut pos);
+            let ny = parse_number_at(d, &mut pos);
+            if !nx.ok || !ny.ok {
+                return .InvalidPath;
+            }
+            cur_x = if rel { cur_x + nx.val } else { nx.val };
+            cur_y = if rel { cur_y + ny.val } else { ny.val };
+            try push_line(alloc, cmds, total_count, cur_x, cur_y);
+            prev_was_cubic = false;
+            prev_was_quad = false;
+        } else if cur_cmd == b'H' || cur_cmd == b'h' {
+            let rel = cur_cmd == b'h';
+            let nx = parse_number_at(d, &mut pos);
+            if !nx.ok {
+                return .InvalidPath;
+            }
+            cur_x = if rel { cur_x + nx.val } else { nx.val };
+            try push_line(alloc, cmds, total_count, cur_x, cur_y);
+            prev_was_cubic = false;
+            prev_was_quad = false;
+        } else if cur_cmd == b'V' || cur_cmd == b'v' {
+            let rel = cur_cmd == b'v';
+            let ny = parse_number_at(d, &mut pos);
+            if !ny.ok {
+                return .InvalidPath;
+            }
+            cur_y = if rel { cur_y + ny.val } else { ny.val };
+            try push_line(alloc, cmds, total_count, cur_x, cur_y);
+            prev_was_cubic = false;
+            prev_was_quad = false;
+        } else if cur_cmd == b'C' || cur_cmd == b'c' {
+            let rel = cur_cmd == b'c';
+            let a = parse_number_at(d, &mut pos);
+            let b = parse_number_at(d, &mut pos);
+            let c = parse_number_at(d, &mut pos);
+            let e = parse_number_at(d, &mut pos);
+            let f = parse_number_at(d, &mut pos);
+            let g = parse_number_at(d, &mut pos);
+            if !a.ok || !b.ok || !c.ok || !e.ok || !f.ok || !g.ok {
+                return .InvalidPath;
+            }
+            let x1 = if rel { cur_x + a.val } else { a.val };
+            let y1 = if rel { cur_y + b.val } else { b.val };
+            let x2 = if rel { cur_x + c.val } else { c.val };
+            let y2 = if rel { cur_y + e.val } else { e.val };
+            let ex = if rel { cur_x + f.val } else { f.val };
+            let ey = if rel { cur_y + g.val } else { g.val };
+            try push_cubic(alloc, cmds, total_count, x1, y1, x2, y2, ex, ey);
+            prev_ccp_x = x2;
+            prev_ccp_y = y2;
+            prev_was_cubic = true;
+            prev_was_quad = false;
+            cur_x = ex;
+            cur_y = ey;
+        } else if cur_cmd == b'S' || cur_cmd == b's' {
+            let rel = cur_cmd == b's';
+            let c = parse_number_at(d, &mut pos);
+            let e = parse_number_at(d, &mut pos);
+            let f = parse_number_at(d, &mut pos);
+            let g = parse_number_at(d, &mut pos);
+            if !c.ok || !e.ok || !f.ok || !g.ok {
+                return .InvalidPath;
+            }
+            let x1 = if prev_was_cubic { 2.0_f32 * cur_x - prev_ccp_x } else { cur_x };
+            let y1 = if prev_was_cubic { 2.0_f32 * cur_y - prev_ccp_y } else { cur_y };
+            let x2 = if rel { cur_x + c.val } else { c.val };
+            let y2 = if rel { cur_y + e.val } else { e.val };
+            let ex = if rel { cur_x + f.val } else { f.val };
+            let ey = if rel { cur_y + g.val } else { g.val };
+            try push_cubic(alloc, cmds, total_count, x1, y1, x2, y2, ex, ey);
+            prev_ccp_x = x2;
+            prev_ccp_y = y2;
+            prev_was_cubic = true;
+            prev_was_quad = false;
+            cur_x = ex;
+            cur_y = ey;
+        } else if cur_cmd == b'Q' || cur_cmd == b'q' {
+            let rel = cur_cmd == b'q';
+            let a = parse_number_at(d, &mut pos);
+            let b = parse_number_at(d, &mut pos);
+            let f = parse_number_at(d, &mut pos);
+            let g = parse_number_at(d, &mut pos);
+            if !a.ok || !b.ok || !f.ok || !g.ok {
+                return .InvalidPath;
+            }
+            let qx = if rel { cur_x + a.val } else { a.val };
+            let qy = if rel { cur_y + b.val } else { b.val };
+            let ex = if rel { cur_x + f.val } else { f.val };
+            let ey = if rel { cur_y + g.val } else { g.val };
+            // Exact degree elevation from quadratic to cubic Bezier
+            let two_thirds = 2.0_f32 / 3.0_f32;
+            let x1 = cur_x + two_thirds * (qx - cur_x);
+            let y1 = cur_y + two_thirds * (qy - cur_y);
+            let x2 = ex + two_thirds * (qx - ex);
+            let y2 = ey + two_thirds * (qy - ey);
+            try push_cubic(alloc, cmds, total_count, x1, y1, x2, y2, ex, ey);
+            prev_qcp_x = qx;
+            prev_qcp_y = qy;
+            prev_was_cubic = false;
+            prev_was_quad = true;
+            cur_x = ex;
+            cur_y = ey;
+        } else if cur_cmd == b'T' || cur_cmd == b't' {
+            let rel = cur_cmd == b't';
+            let f = parse_number_at(d, &mut pos);
+            let g = parse_number_at(d, &mut pos);
+            if !f.ok || !g.ok {
+                return .InvalidPath;
+            }
+            let qx = if prev_was_quad { 2.0_f32 * cur_x - prev_qcp_x } else { cur_x };
+            let qy = if prev_was_quad { 2.0_f32 * cur_y - prev_qcp_y } else { cur_y };
+            let ex = if rel { cur_x + f.val } else { f.val };
+            let ey = if rel { cur_y + g.val } else { g.val };
+            let two_thirds = 2.0_f32 / 3.0_f32;
+            let x1 = cur_x + two_thirds * (qx - cur_x);
+            let y1 = cur_y + two_thirds * (qy - cur_y);
+            let x2 = ex + two_thirds * (qx - ex);
+            let y2 = ey + two_thirds * (qy - ey);
+            try push_cubic(alloc, cmds, total_count, x1, y1, x2, y2, ex, ey);
+            prev_qcp_x = qx;
+            prev_qcp_y = qy;
+            prev_was_cubic = false;
+            prev_was_quad = true;
+            cur_x = ex;
+            cur_y = ey;
+        } else if cur_cmd == b'A' || cur_cmd == b'a' {
+            let rel = cur_cmd == b'a';
+            let rx = parse_number_at(d, &mut pos);
+            let ry = parse_number_at(d, &mut pos);
+            let rot = parse_number_at(d, &mut pos);
+            let fa = parse_arc_flag_at(d, &mut pos);
+            let fs = parse_arc_flag_at(d, &mut pos);
+            let ex_n = parse_number_at(d, &mut pos);
+            let ey_n = parse_number_at(d, &mut pos);
+            if !rx.ok || !ry.ok || !rot.ok || !fa.ok || !fs.ok || !ex_n.ok || !ey_n.ok {
+                return .InvalidPath;
+            }
+            let ex = if rel { cur_x + ex_n.val } else { ex_n.val };
+            let ey = if rel { cur_y + ey_n.val } else { ey_n.val };
+            try append_arc_cubics(
+                alloc, cmds, total_count,
+                cur_x, cur_y, rx.val, ry.val, rot.val,
+                fa.val != 0_u8, fs.val != 0_u8,
+                ex, ey,
+            );
+            cur_x = ex;
+            cur_y = ey;
+            prev_was_cubic = false;
+            prev_was_quad = false;
+        } else if cur_cmd == b'Z' || cur_cmd == b'z' {
+            try push_close(alloc, cmds, total_count);
+            cur_x = start_x;
+            cur_y = start_y;
+            prev_was_cubic = false;
+            prev_was_quad = false;
+        } else {
+            return .InvalidPath;
+        }
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Basic SVG Geometric Primitives -> PathCmd Sequences
+// ---------------------------------------------------------------------------
+
+const KAPPA: f32 = 0.5522847498_f32;
+
+pub fn append_rect(
+    alloc: *mut AllocCap,
+    cmds: *mut col.DynBuf[PathCmd],
+    total: *mut usize,
+    x: f32, y: f32, w: f32, h: f32,
+    rx_in: f32, ry_in: f32,
+) -> !PathErr {
+    if w <= 0.0_f32 || h <= 0.0_f32 {
+        return;
+    }
+    var rx = math_vec.max_f32(0.0_f32, rx_in);
+    var ry = math_vec.max_f32(0.0_f32, ry_in);
+    rx = math_vec.min_f32(rx, w * 0.5_f32);
+    ry = math_vec.min_f32(ry, h * 0.5_f32);
+    if rx <= 1.0e-4_f32 || ry <= 1.0e-4_f32 {
+        try push_move(alloc, cmds, total, x, y);
+        try push_line(alloc, cmds, total, x + w, y);
+        try push_line(alloc, cmds, total, x + w, y + h);
+        try push_line(alloc, cmds, total, x, y + h);
+        try push_close(alloc, cmds, total);
+        return;
+    }
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    let x1 = x + w;
+    let y1 = y + h;
+    try push_move(alloc, cmds, total, x + rx, y);
+    try push_line(alloc, cmds, total, x1 - rx, y);
+    try push_cubic(alloc, cmds, total, x1 - rx + kx, y, x1, y + ry - ky, x1, y + ry);
+    try push_line(alloc, cmds, total, x1, y1 - ry);
+    try push_cubic(alloc, cmds, total, x1, y1 - ry + ky, x1 - rx + kx, y1, x1 - rx, y1);
+    try push_line(alloc, cmds, total, x + rx, y1);
+    try push_cubic(alloc, cmds, total, x + rx - kx, y1, x, y1 - ry + ky, x, y1 - ry);
+    try push_line(alloc, cmds, total, x, y + ry);
+    try push_cubic(alloc, cmds, total, x, y + ry - ky, x + rx - kx, y, x + rx, y);
+    try push_close(alloc, cmds, total);
+    return;
+}
+
+pub fn append_ellipse(
+    alloc: *mut AllocCap,
+    cmds: *mut col.DynBuf[PathCmd],
+    total: *mut usize,
+    cx: f32, cy: f32, rx: f32, ry: f32,
+) -> !PathErr {
+    if rx <= 0.0_f32 || ry <= 0.0_f32 {
+        return;
+    }
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    try push_move(alloc, cmds, total, cx + rx, cy);
+    try push_cubic(alloc, cmds, total, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+    try push_cubic(alloc, cmds, total, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+    try push_cubic(alloc, cmds, total, cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+    try push_cubic(alloc, cmds, total, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+    try push_close(alloc, cmds, total);
+    return;
+}
+
+pub fn append_line(
+    alloc: *mut AllocCap,
+    cmds: *mut col.DynBuf[PathCmd],
+    total: *mut usize,
+    x1: f32, y1: f32, x2: f32, y2: f32,
+) -> !PathErr {
+    try push_move(alloc, cmds, total, x1, y1);
+    try push_line(alloc, cmds, total, x2, y2);
+    return;
+}
+
+pub fn append_points(
+    alloc: *mut AllocCap,
+    cmds: *mut col.DynBuf[PathCmd],
+    total: *mut usize,
+    pts_str: *[u8],
+    closed: bool,
+) -> !PathErr {
+    var pos: usize = 0_usize;
+    var count: usize = 0_usize;
+    while pos < pts_str.len {
+        skip_wsp_comma(pts_str, &mut pos);
+        if pos >= pts_str.len {
+            break;
+        }
+        let nx = parse_number_at(pts_str, &mut pos);
+        let ny = parse_number_at(pts_str, &mut pos);
+        if !nx.ok || !ny.ok {
+            return .InvalidNumber;
+        }
+        if count == 0_usize {
+            try push_move(alloc, cmds, total, nx.val, ny.val);
+        } else {
+            try push_line(alloc, cmds, total, nx.val, ny.val);
+        }
+        count = count +% 1_usize;
+    }
+    if closed && count > 0_usize {
+        try push_close(alloc, cmds, total);
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Iterative Cubic Bezier Flattening -> Transformed Polylines
+// ---------------------------------------------------------------------------
+
+struct CubicWork {
+    x0: f32; y0: f32;
+    x1: f32; y1: f32;
+    x2: f32; y2: f32;
+    x3: f32; y3: f32;
+    depth: u8;
+}
+
+/// Flatten cubic Bezier `(p0, p1, p2, p3)` in pixel space into polyline points
+/// with guaranteed Hausdorff deviation `<= tol`, hull-clipped to `[clip_min..clip_max]`
+/// (off-screen sub-curves collapse to chords preserving exact winding topology).
+fn flatten_cubic_into(
+    alloc: *mut AllocCap,
+    pts: *mut col.DynBuf[PolyPoint],
+    x0: f32, y0: f32,
+    x1: f32, y1: f32,
+    x2: f32, y2: f32,
+    x3: f32, y3: f32,
+    tol: f32,
+    clip_min_x: f32, clip_min_y: f32,
+    clip_max_x: f32, clip_max_y: f32,
+) -> !OutOfMemory {
+    if !is_finite_f32(x0) || !is_finite_f32(y0) || !is_finite_f32(x1) || !is_finite_f32(y1)
+        || !is_finite_f32(x2) || !is_finite_f32(y2) || !is_finite_f32(x3) || !is_finite_f32(y3) {
+        return;
+    }
+    let thresh = 16.0_f64 * tol.widen.[f64]() * tol.widen.[f64]();
+    let empty_w = CubicWork.{
+        x0: 0.0_f32, y0: 0.0_f32, x1: 0.0_f32, y1: 0.0_f32,
+        x2: 0.0_f32, y2: 0.0_f32, x3: 0.0_f32, y3: 0.0_f32, depth: 0_u8,
+    };
+    var stack: [32]CubicWork = [empty_w; 32];
+    stack[0_usize] = CubicWork.{
+        x0: x0, y0: y0, x1: x1, y1: y1,
+        x2: x2, y2: y2, x3: x3, y3: y3, depth: 0_u8,
+    };
+    var sp: usize = 1_usize;
+
+    while sp > 0_usize && sp <= 32_usize {
+        if pts.len() >= MAX_FLAT_PTS {
+            return;
+        }
+        sp = sp - 1_usize;
+        let c = stack[sp];
+        let hull_min_x = math_vec.min_f32(math_vec.min_f32(c.x0, c.x1), math_vec.min_f32(c.x2, c.x3));
+        let hull_max_x = math_vec.max_f32(math_vec.max_f32(c.x0, c.x1), math_vec.max_f32(c.x2, c.x3));
+        let hull_min_y = math_vec.min_f32(math_vec.min_f32(c.y0, c.y1), math_vec.min_f32(c.y2, c.y3));
+        let hull_max_y = math_vec.max_f32(math_vec.max_f32(c.y0, c.y1), math_vec.max_f32(c.y2, c.y3));
+        let outside = hull_max_x < clip_min_x || hull_min_x > clip_max_x
+            || hull_max_y < clip_min_y || hull_min_y > clip_max_y;
+
+        let ux = 3.0_f64 * c.x1.widen.[f64]() - 2.0_f64 * c.x0.widen.[f64]() - c.x3.widen.[f64]();
+        let uy = 3.0_f64 * c.y1.widen.[f64]() - 2.0_f64 * c.y0.widen.[f64]() - c.y3.widen.[f64]();
+        let vx = 3.0_f64 * c.x2.widen.[f64]() - c.x0.widen.[f64]() - 2.0_f64 * c.x3.widen.[f64]();
+        let vy = 3.0_f64 * c.y2.widen.[f64]() - c.y0.widen.[f64]() - 2.0_f64 * c.y3.widen.[f64]();
+        let u2 = ux * ux + uy * uy;
+        let v2 = vx * vx + vy * vy;
+        let err_sq = if u2 > v2 { u2 } else { v2 };
+        let flat_ok = math.is_finite_f64(err_sq) && err_sq <= thresh;
+
+        if outside || flat_ok || c.depth >= 10_u8 || sp + 2_usize > 32_usize || pts.len() +% 2_usize >= MAX_FLAT_PTS {
+            try pts.push(alloc, PolyPoint.{ x: c.x3, y: c.y3 });
+        } else {
+            let m01x = (c.x0.widen.[f64]() + c.x1.widen.[f64]()) * 0.5_f64;
+            let m01y = (c.y0.widen.[f64]() + c.y1.widen.[f64]()) * 0.5_f64;
+            let m12x = (c.x1.widen.[f64]() + c.x2.widen.[f64]()) * 0.5_f64;
+            let m12y = (c.y1.widen.[f64]() + c.y2.widen.[f64]()) * 0.5_f64;
+            let m23x = (c.x2.widen.[f64]() + c.x3.widen.[f64]()) * 0.5_f64;
+            let m23y = (c.y2.widen.[f64]() + c.y3.widen.[f64]()) * 0.5_f64;
+            let m012x = (m01x + m12x) * 0.5_f64;
+            let m012y = (m01y + m12y) * 0.5_f64;
+            let m123x = (m12x + m23x) * 0.5_f64;
+            let m123y = (m12y + m23y) * 0.5_f64;
+            let midx = ((m012x + m123x) * 0.5_f64).trunc.[f32]();
+            let midy = ((m012y + m123y) * 0.5_f64).trunc.[f32]();
+            let nd = c.depth +% 1_u8;
+            stack[sp] = CubicWork.{
+                x0: midx, y0: midy, x1: m123x.trunc.[f32](), y1: m123y.trunc.[f32](),
+                x2: m23x.trunc.[f32](), y2: m23y.trunc.[f32](), x3: c.x3, y3: c.y3, depth: nd,
+            };
+            stack[sp + 1_usize] = CubicWork.{
+                x0: c.x0, y0: c.y0, x1: m01x.trunc.[f32](), y1: m01y.trunc.[f32](),
+                x2: m012x.trunc.[f32](), y2: m012y.trunc.[f32](), x3: midx, y3: midy, depth: nd,
+            };
+            sp = sp +% 2_usize;
+        }
+    }
+    return;
+}
+
+/// Flatten a shape's command slice transformed by `xform` into pixel-space subpaths.
+pub fn flatten_commands(
+    alloc: *mut AllocCap,
+    cmds: *[PathCmd],
+    cmd_start: usize,
+    cmd_len: usize,
+    xform: *Transform2D,
+    tol: f32,
+    clip_min_x: f32, clip_min_y: f32,
+    clip_max_x: f32, clip_max_y: f32,
+    out_pts: *mut col.DynBuf[PolyPoint],
+    out_spans: *mut col.DynBuf[SubpathSpan],
+) -> !OutOfMemory {
+    out_pts.clear();
+    out_spans.clear();
+    if cmd_len == 0_usize || cmd_start >= cmds.len || !xform.is_finite() {
+        return;
+    }
+    var end = cmd_start +% cmd_len;
+    if end > cmds.len {
+        end = cmds.len;
+    }
+
+    var cur_start: usize = 0_usize;
+    var has_sub = false;
+    var cur_x: f32 = 0.0_f32;
+    var cur_y: f32 = 0.0_f32;
+    var sub_x: f32 = 0.0_f32;
+    var sub_y: f32 = 0.0_f32;
+
+    var i = cmd_start;
+    while i < end {
+        if out_pts.len() >= MAX_FLAT_PTS {
+            break;
+        }
+        let cmd = cmds[i];
+        match cmd.kind {
+            .MoveTo => {
+                if has_sub {
+                    let slen = out_pts.len() -% cur_start;
+                    if slen > 0_usize {
+                        try out_spans.push(alloc, SubpathSpan.{
+                            start: cur_start.trunc.[u32](),
+                            len: slen.trunc.[u32](),
+                            closed: false,
+                        });
+                    }
+                }
+                let tx = xform.apply_x(cmd.x, cmd.y);
+                let ty = xform.apply_y(cmd.x, cmd.y);
+                if is_finite_f32(tx) && is_finite_f32(ty) {
+                    cur_start = out_pts.len();
+                    try out_pts.push(alloc, PolyPoint.{ x: tx, y: ty });
+                    cur_x = tx;
+                    cur_y = ty;
+                    sub_x = tx;
+                    sub_y = ty;
+                    has_sub = true;
+                } else {
+                    has_sub = false;
+                }
+            }
+            .LineTo => {
+                let tx = xform.apply_x(cmd.x, cmd.y);
+                let ty = xform.apply_y(cmd.x, cmd.y);
+                if is_finite_f32(tx) && is_finite_f32(ty) {
+                    if !has_sub {
+                        cur_start = out_pts.len();
+                        if is_finite_f32(cur_x) && is_finite_f32(cur_y) && out_pts.len() < MAX_FLAT_PTS {
+                            try out_pts.push(alloc, PolyPoint.{ x: cur_x, y: cur_y });
+                        }
+                        sub_x = cur_x;
+                        sub_y = cur_y;
+                        has_sub = true;
+                    }
+                    if out_pts.len() < MAX_FLAT_PTS {
+                        try out_pts.push(alloc, PolyPoint.{ x: tx, y: ty });
+                    }
+                    cur_x = tx;
+                    cur_y = ty;
+                }
+            }
+            .CubicTo => {
+                let tx1 = xform.apply_x(cmd.x1, cmd.y1);
+                let ty1 = xform.apply_y(cmd.x1, cmd.y1);
+                let tx2 = xform.apply_x(cmd.x2, cmd.y2);
+                let ty2 = xform.apply_y(cmd.x2, cmd.y2);
+                let tx3 = xform.apply_x(cmd.x, cmd.y);
+                let ty3 = xform.apply_y(cmd.x, cmd.y);
+                if is_finite_f32(tx1) && is_finite_f32(ty1) && is_finite_f32(tx2) && is_finite_f32(ty2)
+                    && is_finite_f32(tx3) && is_finite_f32(ty3) {
+                    if !has_sub {
+                        cur_start = out_pts.len();
+                        if is_finite_f32(cur_x) && is_finite_f32(cur_y) && out_pts.len() < MAX_FLAT_PTS {
+                            try out_pts.push(alloc, PolyPoint.{ x: cur_x, y: cur_y });
+                        }
+                        sub_x = cur_x;
+                        sub_y = cur_y;
+                        has_sub = true;
+                    }
+                    try flatten_cubic_into(
+                        alloc, out_pts, cur_x, cur_y, tx1, ty1, tx2, ty2, tx3, ty3, tol,
+                        clip_min_x, clip_min_y, clip_max_x, clip_max_y,
+                    );
+                    cur_x = tx3;
+                    cur_y = ty3;
+                }
+            }
+            .Close => {
+                if has_sub {
+                    let slen = out_pts.len() -% cur_start;
+                    if slen > 0_usize {
+                        try out_spans.push(alloc, SubpathSpan.{
+                            start: cur_start.trunc.[u32](),
+                            len: slen.trunc.[u32](),
+                            closed: true,
+                        });
+                    }
+                    cur_x = sub_x;
+                    cur_y = sub_y;
+                    has_sub = false;
+                }
+            }
+        }
+        i = i +% 1_usize;
+    }
+
+    if has_sub {
+        let slen = out_pts.len() -% cur_start;
+        if slen > 0_usize {
+            try out_spans.push(alloc, SubpathSpan.{
+                start: cur_start.trunc.[u32](),
+                len: slen.trunc.[u32](),
+                closed: false,
+            });
+        }
+    }
+    return;
+}

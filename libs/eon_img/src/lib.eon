@@ -1,0 +1,526 @@
+module eon_img.lib;
+
+import core.col;
+import eon_img.inflate;
+import eon_img.exif;
+import eon_img.png;
+import eon_img.jpeg;
+import eon_img.bmp;
+import eon_img.qoi;
+import eon_img.gif;
+import eon_img.resize;
+
+// ============================================================================
+// Pure-Eon Image Library Canonical Public API (`libs/eon_img/src/lib.eon`)
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// Formats: PNG, JPEG (SOF0/SOF1/SOF2), BMP, QOI, GIF87a/89a + EXIF + Resampler.
+// ============================================================================
+
+pub error ImgError {
+    UnsupportedFormat,
+    Truncated,
+    CorruptData,
+    ChecksumMismatch,
+    InvalidDimensions,
+    LimitExceeded,
+    OutOfMemory,
+}
+
+pub enum ImageFormat : u8 {
+    Unknown = 0,
+    Png = 1,
+    Jpeg = 2,
+    Bmp = 3,
+    Qoi = 4,
+    Gif = 5,
+}
+
+pub enum FilterKind : u8 {
+    Bilinear = 0,
+    Mitchell = 1,
+    Lanczos3 = 2,
+}
+
+pub struct DecodeLimits {
+    pub max_width: u32;
+    pub max_height: u32;
+    pub max_rgba_bytes: usize;
+    pub max_gif_frames: u32;
+}
+
+impl DecodeLimits {
+    @inline
+    pub fn default() -> DecodeLimits @noalloc {
+        return DecodeLimits.{
+            max_width: 16384_u32,
+            max_height: 16384_u32,
+            max_rgba_bytes: 134217728_usize, // 128 MiB
+            max_gif_frames: 256_u32,
+        };
+    }
+
+    @inline
+    pub fn clone(self: *Self) -> DecodeLimits @noalloc {
+        return DecodeLimits.{
+            max_width: self.max_width,
+            max_height: self.max_height,
+            max_rgba_bytes: self.max_rgba_bytes,
+            max_gif_frames: self.max_gif_frames,
+        };
+    }
+}
+
+pub struct ImageInfo {
+    pub format: ImageFormat;
+    pub width: u32;
+    pub height: u32;
+    pub has_alpha: bool;
+    pub is_animated: bool;
+    pub exif_orientation: u8;
+}
+
+pub linear struct DecodedImage {
+    pub width: u32;
+    pub height: u32;
+    pub rgba: col.DynBuf[u8];
+    pub info: ImageInfo;
+}
+
+impl DecodedImage {
+    pub fn destroy(self: DecodedImage, alloc: *mut AllocCap) {
+        let DecodedImage.{ width: _, height: _, rgba, info: _ } = self;
+        rgba.destroy(alloc);
+    }
+}
+
+/// Detects raster image container format from leading magic bytes.
+pub fn detect_format(bytes: *[u8]) -> ImageFormat @noalloc {
+    if bytes.len >= 8_usize
+        && bytes[0_usize] == 0x89_u8 && bytes[1_usize] == 0x50_u8
+        && bytes[2_usize] == 0x4E_u8 && bytes[3_usize] == 0x47_u8
+        && bytes[4_usize] == 0x0D_u8 && bytes[5_usize] == 0x0A_u8
+        && bytes[6_usize] == 0x1A_u8 && bytes[7_usize] == 0x0A_u8
+    {
+        return .Png;
+    }
+    if bytes.len >= 2_usize && bytes[0_usize] == 0xFF_u8 && bytes[1_usize] == 0xD8_u8 {
+        return .Jpeg;
+    }
+    if bytes.len >= 2_usize && bytes[0_usize] == b'B' && bytes[1_usize] == b'M' {
+        return .Bmp;
+    }
+    if bytes.len >= 4_usize
+        && bytes[0_usize] == b'q' && bytes[1_usize] == b'o'
+        && bytes[2_usize] == b'i' && bytes[3_usize] == b'f'
+    {
+        return .Qoi;
+    }
+    if bytes.len >= 6_usize
+        && bytes[0_usize] == b'G' && bytes[1_usize] == b'I'
+        && bytes[2_usize] == b'F' && bytes[3_usize] == b'8'
+        && (bytes[4_usize] == b'7' || bytes[4_usize] == b'9')
+        && bytes[5_usize] == b'a'
+    {
+        return .Gif;
+    }
+    return .Unknown;
+}
+
+fn map_png_err(e: png.PngError) -> !ImgError @noalloc {
+    match e {
+        .InvalidMagic => { return .UnsupportedFormat; }
+        .Truncated => { return .Truncated; }
+        .CorruptData => { return .CorruptData; }
+        .ChecksumMismatch => { return .ChecksumMismatch; }
+        .InvalidDimensions => { return .InvalidDimensions; }
+        .LimitExceeded => { return .LimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+fn map_jpeg_err(e: jpeg.JpegError) -> !ImgError @noalloc {
+    match e {
+        .InvalidMagic => { return .UnsupportedFormat; }
+        .Truncated => { return .Truncated; }
+        .CorruptData => { return .CorruptData; }
+        .Unsupported => { return .UnsupportedFormat; }
+        .InvalidDimensions => { return .InvalidDimensions; }
+        .LimitExceeded => { return .LimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+fn map_bmp_err(e: bmp.BmpError) -> !ImgError @noalloc {
+    match e {
+        .InvalidMagic => { return .UnsupportedFormat; }
+        .Truncated => { return .Truncated; }
+        .Unsupported => { return .UnsupportedFormat; }
+        .InvalidDimensions => { return .InvalidDimensions; }
+        .LimitExceeded => { return .LimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+fn map_qoi_err(e: qoi.QoiError) -> !ImgError @noalloc {
+    match e {
+        .InvalidMagic => { return .UnsupportedFormat; }
+        .Truncated => { return .Truncated; }
+        .CorruptData => { return .CorruptData; }
+        .InvalidDimensions => { return .InvalidDimensions; }
+        .LimitExceeded => { return .LimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+fn map_gif_err(e: gif.GifError) -> !ImgError @noalloc {
+    match e {
+        .InvalidMagic => { return .UnsupportedFormat; }
+        .Truncated => { return .Truncated; }
+        .CorruptData => { return .CorruptData; }
+        .InvalidDimensions => { return .InvalidDimensions; }
+        .LimitExceeded => { return .LimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+fn map_inflate_err(e: inflate.InflateError) -> !ImgError @noalloc {
+    match e {
+        .Truncated => { return .Truncated; }
+        .ChecksumMismatch => { return .ChecksumMismatch; }
+        .LimitExceeded => { return .LimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+        _ => { return .CorruptData; }
+    }
+}
+
+fn map_resize_err(e: resize.ResizeError) -> !ImgError @noalloc {
+    match e {
+        .InvalidDimensions => { return .InvalidDimensions; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+@inline
+fn filter_to_u8(f: FilterKind) -> u8 @noalloc {
+    match f {
+        .Bilinear => { return resize.FILTER_BILINEAR; }
+        .Mitchell => { return resize.FILTER_MITCHELL; }
+        .Lanczos3 => { return resize.FILTER_LANCZOS3; }
+    }
+}
+
+/// Inspects header bytes only (`@noalloc`, 0 pixel decode!) to obtain post-EXIF dimensions & metadata.
+pub fn probe_header(bytes: *[u8]) -> ImageInfo ! ImgError @noalloc {
+    let fmt = detect_format(bytes);
+    match fmt {
+        .Png => {
+            let h = png.probe_png(bytes) catch |e| { try map_png_err(e); return .CorruptData; };
+            let swaps = h.orientation >= 5_u8 && h.orientation <= 8_u8;
+            return ImageInfo.{
+                format: .Png,
+                width: if swaps { h.height } else { h.width },
+                height: if swaps { h.width } else { h.height },
+                has_alpha: h.has_alpha,
+                is_animated: false,
+                exif_orientation: h.orientation,
+            };
+        }
+        .Jpeg => {
+            let h = jpeg.probe_jpeg(bytes) catch |e| { try map_jpeg_err(e); return .CorruptData; };
+            let swaps = h.orientation >= 5_u8 && h.orientation <= 8_u8;
+            return ImageInfo.{
+                format: .Jpeg,
+                width: if swaps { h.height } else { h.width },
+                height: if swaps { h.width } else { h.height },
+                has_alpha: false,
+                is_animated: false,
+                exif_orientation: h.orientation,
+            };
+        }
+        .Bmp => {
+            let h = bmp.probe_bmp(bytes) catch |e| { try map_bmp_err(e); return .CorruptData; };
+            return ImageInfo.{
+                format: .Bmp,
+                width: h.width,
+                height: h.height,
+                has_alpha: h.has_alpha,
+                is_animated: false,
+                exif_orientation: 1_u8,
+            };
+        }
+        .Qoi => {
+            let h = qoi.probe_qoi(bytes) catch |e| { try map_qoi_err(e); return .CorruptData; };
+            return ImageInfo.{
+                format: .Qoi,
+                width: h.width,
+                height: h.height,
+                has_alpha: h.channels == 4_u8,
+                is_animated: false,
+                exif_orientation: 1_u8,
+            };
+        }
+        .Gif => {
+            let h = gif.probe_gif(bytes) catch |e| { try map_gif_err(e); return .CorruptData; };
+            return ImageInfo.{
+                format: .Gif,
+                width: h.width,
+                height: h.height,
+                has_alpha: h.has_alpha,
+                is_animated: h.is_animated,
+                exif_orientation: 1_u8,
+            };
+        }
+        .Unknown => {
+            return .UnsupportedFormat;
+        }
+    }
+}
+
+/// Extracts EXIF camera/GPS metadata from JPEG `APP1` or PNG `eXIf` (`@noalloc`).
+pub fn probe_exif(bytes: *[u8]) -> exif.ExifData @noalloc {
+    var out = exif.ExifData.empty();
+    let fmt = detect_format(bytes);
+    if fmt == .Jpeg {
+        jpeg.probe_jpeg_exif_into(bytes, &mut out);
+    } else if fmt == .Png {
+        png.probe_png_exif_into(bytes, &mut out);
+    }
+    return out;
+}
+
+fn finish_oriented(
+    alloc: *mut AllocCap,
+    format: ImageFormat,
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+    orient: u8,
+    rgba_in: col.DynBuf[u8],
+) -> DecodedImage ! ImgError {
+    if orient >= 2_u8 && orient <= 8_u8 {
+        errdefer rgba_in.destroy(alloc);
+        let rot = resize.apply_exif_orientation_buf(alloc, rgba_in.as_slice(), w, h, orient) catch |re| {
+            try map_resize_err(re);
+            return .OutOfMemory;
+        };
+        rgba_in.destroy(alloc);
+        let resize.OrientedRgba.{ width, height, rgba } = rot;
+        return DecodedImage.{
+            width: width, height: height, rgba: rgba,
+            info: ImageInfo.{ format: format, width: width, height: height, has_alpha: has_alpha, is_animated: false, exif_orientation: orient },
+        };
+    }
+    return DecodedImage.{
+        width: w, height: h, rgba: rgba_in,
+        info: ImageInfo.{ format: format, width: w, height: h, has_alpha: has_alpha, is_animated: false, exif_orientation: 1_u8 },
+    };
+}
+
+/// Full safe decode into straight RGBA8 with EXIF orientation auto-applied and strict `DecodeLimits`.
+pub fn decode_rgba8(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    limits: DecodeLimits,
+) -> DecodedImage ! ImgError {
+    let fmt = detect_format(bytes);
+    match fmt {
+        .Png => {
+            let dec = png.decode_png_rgba8(alloc, bytes, limits.max_width, limits.max_height, limits.max_rgba_bytes) catch |e| {
+                try map_png_err(e); return .CorruptData;
+            };
+            let png.PngDecoded.{ width, height, has_alpha, orientation, rgba } = dec;
+            return try finish_oriented(alloc, .Png, width, height, has_alpha, orientation, rgba);
+        }
+        .Jpeg => {
+            let dec = jpeg.decode_jpeg_rgba8(alloc, bytes, limits.max_width, limits.max_height, limits.max_rgba_bytes) catch |e| {
+                try map_jpeg_err(e); return .CorruptData;
+            };
+            let jpeg.JpegDecoded.{ width, height, orientation, rgba } = dec;
+            return try finish_oriented(alloc, .Jpeg, width, height, false, orientation, rgba);
+        }
+        .Bmp => {
+            let dec = bmp.decode_bmp_rgba8(alloc, bytes, limits.max_width, limits.max_height, limits.max_rgba_bytes) catch |e| {
+                try map_bmp_err(e); return .CorruptData;
+            };
+            let bmp.BmpDecoded.{ width, height, has_alpha, rgba } = dec;
+            return DecodedImage.{
+                width: width, height: height, rgba: rgba,
+                info: ImageInfo.{ format: .Bmp, width: width, height: height, has_alpha: has_alpha, is_animated: false, exif_orientation: 1_u8 },
+            };
+        }
+        .Qoi => {
+            let dec = qoi.decode_qoi_rgba8(alloc, bytes, limits.max_width, limits.max_height, limits.max_rgba_bytes) catch |e| {
+                try map_qoi_err(e); return .CorruptData;
+            };
+            let qoi.QoiDecoded.{ width, height, has_alpha, rgba } = dec;
+            return DecodedImage.{
+                width: width, height: height, rgba: rgba,
+                info: ImageInfo.{ format: .Qoi, width: width, height: height, has_alpha: has_alpha, is_animated: false, exif_orientation: 1_u8 },
+            };
+        }
+        .Gif => {
+            let dec = gif.decode_gif_rgba8(alloc, bytes, limits.max_width, limits.max_height, limits.max_rgba_bytes) catch |e| {
+                try map_gif_err(e); return .CorruptData;
+            };
+            let gif.GifDecoded.{ width, height, has_alpha, is_animated, frame_count: _, delay_ms: _, rgba } = dec;
+            return DecodedImage.{
+                width: width, height: height, rgba: rgba,
+                info: ImageInfo.{ format: .Gif, width: width, height: height, has_alpha: has_alpha, is_animated: is_animated, exif_orientation: 1_u8 },
+            };
+        }
+        .Unknown => { return .UnsupportedFormat; }
+    }
+}
+
+/// High-quality separable two-pass linear-light resampler (`Bilinear`, `Mitchell`, `Lanczos3`).
+pub fn resize_rgba8(
+    alloc: *mut AllocCap,
+    src: *DecodedImage,
+    dst_w: u32,
+    dst_h: u32,
+    filter: FilterKind,
+) -> DecodedImage ! ImgError {
+    let out_rgba = resize.resize_rgba_buf(
+        alloc, src.rgba.as_slice(), src.width, src.height, dst_w, dst_h, filter_to_u8(filter), !src.info.has_alpha,
+    ) catch |e| {
+        try map_resize_err(e);
+        return .OutOfMemory;
+    };
+    return DecodedImage.{
+        width: dst_w,
+        height: dst_h,
+        rgba: out_rgba,
+        info: ImageInfo.{
+            format: src.info.format,
+            width: dst_w,
+            height: dst_h,
+            has_alpha: src.info.has_alpha,
+            is_animated: src.info.is_animated,
+            exif_orientation: 1_u8,
+        },
+    };
+}
+
+/// Applies EXIF Orientation (`1..=8`) to a `DecodedImage`.
+pub fn apply_exif_orientation(
+    alloc: *mut AllocCap,
+    src: *DecodedImage,
+    orientation: u8,
+) -> DecodedImage ! ImgError {
+    let rotated = resize.apply_exif_orientation_buf(alloc, src.rgba.as_slice(), src.width, src.height, orientation) catch |e| {
+        try map_resize_err(e);
+        return .OutOfMemory;
+    };
+    let resize.OrientedRgba.{ width, height, rgba } = rotated;
+    return DecodedImage.{
+        width: width,
+        height: height,
+        rgba: rgba,
+        info: ImageInfo.{
+            format: src.info.format,
+            width: width,
+            height: height,
+            has_alpha: src.info.has_alpha,
+            is_animated: src.info.is_animated,
+            exif_orientation: orientation,
+        },
+    };
+}
+
+/// Computes single-pass RGB + perceptual Rec.709 luminance (`0.2126R + 0.7152G + 0.0722B`) histogram.
+pub fn compute_rgb_histogram(
+    img: *DecodedImage,
+    out_r: *mut [u32],
+    out_g: *mut [u32],
+    out_b: *mut [u32],
+    out_luma: *mut [u32],
+) @noalloc {
+    var bins = out_r.len;
+    if out_g.len < bins { bins = out_g.len; }
+    if out_b.len < bins { bins = out_b.len; }
+    if out_luma.len < bins { bins = out_luma.len; }
+    if bins == 0_usize {
+        return;
+    }
+    var bi: usize = 0_usize;
+    while bi < bins {
+        out_r[bi] = 0_u32;
+        out_g[bi] = 0_u32;
+        out_b[bi] = 0_u32;
+        out_luma[bi] = 0_u32;
+        bi = bi +% 1_usize;
+    }
+
+    let pix = img.rgba.as_slice();
+    var p: usize = 0_usize;
+    if pix.len >= 4_usize {
+        let lim = pix.len - 4_usize;
+        while p <= lim {
+            let r = pix[p].widen.[usize]();
+            let g = pix[p + 1_usize].widen.[usize]();
+            let b = pix[p + 2_usize].widen.[usize]();
+            let y = ((54_usize *% r +% 183_usize *% g +% 19_usize *% b +% 128_usize) >> 8_usize);
+            let br = (r *% bins) >> 8_usize;
+            let bg = (g *% bins) >> 8_usize;
+            let bb = (b *% bins) >> 8_usize;
+            let by = (y *% bins) >> 8_usize;
+            let cr = if br < bins { br } else { bins - 1_usize };
+            let cg = if bg < bins { bg } else { bins - 1_usize };
+            let cb = if bb < bins { bb } else { bins - 1_usize };
+            let cy = if by < bins { by } else { bins - 1_usize };
+            out_r[cr] = out_r[cr] +% 1_u32;
+            out_g[cg] = out_g[cg] +% 1_u32;
+            out_b[cb] = out_b[cb] +% 1_u32;
+            out_luma[cy] = out_luma[cy] +% 1_u32;
+            p = p +% 4_usize;
+        }
+    }
+}
+
+/// Public Zlib decompression wrapper returning unified `ImgError`.
+pub fn zlib_decompress(alloc: *mut AllocCap, src: *[u8], max_out: usize) -> col.DynBuf[u8] ! ImgError {
+    return inflate.zlib_decompress(alloc, src, max_out) catch |e| {
+        try map_inflate_err(e);
+        return .CorruptData;
+    };
+}
+
+/// Public Freedesktop thumbnail PNG encoder returning unified `ImgError`.
+pub fn encode_png_rgba8_with_meta(
+    alloc: *mut AllocCap,
+    rgba: *[u8],
+    w: u32,
+    h: u32,
+    mtime_str: *[u8],
+    size_str: *[u8],
+    uri_str: *[u8],
+) -> col.DynBuf[u8] ! ImgError {
+    return png.encode_png_rgba8_with_meta(alloc, rgba, w, h, mtime_str, size_str, uri_str) catch |e| {
+        try map_png_err(e);
+        return .CorruptData;
+    };
+}
+
+/// Public Freedesktop PNG thumbnail `tEXt` metadata probe (`@noalloc`).
+@inline
+pub fn probe_png_thumb_meta(bytes: *[u8]) -> png.PngThumbMeta @noalloc {
+    return png.probe_png_thumb_meta(bytes);
+}
+
+/// Public QOI encoder wrapper returning unified `ImgError`.
+pub fn encode_qoi_rgba8(alloc: *mut AllocCap, rgba: *[u8], w: u32, h: u32) -> col.DynBuf[u8] ! ImgError {
+    return qoi.encode_qoi_rgba8(alloc, rgba, w, h) catch |e| {
+        try map_qoi_err(e);
+        return .CorruptData;
+    };
+}
+
+/// Public animated GIF multi-frame decoder returning unified `ImgError`.
+pub fn decode_gif_frames(alloc: *mut AllocCap, bytes: *[u8], limits: DecodeLimits) -> gif.GifAnimation ! ImgError {
+    return gif.decode_gif_frames(
+        alloc, bytes, limits.max_width, limits.max_height, limits.max_rgba_bytes, limits.max_gif_frames,
+    ) catch |e| {
+        try map_gif_err(e);
+        return .CorruptData;
+    };
+}

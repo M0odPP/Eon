@@ -9,15 +9,19 @@ import eon_gpu.scene;
 
 fn select_corner_radius(p: f32x2, radii: f32x4) -> f32 {
     // radii = (top_left, top_right, bottom_right, bottom_left)
-    let is_right = p.x > 0.0_f32;
-    let is_bottom = p.y > 0.0_f32;
-    if is_bottom {
-        return if is_right { radii.z } else { radii.w };
-    }
-    return if is_right { radii.y } else { radii.x };
+    let top_r: f32 = if p.x > 0.0_f32 { radii.y } else { radii.x };
+    let bot_r: f32 = if p.x > 0.0_f32 { radii.z } else { radii.w };
+    return if p.y > 0.0_f32 { bot_r } else { top_r };
 }
 
-fn rounded_rect_sdf(p: f32x2, half_size: f32x2, radii: f32x4) -> f32 {
+/// Exact pixel-area coverage for a rounded rectangle (axis-aligned pixel footprint).
+/// Computes the signed distance `d` and its analytic screen-space gradient `(gx, gy)`
+/// (no derivatives/intrinsics needed), then integrates the pixel square against the
+/// local half-plane tangent to the curve. Axis-aligned straight edges reduce to the
+/// exact crisp `clamp(0.5 - d)` ramp (snapped hairlines stay razor sharp), while
+/// diagonal/curved corners get full, continuous 1px area coverage instead of a
+/// truncated SDF smoothstep -> visibly smoother rounded corners with zero aliasing.
+fn rounded_rect_coverage(p: f32x2, half_size: f32x2, radii: f32x4) -> f32 {
     let max_r = @gpu_min(half_size.x, half_size.y);
     let r = @gpu_clamp(select_corner_radius(p, radii), 0.0_f32, max_r);
     let qx = @gpu_abs(p.x) - half_size.x + r;
@@ -26,7 +30,127 @@ fn rounded_rect_sdf(p: f32x2, half_size: f32x2, radii: f32x4) -> f32 {
     let oy = @gpu_max(qy, 0.0_f32);
     let outside = @gpu_length(f32x2.{ ox, oy });
     let inside = @gpu_min(@gpu_max(qx, qy), 0.0_f32);
-    return outside + inside - r;
+    let d = outside + inside - r;
+    let a = -d;
+
+    // Fast interior/exterior exits avoid gradient divisions for the vast majority of pixels.
+    let cov: f32 = if a >= 0.70710678_f32 {
+        1.0_f32
+    } else if a <= -0.70710678_f32 {
+        0.0_f32
+    } else {
+        // Absolute gradient components of the rounded-box SDF.
+        let has_arc = outside > 0.00001_f32;
+        let gx: f32 = if has_arc {
+            ox / outside
+        } else if qx >= qy {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let gy: f32 = if has_arc {
+            oy / outside
+        } else if qx >= qy {
+            0.0_f32
+        } else {
+            1.0_f32
+        };
+        let w1 = @gpu_max(gx, gy);
+        let w2 = @gpu_min(gx, gy);
+
+        // Exact CDF of n.x*U + n.y*V <= a for U,V ~ Uniform[-0.5, 0.5] (trapezoid).
+        let h = 0.5_f32 * (w1 + w2);
+        let c = 0.5_f32 * (w1 - w2);
+        if a >= h {
+            1.0_f32
+        } else if a <= -h {
+            0.0_f32
+        } else if w2 < 0.0001_f32 {
+            @gpu_clamp(a / @gpu_max(w1, 0.0001_f32) + 0.5_f32, 0.0_f32, 1.0_f32)
+        } else if a <= -c {
+            let t = a + h;
+            (t * t) / (2.0_f32 * w1 * w2)
+        } else if a <= c {
+            w2 / (2.0_f32 * w1) + (a + c) / w1
+        } else {
+            let t = h - a;
+            1.0_f32 - (t * t) / (2.0_f32 * w1 * w2)
+        }
+    };
+    return cov;
+}
+
+/// Analytical clockwise perimeter arclength coordinate around a rounded rectangle
+/// (exact C0 continuity across all 4 straight edges & 4 rounded corner quadrants).
+fn rounded_rect_perimeter_pos(p: f32x2, hs: f32x2, radii: f32x4) -> f32 {
+    let max_r = @gpu_min(hs.x, hs.y);
+    let r_tl = @gpu_clamp(radii.x, 0.0_f32, max_r);
+    let r_tr = @gpu_clamp(radii.y, 0.0_f32, max_r);
+    let r_br = @gpu_clamp(radii.z, 0.0_f32, max_r);
+    let r_bl = @gpu_clamp(radii.w, 0.0_f32, max_r);
+
+    let w_top = @gpu_max(hs.x * 2.0_f32 - r_tl - r_tr, 0.0_f32);
+    let w_right = @gpu_max(hs.y * 2.0_f32 - r_tr - r_br, 0.0_f32);
+    let w_bot = @gpu_max(hs.x * 2.0_f32 - r_br - r_bl, 0.0_f32);
+    let w_left = @gpu_max(hs.y * 2.0_f32 - r_bl - r_tl, 0.0_f32);
+
+    let c_tr = 1.5707963_f32 * r_tr;
+    let c_br = 1.5707963_f32 * r_br;
+    let c_bl = 1.5707963_f32 * r_bl;
+    let c_tl = 1.5707963_f32 * r_tl;
+
+    let dh = hs.y - @gpu_abs(p.y);
+    let dv = hs.x - @gpu_abs(p.x);
+    let pos_top = @gpu_clamp(p.x + (hs.x - r_tl), 0.0_f32, w_top);
+    let pos_bot = w_top + c_tr + w_right + c_br + @gpu_clamp((hs.x - r_br) - p.x, 0.0_f32, w_bot);
+    let pos_h: f32 = if p.y <= 0.0_f32 { pos_top } else { pos_bot };
+    let pos_right = w_top + c_tr + @gpu_clamp(p.y + (hs.y - r_tr), 0.0_f32, w_right);
+    let pos_left = w_top + c_tr + w_right + c_br + w_bot + c_bl + @gpu_clamp((hs.y - r_bl) - p.y, 0.0_f32, w_left);
+    let pos_v: f32 = if p.x >= 0.0_f32 { pos_right } else { pos_left };
+    var res: f32 = if dh <= dv { pos_h } else { pos_v };
+
+    // Structured corner-quadrant overrides (no && / early return -> native structured SPIR-V!)
+    let in_tl = @gpu_min(r_tl - 0.01_f32, @gpu_min(-(hs.x - r_tl) - p.x, -(hs.y - r_tl) - p.y));
+    if in_tl > 0.0_f32 {
+        let dx = -(hs.x - r_tl) - p.x;
+        let dy = -(hs.y - r_tl) - p.y;
+        res = w_top + c_tr + w_right + c_br + w_bot + c_bl + w_left + c_tl * (dy / @gpu_max(dx + dy, 0.0001_f32));
+    }
+    let in_bl = @gpu_min(r_bl - 0.01_f32, @gpu_min(-(hs.x - r_bl) - p.x, p.y - (hs.y - r_bl)));
+    if in_bl > 0.0_f32 {
+        let dx = -(hs.x - r_bl) - p.x;
+        let dy = p.y - (hs.y - r_bl);
+        res = w_top + c_tr + w_right + c_br + w_bot + c_bl * (dx / @gpu_max(dx + dy, 0.0001_f32));
+    }
+    let in_br = @gpu_min(r_br - 0.01_f32, @gpu_min(p.x - (hs.x - r_br), p.y - (hs.y - r_br)));
+    if in_br > 0.0_f32 {
+        let dx = p.x - (hs.x - r_br);
+        let dy = p.y - (hs.y - r_br);
+        res = w_top + c_tr + w_right + c_br * (dy / @gpu_max(dx + dy, 0.0001_f32));
+    }
+    let in_tr = @gpu_min(r_tr - 0.01_f32, @gpu_min(p.x - (hs.x - r_tr), -(hs.y - r_tr) - p.y));
+    if in_tr > 0.0_f32 {
+        let dx = p.x - (hs.x - r_tr);
+        let dy = -(hs.y - r_tr) - p.y;
+        res = w_top + c_tr * (dx / @gpu_max(dx + dy, 0.0001_f32));
+    }
+    return res;
+}
+
+/// Analytical anti-aliased dashed-border coverage (6.0px on / 4.0px off logical, scaled by `dash_scale`).
+fn dashed_border_alpha(p: f32x2, hs: f32x2, radii: f32x4, dash_scale: f32) -> f32 {
+    let ds = @gpu_max(dash_scale, 0.25_f32);
+    let period = 10.0_f32 * ds;
+    let half_dash = 3.0_f32 * ds;
+    let split = 8.0_f32 * ds;
+    let s = rounded_rect_perimeter_pos(p, hs, radii);
+    let phase = s - @gpu_floor(s / period) * period;
+    let sd: f32 = if phase <= split {
+        @gpu_abs(phase - half_dash) - half_dash
+    } else {
+        period - phase
+    };
+    return 1.0_f32 - @gpu_smoothstep(-0.5_f32, 0.5_f32, sd);
 }
 
 /// Fast analytical `erf(x)` approximation (max error < 1.5e-4) used by Zed GPUI shadows.
@@ -49,6 +173,21 @@ fn blur_along_x(x: f32, y: f32, sigma: f32, corner: f32, half_size: f32x2) -> f3
     return 0.5_f32 * (e0 - e1);
 }
 
+fn shadow_tap(
+    p: f32x2,
+    half_size: f32x2,
+    r: f32,
+    s: f32,
+    sample_y: f32,
+    inv_s2: f32,
+    norm: f32,
+    step: f32,
+) -> f32 {
+    let g = norm * @gpu_exp(-(sample_y * sample_y) * inv_s2);
+    let bx = blur_along_x(p.x, p.y - sample_y, s, r, half_size);
+    return bx * g * step;
+}
+
 fn shadow_rounded_box_alpha(p: f32x2, half_size: f32x2, corner: f32, sigma: f32) -> f32 {
     let s = @gpu_max(sigma, 0.5_f32);
     let r = @gpu_clamp(corner, 0.0_f32, @gpu_min(half_size.x, half_size.y));
@@ -60,22 +199,18 @@ fn shadow_rounded_box_alpha(p: f32x2, half_size: f32x2, corner: f32, sigma: f32)
     let y0 = start + step * 0.5_f32;
     let inv_s2 = 1.0_f32 / (2.0_f32 * s * s);
     let norm = 0.39894228_f32 / s;
-    var acc: f32 = 0.0_f32;
-    var i: u32 = 0_u32;
-    while i < 4_u32 {
-        let fi = i.to_float.[f32]();
-        let sample_y = y0 + fi * step;
-        let g = norm * @gpu_exp(-(sample_y * sample_y) * inv_s2);
-        let bx = blur_along_x(p.x, p.y - sample_y, s, r, half_size);
-        acc = acc + bx * g * step;
-        i = i +% 1_u32;
-    }
+    let acc = shadow_tap(p, half_size, r, s, y0, inv_s2, norm, step)
+        + shadow_tap(p, half_size, r, s, y0 + step, inv_s2, norm, step)
+        + shadow_tap(p, half_size, r, s, y0 + step * 2.0_f32, inv_s2, norm, step)
+        + shadow_tap(p, half_size, r, s, y0 + step * 3.0_f32, inv_s2, norm, step);
     return @gpu_clamp(acc, 0.0_f32, 1.0_f32);
 }
 
 fn unit_quad_uv(vi: u32) -> f32x2 {
-    let ux: f32 = if (vi == 1_u32) || (vi == 2_u32) || (vi == 5_u32) { 1.0_f32 } else { 0.0_f32 };
-    let uy: f32 = if (vi == 2_u32) || (vi == 4_u32) || (vi == 5_u32) { 1.0_f32 } else { 0.0_f32 };
+    // Bitmasks for unit quad vertices: ux=1 on {1,2,5} (0x26), uy=1 on {2,4,5} (0x34) -> 0 branches!
+    let sh = vi & 7_u32;
+    let ux = ((0x26_u32 >> sh) & 1_u32).to_float.[f32]();
+    let uy = ((0x34_u32 >> sh) & 1_u32).to_float.[f32]();
     return f32x2.{ ux, uy };
 }
 
@@ -104,6 +239,7 @@ pub struct QuadVsOut {
     @location(7) pub border_widths: f32x4;
     @location(8) pub uv: f32x2;
     @location(9) pub flags: u32;
+    @location(10) pub dash_scale: f32;
 }
 
 @gpu(.Vertex)
@@ -119,6 +255,11 @@ pub fn quad_vs(
     let py = q.bounds.y + u.y * q.bounds.w;
     let hs = f32x2.{ q.bounds.z * 0.5_f32, q.bounds.w * 0.5_f32 };
     let lp = f32x2.{ (u.x - 0.5_f32) * q.bounds.z, (u.y - 0.5_f32) * q.bounds.w };
+    let ds: f32 = if q._pad0 == 0_u32 {
+        1.0_f32
+    } else {
+        @gpu_clamp(q._pad0.to_float.[f32]() * (1.0_f32 / 256.0_f32), 0.25_f32, 8.0_f32)
+    };
     return QuadVsOut.{
         pos: px_to_ndc(px, py, viewport),
         local_pos: lp,
@@ -131,6 +272,7 @@ pub fn quad_vs(
         border_widths: q.border_widths,
         uv: u,
         flags: q.flags,
+        dash_scale: ds,
     };
 }
 
@@ -146,32 +288,29 @@ pub fn quad_fs(
     @location(7) border_widths: f32x4,
     @location(8) uv: f32x2,
     @location(9) flags: u32,
+    @location(10) dash_scale: f32,
 ) -> f32x4 {
     let fc = @gpu_frag_coord();
-    if fc.x < clip_mask.x || fc.y < clip_mask.y || fc.x > clip_mask.z || fc.y > clip_mask.w {
+    let clip_min = @gpu_min(@gpu_min(fc.x - clip_mask.x, fc.y - clip_mask.y), @gpu_min(clip_mask.z - fc.x, clip_mask.w - fc.y));
+    if clip_min < 0.0_f32 {
         @gpu_discard();
     }
-    let outer_d = rounded_rect_sdf(local_pos, half_size, corner_radii);
-    let outer_alpha = 1.0_f32 - @gpu_smoothstep(-0.5_f32, 0.5_f32, outer_d);
-    if outer_alpha <= 0.001_f32 {
+    let outer_cov = rounded_rect_coverage(local_pos, half_size, corner_radii);
+    if outer_cov <= 0.001_f32 {
         @gpu_discard();
     }
 
     let gmode = flags & 3_u32;
-    let t: f32 = if gmode == 1_u32 {
-        uv.y
-    } else if gmode == 2_u32 {
-        uv.x
-    } else if gmode == 3_u32 {
-        (uv.x + uv.y) * 0.5_f32
-    } else {
-        0.0_f32
-    };
+    let is_v: f32 = if gmode == 1_u32 { 1.0_f32 } else { 0.0_f32 };
+    let is_h: f32 = if gmode == 2_u32 { 1.0_f32 } else { 0.0_f32 };
+    let is_d: f32 = if gmode == 3_u32 { 1.0_f32 } else { 0.0_f32 };
+    let t = uv.y * is_v + uv.x * is_h + ((uv.x + uv.y) * 0.5_f32) * is_d;
     let fill = @gpu_mix(bg_color, bg_color_end, t);
 
     let max_bw = @gpu_max(@gpu_max(border_widths.x, border_widths.y), @gpu_max(border_widths.z, border_widths.w));
     var col = fill;
-    if max_bw > 0.001_f32 && border_color.w > 0.001_f32 {
+    var solid_border_mix: f32 = 0.0_f32;
+    if @gpu_min(max_bw, border_color.w) > 0.001_f32 {
         let bx = if local_pos.x < 0.0_f32 { border_widths.w } else { border_widths.y };
         let by = if local_pos.y < 0.0_f32 { border_widths.x } else { border_widths.z };
         let bw = @gpu_max(bx, by);
@@ -189,8 +328,18 @@ pub fn quad_fs(
             @gpu_max(corner_radii.z - bw, 0.0_f32),
             @gpu_max(corner_radii.w - bw, 0.0_f32),
         };
-        let inner_d = rounded_rect_sdf(inner_lp, inner_hs, inner_r);
-        let border_mix = @gpu_smoothstep(-0.5_f32, 0.5_f32, inner_d);
+        let inner_cov = @gpu_min(rounded_rect_coverage(inner_lp, inner_hs, inner_r), outer_cov);
+        solid_border_mix = @gpu_clamp(
+            (outer_cov - inner_cov) / @gpu_max(outer_cov, 0.0001_f32),
+            0.0_f32,
+            1.0_f32,
+        );
+        var border_mix = solid_border_mix;
+        if (flags & 4_u32) != 0_u32 {
+            if border_mix > 0.001_f32 {
+                border_mix = border_mix * dashed_border_alpha(local_pos, half_size, corner_radii, dash_scale);
+            }
+        }
         let ba = border_color.w * border_mix;
         let fa = fill.w * (1.0_f32 - ba);
         let oa = ba + fa;
@@ -205,7 +354,30 @@ pub fn quad_fs(
         }
     }
 
-    let a = col.w * outer_alpha;
+    if (flags & 8_u32) != 0_u32 {
+        let spec_raw = (flags >> 16_u32) & 0xFF_u32;
+        let spec_a: f32 = if spec_raw == 0_u32 { 0.08_f32 } else { spec_raw.to_float.[f32]() * (1.0_f32 / 255.0_f32) };
+        let dist_top = local_pos.y + half_size.y;
+        let spec_cy = border_widths.x + 0.5_f32;
+        let spec_d = @gpu_abs(dist_top - spec_cy) - 0.5_f32;
+        let spec_y = 1.0_f32 - @gpu_smoothstep(-0.25_f32, 0.25_f32, spec_d);
+        let left_ok = @gpu_smoothstep(border_widths.w - 0.25_f32, border_widths.w + 0.25_f32, local_pos.x + half_size.x);
+        let right_ok = @gpu_smoothstep(border_widths.y - 0.25_f32, border_widths.y + 0.25_f32, half_size.x - local_pos.x);
+        let sa = spec_a * spec_y * left_ok * right_ok * (1.0_f32 - solid_border_mix);
+        if sa > 0.0001_f32 {
+            let rem_a = col.w * (1.0_f32 - sa);
+            let oa = sa + rem_a;
+            let inv = 1.0_f32 / @gpu_max(oa, 0.0001_f32);
+            col = f32x4.{
+                (sa + col.x * rem_a) * inv,
+                (sa + col.y * rem_a) * inv,
+                (sa + col.z * rem_a) * inv,
+                oa,
+            };
+        }
+    }
+
+    let a = col.w * outer_cov;
     return f32x4.{ col.x * a, col.y * a, col.z * a, a };
 }
 
@@ -267,7 +439,8 @@ pub fn shadow_fs(
     @location(5) blur_radius: f32,
 ) -> f32x4 {
     let fc = @gpu_frag_coord();
-    if fc.x < clip_mask.x || fc.y < clip_mask.y || fc.x > clip_mask.z || fc.y > clip_mask.w {
+    let clip_min = @gpu_min(@gpu_min(fc.x - clip_mask.x, fc.y - clip_mask.y), @gpu_min(clip_mask.z - fc.x, clip_mask.w - fc.y));
+    if clip_min < 0.0_f32 {
         @gpu_discard();
     }
     let r = select_corner_radius(local_pos, corner_radii);
@@ -326,7 +499,8 @@ pub fn underline_fs(
     @location(5) wavy: u32,
 ) -> f32x4 {
     let fc = @gpu_frag_coord();
-    if fc.x < clip_mask.x || fc.y < clip_mask.y || fc.x > clip_mask.z || fc.y > clip_mask.w {
+    let clip_min = @gpu_min(@gpu_min(fc.x - clip_mask.x, fc.y - clip_mask.y), @gpu_min(clip_mask.z - fc.x, clip_mask.w - fc.y));
+    if clip_min < 0.0_f32 {
         @gpu_discard();
     }
     let half_t = @gpu_max(thickness, 1.0_f32) * 0.5_f32;
@@ -389,7 +563,8 @@ pub fn mono_fs(
     @location(2) color: f32x4,
 ) -> f32x4 {
     let fc = @gpu_frag_coord();
-    if fc.x < clip_mask.x || fc.y < clip_mask.y || fc.x > clip_mask.z || fc.y > clip_mask.w {
+    let clip_min = @gpu_min(@gpu_min(fc.x - clip_mask.x, fc.y - clip_mask.y), @gpu_min(clip_mask.z - fc.x, clip_mask.w - fc.y));
+    if clip_min < 0.0_f32 {
         @gpu_discard();
     }
     let cov = atlas.sample(uv).x;
@@ -413,6 +588,8 @@ pub struct PolyVsOut {
     @location(3) pub clip_mask: f32x4;
     @location(4) pub tint: f32x4;
     @location(5) pub corner_radii: f32x4;
+    @location(6) pub flags: u32;
+    @location(7) pub atlas_dim: f32x2;
 }
 
 @gpu(.Vertex)
@@ -426,9 +603,16 @@ pub fn poly_vs(
     let u = unit_quad_uv(vi);
     let px = s.bounds.x + u.x * s.bounds.z;
     let py = s.bounds.y + u.y * s.bounds.w;
+    let rot = (s.flags >> 2_u32) & 3_u32;
+    let r0: f32 = if rot == 0_u32 { 1.0_f32 } else { 0.0_f32 };
+    let r1: f32 = if rot == 1_u32 { 1.0_f32 } else { 0.0_f32 };
+    let r2: f32 = if rot == 2_u32 { 1.0_f32 } else { 0.0_f32 };
+    let r3: f32 = if rot == 3_u32 { 1.0_f32 } else { 0.0_f32 };
+    let sx = u.x * r0 + u.y * r1 + (1.0_f32 - u.x) * r2 + (1.0_f32 - u.y) * r3;
+    let sy = u.y * r0 + (1.0_f32 - u.x) * r1 + (1.0_f32 - u.y) * r2 + u.x * r3;
     let uv = f32x2.{
-        @gpu_mix(s.uv_bounds.x, s.uv_bounds.z, u.x),
-        @gpu_mix(s.uv_bounds.y, s.uv_bounds.w, u.y),
+        @gpu_mix(s.uv_bounds.x, s.uv_bounds.z, sx),
+        @gpu_mix(s.uv_bounds.y, s.uv_bounds.w, sy),
     };
     let hs = f32x2.{ s.bounds.z * 0.5_f32, s.bounds.w * 0.5_f32 };
     let lp = f32x2.{ (u.x - 0.5_f32) * s.bounds.z, (u.y - 0.5_f32) * s.bounds.w };
@@ -440,6 +624,8 @@ pub fn poly_vs(
         clip_mask: s.clip_mask,
         tint: s.tint,
         corner_radii: s.corner_radii,
+        flags: s.flags,
+        atlas_dim: f32x2.{ viewport.z, viewport.w },
     };
 }
 
@@ -452,20 +638,40 @@ pub fn poly_fs(
     @location(3) clip_mask: f32x4,
     @location(4) tint: f32x4,
     @location(5) corner_radii: f32x4,
+    @location(6) flags: u32,
+    @location(7) atlas_dim: f32x2,
 ) -> f32x4 {
     let fc = @gpu_frag_coord();
-    if fc.x < clip_mask.x || fc.y < clip_mask.y || fc.x > clip_mask.z || fc.y > clip_mask.w {
+    let clip_min = @gpu_min(@gpu_min(fc.x - clip_mask.x, fc.y - clip_mask.y), @gpu_min(clip_mask.z - fc.x, clip_mask.w - fc.y));
+    if clip_min < 0.0_f32 {
         @gpu_discard();
     }
-    let d = rounded_rect_sdf(local_pos, half_size, corner_radii);
-    let mask_a = 1.0_f32 - @gpu_smoothstep(-0.5_f32, 0.5_f32, d);
+    let mask_a = rounded_rect_coverage(local_pos, half_size, corner_radii);
     if mask_a <= 0.001_f32 {
         @gpu_discard();
     }
-    let tex = atlas.sample(uv);
-    let r = tex.x * tint.x;
-    let g = tex.y * tint.y;
-    let b = tex.z * tint.z;
+    var sample_uv = uv;
+    if (flags & 1_u32) != 0_u32 {
+        if @gpu_min(atlas_dim.x, atlas_dim.y) > 1.5_f32 {
+            let cu = @gpu_clamp(uv.x, 0.0_f32, 1.0_f32);
+            let cv = @gpu_clamp(uv.y, 0.0_f32, 1.0_f32);
+            let tx = @gpu_min(@gpu_floor(cu * atlas_dim.x), atlas_dim.x - 1.0_f32);
+            let ty = @gpu_min(@gpu_floor(cv * atlas_dim.y), atlas_dim.y - 1.0_f32);
+            sample_uv = f32x2.{ (tx + 0.5_f32) / atlas_dim.x, (ty + 0.5_f32) / atlas_dim.y };
+        }
+    }
+    let tex = atlas.sample(sample_uv);
+    var tr = tex.x;
+    var tg = tex.y;
+    var tb = tex.z;
+    if (flags & 2_u32) != 0_u32 {
+        tr = @gpu_clamp(1.0_f32 - tr, 0.0_f32, 1.0_f32);
+        tg = @gpu_clamp(1.0_f32 - tg, 0.0_f32, 1.0_f32);
+        tb = @gpu_clamp(1.0_f32 - tb, 0.0_f32, 1.0_f32);
+    }
+    let r = tr * tint.x;
+    let g = tg * tint.y;
+    let b = tb * tint.z;
     let a = tex.w * tint.w * mask_a;
     return f32x4.{ r * a, g * a, b * a, a };
 }
@@ -501,7 +707,8 @@ pub fn path_fs(
     @location(1) clip_mask: f32x4,
 ) -> f32x4 {
     let fc = @gpu_frag_coord();
-    if fc.x < clip_mask.x || fc.y < clip_mask.y || fc.x > clip_mask.z || fc.y > clip_mask.w {
+    let clip_min = @gpu_min(@gpu_min(fc.x - clip_mask.x, fc.y - clip_mask.y), @gpu_min(clip_mask.z - fc.x, clip_mask.w - fc.y));
+    if clip_min < 0.0_f32 {
         @gpu_discard();
     }
     let a = color.w;

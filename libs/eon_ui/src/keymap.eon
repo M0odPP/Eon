@@ -53,14 +53,35 @@ impl KeyBinding {
     }
 }
 
-pub const MAX_KEYBINDINGS: usize = 96_usize;
+pub const MAX_KEYBINDINGS: usize = 256_usize;
+pub const MAX_CONTEXTS: usize = 64_usize;
+
+/// Hierarchical key-dispatch context node (child -> parent walk halts at any `is_barrier` node).
+pub struct ContextNode {
+    pub parent_id: u16;
+    pub is_barrier: bool;
+    pub configured: bool;
+}
+
+impl ContextNode {
+    @inline
+    pub fn default() -> ContextNode @noalloc {
+        return ContextNode.{
+            parent_id: CTX_GLOBAL,
+            is_barrier: false,
+            configured: false,
+        };
+    }
+}
 
 pub struct Keymap {
-    bindings: [96]KeyBinding;
+    bindings: [256]KeyBinding;
     pub len: usize;
+    contexts: [64]ContextNode;
 }
 
 impl Keymap {
+    @noinline
     pub fn new() -> Keymap {
         let empty = KeyBinding.{
             key: .Unknown,
@@ -70,13 +91,54 @@ impl Keymap {
             action_id: ACTION_NONE,
         };
         return Keymap.{
-            bindings: [empty; 96],
+            bindings: [empty; 256],
             len: 0_usize,
+            contexts: [ContextNode.default(); 64],
         };
     }
 
     pub fn clear(self: *mut Self) {
         self.len = 0_usize;
+    }
+
+    pub fn clear_contexts(self: *mut Self) {
+        var i: usize = 0_usize;
+        while i < MAX_CONTEXTS {
+            self.contexts[i] = ContextNode.default();
+            i = i +% 1_usize;
+        }
+    }
+
+    /// Configure parent relationship and optional `Barrier` flag for `ctx` (`1..MAX_CONTEXTS-1`).
+    /// When `is_barrier == true`, `dispatch_key` matches bindings on `ctx` itself and then HALTS
+    /// instead of propagating to `parent` or `CTX_GLOBAL` (blocking global shortcuts in
+    /// `TextInput`, `Modal`, `QuickLook`, `TerminalDrawer`, etc.).
+    pub fn set_context_parent(self: *mut Self, ctx: u16, parent: u16, is_barrier: bool) {
+        let idx = ctx.widen.[usize]();
+        if idx == 0_usize || idx >= MAX_CONTEXTS {
+            return;
+        }
+        self.contexts[idx] = ContextNode.{
+            parent_id: parent,
+            is_barrier: is_barrier,
+            configured: true,
+        };
+    }
+
+    pub fn context_parent(self: *Self, ctx: u16) -> u16 {
+        let idx = ctx.widen.[usize]();
+        if idx == 0_usize || idx >= MAX_CONTEXTS {
+            return CTX_GLOBAL;
+        }
+        return self.contexts[idx].parent_id;
+    }
+
+    pub fn is_context_barrier(self: *Self, ctx: u16) -> bool {
+        let idx = ctx.widen.[usize]();
+        if idx == 0_usize || idx >= MAX_CONTEXTS {
+            return false;
+        }
+        return self.contexts[idx].is_barrier;
     }
 
     pub fn bind(self: *mut Self, kb: KeyBinding) -> bool {
@@ -86,6 +148,17 @@ impl Keymap {
         self.bindings[self.len] = kb;
         self.len = self.len +% 1_usize;
         return true;
+    }
+
+    pub fn bind_in_context(
+        self: *mut Self,
+        context_id: u16,
+        key: events.Key,
+        mods_req: u8,
+        mods_mask: u8,
+        action_id: u32,
+    ) -> bool {
+        return self.bind(KeyBinding.in_context(key, mods_req, mods_mask, context_id, action_id));
     }
 
     pub fn bind_key(self: *mut Self, key: events.Key, action_id: u32) -> bool {
@@ -98,7 +171,12 @@ impl Keymap {
         } else {
             events.MOD_CTRL
         };
-        return self.bind(KeyBinding.with_mods(key, prim, prim | events.MOD_ALT, action_id));
+        return self.bind(KeyBinding.with_mods(
+            key,
+            prim,
+            events.MOD_SHIFT | events.MOD_CTRL | events.MOD_ALT | events.MOD_META,
+            action_id,
+        ));
     }
 
     pub fn bind_shift(self: *mut Self, key: events.Key, action_id: u32) -> bool {
@@ -110,29 +188,440 @@ impl Keymap {
         ));
     }
 
-    /// Match contextual bindings first (most recent wins), then fall back to `CTX_GLOBAL`.
-    pub fn match_key(self: *Self, key: events.Key, mods: events.Modifiers, active_ctx: u16) -> u32 {
+    fn match_exact_ctx(self: *Self, key: events.Key, mods: events.Modifiers, ctx_id: u16) -> u32 {
         let n = if self.len <= MAX_KEYBINDINGS { self.len } else { MAX_KEYBINDINGS };
-        // Pass 1: exact context match (newest first)
-        if active_ctx != CTX_GLOBAL {
-            var i = n;
-            while i > 0_usize {
-                i = i - 1_usize;
-                let b = self.bindings[i];
-                if b.context_id == active_ctx && b.key == key && ((mods.bits & b.mods_mask) == b.mods_req) {
-                    return b.action_id;
-                }
-            }
-        }
-        // Pass 2: global bindings (newest first)
-        var j = n;
-        while j > 0_usize {
-            j = j - 1_usize;
-            let b = self.bindings[j];
-            if b.context_id == CTX_GLOBAL && b.key == key && ((mods.bits & b.mods_mask) == b.mods_req) {
+        var i = n;
+        while i > 0_usize {
+            i = i - 1_usize;
+            let b = self.bindings[i];
+            if b.context_id == ctx_id && b.key == key && ((mods.bits & b.mods_mask) == b.mods_req) {
                 return b.action_id;
             }
         }
         return ACTION_NONE;
     }
+
+    /// Walk `active_ctx -> parent -> ... -> CTX_GLOBAL` (newest binding wins within each context),
+    /// halting immediately at any context marked `is_barrier == true` if not explicitly bound there,
+    /// and terminating on the first revisit if a context parent cycle exists.
+    pub fn dispatch_key(self: *Self, key: events.Key, mods: events.Modifiers, active_ctx: u16) -> u32 {
+        var cur = active_ctx;
+        var visited: u64 = 0_u64;
+        var depth: usize = 0_usize;
+        while depth < MAX_CONTEXTS {
+            let idx = cur.widen.[usize]();
+            if idx < 64_usize {
+                let bit = 1_u64 <<% (idx.trunc.[u64]() & 63_u64);
+                if (visited & bit) != 0_u64 {
+                    return ACTION_NONE;
+                }
+                visited = visited | bit;
+            }
+            let act = self.match_exact_ctx(key, mods, cur);
+            if act != ACTION_NONE {
+                return act;
+            }
+            if cur == CTX_GLOBAL {
+                return ACTION_NONE;
+            }
+            if idx >= MAX_CONTEXTS {
+                cur = CTX_GLOBAL;
+            } else {
+                let node = self.contexts[idx];
+                if node.is_barrier {
+                    return ACTION_NONE;
+                }
+                let next = node.parent_id;
+                if next == cur {
+                    return ACTION_NONE;
+                }
+                cur = next;
+            }
+            depth = depth +% 1_usize;
+        }
+        return ACTION_NONE;
+    }
+
+    /// Backwards-compatible alias delegating to hierarchical `dispatch_key`.
+    pub fn match_key(self: *Self, key: events.Key, mods: events.Modifiers, active_ctx: u16) -> u32 {
+        return self.dispatch_key(key, mods, active_ctx);
+    }
+}
+
+// ============================================================================
+// Generic Zero-Alloc Typed Keymap & Action Sink (`TypedKeymap[A]`, `ActionSink[A]`)
+// ============================================================================
+
+pub const MAX_TYPED_BINDINGS: usize = 256_usize;
+pub const MAX_TYPED_CONTEXTS: usize = 32_usize;
+pub const MAX_ACTION_SINK: usize = 64_usize;
+
+pub struct TypedBinding[A] {
+    pub key: events.Key;
+    pub mods_req: u8;
+    pub mods_mask: u8;
+    pub context_id: u16;
+    pub action: A;
+}
+
+impl[A] TypedBinding[A] {
+    @inline
+    pub fn simple(key: events.Key, action: A) -> TypedBinding[A] @noalloc {
+        let b: TypedBinding[A] = TypedBinding.{
+            key: key,
+            mods_req: 0_u8,
+            mods_mask: events.MOD_CTRL | events.MOD_ALT | events.MOD_META,
+            context_id: CTX_GLOBAL,
+            action: action,
+        };
+        return b;
+    }
+
+    @inline
+    pub fn with_mods(key: events.Key, mods_req: u8, mods_mask: u8, action: A) -> TypedBinding[A] @noalloc {
+        let b: TypedBinding[A] = TypedBinding.{
+            key: key,
+            mods_req: mods_req,
+            mods_mask: mods_mask,
+            context_id: CTX_GLOBAL,
+            action: action,
+        };
+        return b;
+    }
+
+    @inline
+    pub fn in_context(key: events.Key, mods_req: u8, mods_mask: u8, context_id: u16, action: A) -> TypedBinding[A] @noalloc {
+        let b: TypedBinding[A] = TypedBinding.{
+            key: key,
+            mods_req: mods_req,
+            mods_mask: mods_mask,
+            context_id: context_id,
+            action: action,
+        };
+        return b;
+    }
+}
+
+/// Generic fixed-capacity hierarchical typed keymap (256 bindings, 32 context nodes with
+/// `is_barrier` halting, layout-independent `physical_key` fallback matching, collision query).
+pub struct TypedKeymap[A] {
+    bindings: [256]?TypedBinding[A];
+    pub len: usize;
+    contexts: [32]ContextNode;
+}
+
+impl[A] TypedKeymap[A] {
+    @noinline
+    pub fn new() -> TypedKeymap[A] {
+        let none_b: ?TypedBinding[A] = null;
+        let km: TypedKeymap[A] = TypedKeymap.{
+            bindings: [none_b; 256],
+            len: 0_usize,
+            contexts: [ContextNode.default(); 32],
+        };
+        return km;
+    }
+
+    pub fn clear(self: *mut Self) @noalloc {
+        var i: usize = 0_usize;
+        while i < self.len && i < MAX_TYPED_BINDINGS {
+            self.bindings[i] = null;
+            i = i +% 1_usize;
+        }
+        self.len = 0_usize;
+    }
+
+    pub fn clear_contexts(self: *mut Self) @noalloc {
+        var i: usize = 0_usize;
+        while i < MAX_TYPED_CONTEXTS {
+            self.contexts[i] = ContextNode.default();
+            i = i +% 1_usize;
+        }
+    }
+
+    pub fn set_context_parent(self: *mut Self, ctx: u16, parent: u16, is_barrier: bool) @noalloc {
+        let idx = ctx.widen.[usize]();
+        if idx == 0_usize || idx >= MAX_TYPED_CONTEXTS {
+            return;
+        }
+        self.contexts[idx] = ContextNode.{
+            parent_id: parent,
+            is_barrier: is_barrier,
+            configured: true,
+        };
+    }
+
+    pub fn context_parent(self: *Self, ctx: u16) -> u16 @noalloc {
+        let idx = ctx.widen.[usize]();
+        if idx == 0_usize || idx >= MAX_TYPED_CONTEXTS {
+            return CTX_GLOBAL;
+        }
+        return self.contexts[idx].parent_id;
+    }
+
+    pub fn is_context_barrier(self: *Self, ctx: u16) -> bool @noalloc {
+        let idx = ctx.widen.[usize]();
+        if idx == 0_usize || idx >= MAX_TYPED_CONTEXTS {
+            return false;
+        }
+        return self.contexts[idx].is_barrier;
+    }
+
+    /// Returns `true` if `(ctx, key, mods_req)` collides with an existing binding in `ctx`.
+    pub fn has_collision(self: *Self, ctx: u16, key: events.Key, mods_req: u8) -> bool @noalloc {
+        let n = if self.len <= MAX_TYPED_BINDINGS { self.len } else { MAX_TYPED_BINDINGS };
+        var i: usize = 0_usize;
+        while i < n {
+            if let b = self.bindings[i] {
+                if b.context_id == ctx && b.key == key && ((mods_req & b.mods_mask) == b.mods_req) {
+                    return true;
+                }
+            }
+            i = i +% 1_usize;
+        }
+        return false;
+    }
+
+    pub fn bind(self: *mut Self, kb: TypedBinding[A]) -> bool @noalloc {
+        if self.len >= MAX_TYPED_BINDINGS {
+            return false;
+        }
+        self.bindings[self.len] = kb;
+        self.len = self.len +% 1_usize;
+        return true;
+    }
+
+    pub fn bind_checked(self: *mut Self, kb: TypedBinding[A]) -> bool @noalloc {
+        if self.has_collision(kb.context_id, kb.key, kb.mods_req) {
+            return false;
+        }
+        return self.bind(kb);
+    }
+
+    pub fn bind_in_context(
+        self: *mut Self,
+        context_id: u16,
+        key: events.Key,
+        mods_req: u8,
+        mods_mask: u8,
+        action: A,
+    ) -> bool @noalloc {
+        let kb: TypedBinding[A] = TypedBinding.{
+            key: key,
+            mods_req: mods_req,
+            mods_mask: mods_mask,
+            context_id: context_id,
+            action: action,
+        };
+        return self.bind(kb);
+    }
+
+    pub fn bind_key(self: *mut Self, key: events.Key, action: A) -> bool @noalloc {
+        let kb: TypedBinding[A] = TypedBinding.{
+            key: key,
+            mods_req: 0_u8,
+            mods_mask: events.MOD_CTRL | events.MOD_ALT | events.MOD_META,
+            context_id: CTX_GLOBAL,
+            action: action,
+        };
+        return self.bind(kb);
+    }
+
+    pub fn bind_primary(self: *mut Self, key: events.Key, action: A) -> bool @noalloc {
+        let prim: u8 = comptime if @target_os() == .MacOS || @target_os() == .IOS {
+            events.MOD_META
+        } else {
+            events.MOD_CTRL
+        };
+        let kb: TypedBinding[A] = TypedBinding.{
+            key: key,
+            mods_req: prim,
+            mods_mask: events.MOD_SHIFT | events.MOD_CTRL | events.MOD_ALT | events.MOD_META,
+            context_id: CTX_GLOBAL,
+            action: action,
+        };
+        return self.bind(kb);
+    }
+
+    pub fn bind_shift(self: *mut Self, key: events.Key, action: A) -> bool @noalloc {
+        let kb: TypedBinding[A] = TypedBinding.{
+            key: key,
+            mods_req: events.MOD_SHIFT,
+            mods_mask: events.MOD_SHIFT | events.MOD_CTRL | events.MOD_ALT | events.MOD_META,
+            context_id: CTX_GLOBAL,
+            action: action,
+        };
+        return self.bind(kb);
+    }
+
+    fn match_exact_key_in_ctx(self: *Self, key: events.Key, mods: events.Modifiers, ctx_id: u16) -> ?A @noalloc {
+        if key == .Unknown {
+            return null;
+        }
+        let n = if self.len <= MAX_TYPED_BINDINGS { self.len } else { MAX_TYPED_BINDINGS };
+        var i = n;
+        while i > 0_usize {
+            i = i - 1_usize;
+            if let b = self.bindings[i] {
+                if b.context_id == ctx_id && b.key == key && ((mods.bits & b.mods_mask) == b.mods_req) {
+                    return b.action;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Walk `active_ctx -> parent -> ... -> CTX_GLOBAL` (newest binding wins within each context).
+    /// Tries logical `key` first, then falls back to layout-independent `physical_key` within the
+    /// same context. Halts immediately at any `is_barrier == true` context (and guards parent cycles).
+    pub fn dispatch_key(
+        self: *Self,
+        key: events.Key,
+        physical_key: events.Key,
+        mods: events.Modifiers,
+        active_ctx: u16,
+    ) -> ?A @noalloc {
+        var cur = active_ctx;
+        var visited: u32 = 0_u32;
+        var depth: usize = 0_usize;
+        while depth < MAX_TYPED_CONTEXTS {
+            let idx = cur.widen.[usize]();
+            if idx < MAX_TYPED_CONTEXTS {
+                let bit = 1_u32 <<% (idx.trunc.[u32]() & 31_u32);
+                if (visited & bit) != 0_u32 {
+                    return null;
+                }
+                visited = visited | bit;
+            }
+            if let act = self.match_exact_key_in_ctx(key, mods, cur) {
+                return act;
+            }
+            if physical_key != .Unknown && physical_key != key {
+                if let pact = self.match_exact_key_in_ctx(physical_key, mods, cur) {
+                    return pact;
+                }
+            }
+            if cur == CTX_GLOBAL {
+                return null;
+            }
+            if idx >= MAX_TYPED_CONTEXTS {
+                cur = CTX_GLOBAL;
+            } else {
+                let node = self.contexts[idx];
+                if node.is_barrier {
+                    return null;
+                }
+                let next = node.parent_id;
+                if next == cur {
+                    return null;
+                }
+                cur = next;
+            }
+            depth = depth +% 1_usize;
+        }
+        return null;
+    }
+
+    pub fn dispatch_event(self: *Self, ke: events.KeyEvent, active_ctx: u16) -> ?A @noalloc {
+        return self.dispatch_key(ke.key, ke.physical_key, ke.mods, active_ctx);
+    }
+}
+
+/// Fixed-capacity 64-entry zero-alloc FIFO action queue for typed tagged-union UI actions.
+pub struct ActionSink[A] {
+    items: [64]?A;
+    head: usize;
+    tail: usize;
+    count: usize;
+    pub dropped: u32;
+}
+
+impl[A] ActionSink[A] {
+    @noinline
+    pub fn new() -> ActionSink[A] {
+        let none_a: ?A = null;
+        let q: ActionSink[A] = ActionSink.{
+            items: [none_a; 64],
+            head: 0_usize,
+            tail: 0_usize,
+            count: 0_usize,
+            dropped: 0_u32,
+        };
+        return q;
+    }
+
+    pub fn clear(self: *mut Self) @noalloc {
+        var i: usize = 0_usize;
+        while i < MAX_ACTION_SINK {
+            self.items[i] = null;
+            i = i +% 1_usize;
+        }
+        self.head = 0_usize;
+        self.tail = 0_usize;
+        self.count = 0_usize;
+        self.dropped = 0_u32;
+    }
+
+    @inline
+    pub fn len(self: *Self) -> usize @noalloc {
+        return self.count;
+    }
+
+    @inline
+    pub fn is_empty(self: *Self) -> bool @noalloc {
+        return self.count == 0_usize;
+    }
+
+    @inline
+    pub fn is_full(self: *Self) -> bool @noalloc {
+        return self.count >= MAX_ACTION_SINK;
+    }
+
+    pub fn push(self: *mut Self, action: A) -> bool @noalloc {
+        if self.count >= MAX_ACTION_SINK {
+            self.dropped = self.dropped +% 1_u32;
+            return false;
+        }
+        let idx = self.tail & 63_usize;
+        self.items[idx] = action;
+        self.tail = (self.tail +% 1_usize) & 63_usize;
+        self.count = self.count +% 1_usize;
+        return true;
+    }
+
+    pub fn pop(self: *mut Self) -> ?A @noalloc {
+        let cnt = self.count;
+        if cnt == 0_usize {
+            return null;
+        }
+        let idx = self.head & 63_usize;
+        let v = self.items[idx];
+        self.items[idx] = null;
+        self.head = (self.head +% 1_usize) & 63_usize;
+        self.count = cnt - 1_usize;
+        return v;
+    }
+
+    pub fn peek(self: *Self) -> ?A @noalloc {
+        if self.count == 0_usize {
+            return null;
+        }
+        let idx = self.head & 63_usize;
+        return self.items[idx];
+    }
+}
+
+/// Zero-alloc typed action dispatcher draining `sink` in FIFO order into `handler`.
+pub fn dispatch_actions[Ctx, A](
+    ctx: *mut Ctx,
+    sink: *mut ActionSink[A],
+    handler: fn(*mut Ctx, A),
+) -> usize @noalloc {
+    var dispatched: usize = 0_usize;
+    loop {
+        let act = sink.pop() orelse break;
+        handler(ctx, act);
+        dispatched = dispatched +% 1_usize;
+    }
+    return dispatched;
 }

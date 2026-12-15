@@ -1,0 +1,760 @@
+module eon_dbus.msg;
+
+import core.col;
+import core.hal;
+import eon_dbus.wire as wire;
+
+// ============================================================================
+// Pure-Eon D-Bus Message Header, Framing & Serialization (`eon_dbus.msg`)
+// Supports LE ('l') & BE ('B'), message types 1..4, header fields 1..9,
+// strict spec validation, MAX_MSG_BYTES=16 MiB, zero secret scratch copies.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`.
+// ============================================================================
+
+pub const PROTOCOL_VERSION: u8 = 1_u8;
+
+pub const FLAG_NO_REPLY_EXPECTED: u8      = 0x01_u8;
+pub const FLAG_NO_AUTO_START: u8          = 0x02_u8;
+pub const FLAG_ALLOW_INTERACTIVE_AUTH: u8 = 0x04_u8;
+
+pub const FIELD_INVALID: u8      = 0_u8;
+pub const FIELD_PATH: u8         = 1_u8;
+pub const FIELD_INTERFACE: u8    = 2_u8;
+pub const FIELD_MEMBER: u8       = 3_u8;
+pub const FIELD_ERROR_NAME: u8   = 4_u8;
+pub const FIELD_REPLY_SERIAL: u8 = 5_u8;
+pub const FIELD_DESTINATION: u8  = 6_u8;
+pub const FIELD_SENDER: u8       = 7_u8;
+pub const FIELD_SIGNATURE: u8    = 8_u8;
+pub const FIELD_UNIX_FDS: u8     = 9_u8;
+
+pub enum DbusMsgType : u8 {
+    MethodCall   = 1,
+    MethodReturn = 2,
+    Error        = 3,
+    Signal       = 4,
+}
+
+pub struct FramePeek {
+    pub ready: bool;
+    pub total_len: usize;
+    pub header_len: usize;
+    pub body_len: usize;
+    pub big_endian: bool;
+    pub msg_type: DbusMsgType;
+    pub flags: u8;
+    pub serial: u32;
+}
+
+pub linear struct DbusMessage {
+    pub msg_type: DbusMsgType;
+    pub flags: u8;
+    pub serial: u32;
+    pub reply_serial: u32;
+    pub unix_fds: u32;
+    pub big_endian: bool;
+    pub path: col.DynBuf[u8];
+    pub interface: col.DynBuf[u8];
+    pub member: col.DynBuf[u8];
+    pub error_name: col.DynBuf[u8];
+    pub destination: col.DynBuf[u8];
+    pub sender: col.DynBuf[u8];
+    pub signature: col.DynBuf[u8];
+    pub body: col.DynBuf[u8];
+}
+
+fn init_buf_from(alloc: *mut AllocCap, src: *[u8]) -> col.DynBuf[u8] ! wire.DbusError {
+    let cap = if src.len < 4_usize { 4_usize } else { src.len };
+    var b = col.DynBuf.[u8].init(alloc, cap) catch {
+        return .OutOfMemory;
+    };
+    errdefer b.destroy(alloc);
+    if src.len > 0_usize {
+        b.push_slice(alloc, src) catch {
+            return .OutOfMemory;
+        };
+    }
+    return b;
+}
+
+fn copy_into(alloc: *mut AllocCap, dst: *mut col.DynBuf[u8], src: *[u8]) -> !wire.DbusError {
+    dst.clear();
+    if src.len > 0_usize {
+        dst.push_slice(alloc, src) catch {
+            return .OutOfMemory;
+        };
+    }
+    return;
+}
+
+@inline
+fn decode_msg_type(b: u8) -> DbusMsgType ! wire.DbusError {
+    if b == 1_u8 { return .MethodCall; }
+    if b == 2_u8 { return .MethodReturn; }
+    if b == 3_u8 { return .Error; }
+    if b == 4_u8 { return .Signal; }
+    return .MalformedMessage;
+}
+
+@inline
+fn encode_msg_type(t: DbusMsgType) -> u8 @noalloc {
+    match t {
+        .MethodCall   => { return 1_u8; }
+        .MethodReturn => { return 2_u8; }
+        .Error        => { return 3_u8; }
+        .Signal       => { return 4_u8; }
+    }
+}
+
+impl DbusMessage {
+    pub fn new_empty(alloc: *mut AllocCap, msg_type: DbusMsgType) -> DbusMessage ! wire.DbusError {
+        let empty: [0]u8 = [];
+        let path = try init_buf_from(alloc, &empty);
+        errdefer path.destroy(alloc);
+        let ifc = try init_buf_from(alloc, &empty);
+        errdefer ifc.destroy(alloc);
+        let member = try init_buf_from(alloc, &empty);
+        errdefer member.destroy(alloc);
+        let err_name = try init_buf_from(alloc, &empty);
+        errdefer err_name.destroy(alloc);
+        let dest = try init_buf_from(alloc, &empty);
+        errdefer dest.destroy(alloc);
+        let sender = try init_buf_from(alloc, &empty);
+        errdefer sender.destroy(alloc);
+        let sig = try init_buf_from(alloc, &empty);
+        errdefer sig.destroy(alloc);
+        let body = try init_buf_from(alloc, &empty);
+        return DbusMessage.{
+            msg_type: msg_type,
+            flags: 0_u8,
+            serial: 0_u32,
+            reply_serial: 0_u32,
+            unix_fds: 0_u32,
+            big_endian: false,
+            path: path,
+            interface: ifc,
+            member: member,
+            error_name: err_name,
+            destination: dest,
+            sender: sender,
+            signature: sig,
+            body: body,
+        };
+    }
+
+    pub fn new_method_call(
+        alloc: *mut AllocCap,
+        dest: *[u8],
+        path: *[u8],
+        ifc: *[u8],
+        member: *[u8],
+        sig: *[u8],
+        body: *[u8],
+    ) -> DbusMessage ! wire.DbusError {
+        try wire.validate_object_path(path);
+        try wire.validate_member_name(member);
+        if dest.len > 0_usize {
+            try wire.validate_bus_name(dest);
+        }
+        if ifc.len > 0_usize {
+            try wire.validate_interface_name(ifc);
+        }
+        try wire.validate_signature(sig);
+        if sig.len == 0_usize && body.len > 0_usize {
+            return .InvalidArgument;
+        }
+        var m = try DbusMessage.new_empty(alloc, .MethodCall);
+        errdefer m.destroy(alloc);
+        try copy_into(alloc, &mut m.destination, dest);
+        try copy_into(alloc, &mut m.path, path);
+        try copy_into(alloc, &mut m.interface, ifc);
+        try copy_into(alloc, &mut m.member, member);
+        try copy_into(alloc, &mut m.signature, sig);
+        try copy_into(alloc, &mut m.body, body);
+        return m;
+    }
+
+    pub fn new_method_return(
+        alloc: *mut AllocCap,
+        reply_serial: u32,
+        dest: *[u8],
+        sig: *[u8],
+        body: *[u8],
+    ) -> DbusMessage ! wire.DbusError {
+        if reply_serial == 0_u32 {
+            return .InvalidArgument;
+        }
+        if dest.len > 0_usize {
+            try wire.validate_bus_name(dest);
+        }
+        try wire.validate_signature(sig);
+        if sig.len == 0_usize && body.len > 0_usize {
+            return .InvalidArgument;
+        }
+        var m = try DbusMessage.new_empty(alloc, .MethodReturn);
+        errdefer m.destroy(alloc);
+        m.reply_serial = reply_serial;
+        try copy_into(alloc, &mut m.destination, dest);
+        try copy_into(alloc, &mut m.signature, sig);
+        try copy_into(alloc, &mut m.body, body);
+        return m;
+    }
+
+    pub fn new_error(
+        alloc: *mut AllocCap,
+        reply_serial: u32,
+        dest: *[u8],
+        err_name: *[u8],
+        err_msg: *[u8],
+    ) -> DbusMessage ! wire.DbusError {
+        if reply_serial == 0_u32 {
+            return .InvalidArgument;
+        }
+        try wire.validate_interface_name(err_name);
+        if dest.len > 0_usize {
+            try wire.validate_bus_name(dest);
+        }
+        var m = try DbusMessage.new_empty(alloc, .Error);
+        errdefer m.destroy(alloc);
+        m.reply_serial = reply_serial;
+        try copy_into(alloc, &mut m.destination, dest);
+        try copy_into(alloc, &mut m.error_name, err_name);
+        if err_msg.len > 0_usize {
+            var w = try wire.WireWriter.init(alloc, err_msg.len +% 16_usize);
+            errdefer w.destroy(alloc);
+            try w.write_string(alloc, err_msg);
+            try copy_into(alloc, &mut m.signature, "s".as_bytes());
+            try copy_into(alloc, &mut m.body, w.as_slice());
+            w.destroy(alloc);
+        }
+        return m;
+    }
+
+    pub fn new_signal(
+        alloc: *mut AllocCap,
+        path: *[u8],
+        ifc: *[u8],
+        member: *[u8],
+        sig: *[u8],
+        body: *[u8],
+    ) -> DbusMessage ! wire.DbusError {
+        try wire.validate_object_path(path);
+        try wire.validate_interface_name(ifc);
+        try wire.validate_member_name(member);
+        try wire.validate_signature(sig);
+        if sig.len == 0_usize && body.len > 0_usize {
+            return .InvalidArgument;
+        }
+        var m = try DbusMessage.new_empty(alloc, .Signal);
+        errdefer m.destroy(alloc);
+        try copy_into(alloc, &mut m.path, path);
+        try copy_into(alloc, &mut m.interface, ifc);
+        try copy_into(alloc, &mut m.member, member);
+        try copy_into(alloc, &mut m.signature, sig);
+        try copy_into(alloc, &mut m.body, body);
+        return m;
+    }
+
+    pub view fn body_reader(self: *Self) -> wire.WireReader @noalloc {
+        return wire.WireReader.init(self.body.as_slice(), self.big_endian);
+    }
+
+    pub fn destroy(self: DbusMessage, alloc: *mut AllocCap) {
+        let DbusMessage.{
+            msg_type, flags, serial, reply_serial, unix_fds, big_endian,
+            path, interface, member, error_name, destination, sender, signature, body,
+        } = self;
+        _ = msg_type;
+        _ = flags;
+        _ = serial;
+        _ = reply_serial;
+        _ = unix_fds;
+        _ = big_endian;
+        path.destroy(alloc);
+        interface.destroy(alloc);
+        member.destroy(alloc);
+        error_name.destroy(alloc);
+        destination.destroy(alloc);
+        sender.destroy(alloc);
+        signature.destroy(alloc);
+        body.destroy(alloc);
+    }
+
+    /// Zeroizes `body` via `core.hal.secure_zero` before releasing memory (mandatory for secret calls).
+    pub fn wipe_and_destroy(self: DbusMessage, alloc: *mut AllocCap) {
+        let DbusMessage.{
+            msg_type, flags, serial, reply_serial, unix_fds, big_endian,
+            path, interface, member, error_name, destination, sender, signature, body,
+        } = self;
+        _ = msg_type;
+        _ = flags;
+        _ = serial;
+        _ = reply_serial;
+        _ = unix_fds;
+        _ = big_endian;
+        var owned_body = body;
+        hal.secure_zero(owned_body.as_mut_slice());
+        owned_body.destroy(alloc);
+        path.destroy(alloc);
+        interface.destroy(alloc);
+        member.destroy(alloc);
+        error_name.destroy(alloc);
+        destination.destroy(alloc);
+        sender.destroy(alloc);
+        signature.destroy(alloc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message Frame Peeking & Full Header+Body Parsing (LE & BE)
+// ---------------------------------------------------------------------------
+
+/// Inspects the first 16 bytes of a D-Bus stream buffer to compute exact frame length
+/// and enforce `max_msg_bytes` BEFORE allocating or buffering oversized frames.
+pub fn peek_frame(buf: *[u8], max_msg_bytes: usize) -> FramePeek ! wire.DbusError {
+    if buf.len < 16_usize {
+        return FramePeek.{
+            ready: false,
+            total_len: 0_usize,
+            header_len: 0_usize,
+            body_len: 0_usize,
+            big_endian: false,
+            msg_type: .MethodCall,
+            flags: 0_u8,
+            serial: 0_u32,
+        };
+    }
+    let endian_b = buf[0_usize];
+    var big_endian = false;
+    if endian_b == wire.ENDIAN_BIG {
+        big_endian = true;
+    } else if endian_b != wire.ENDIAN_LITTLE {
+        return .MalformedMessage;
+    }
+    let msg_type = try decode_msg_type(buf[1_usize]);
+    let flags = buf[2_usize];
+    let proto_ver = buf[3_usize];
+    if proto_ver != PROTOCOL_VERSION {
+        return .ProtocolError;
+    }
+    let body_len_u32 = wire.read_u32_at(buf, 4_usize, big_endian);
+    let serial = wire.read_u32_at(buf, 8_usize, big_endian);
+    let fields_len_u32 = wire.read_u32_at(buf, 12_usize, big_endian);
+    if serial == 0_u32 {
+        return .MalformedMessage;
+    }
+    let body_len = body_len_u32.widen.[usize]();
+    let fields_len = fields_len_u32.widen.[usize]();
+    if fields_len > wire.MAX_ARRAY_BYTES {
+        return .ArrayTooLarge;
+    }
+    let cap_limit = if max_msg_bytes == 0_usize || max_msg_bytes > wire.MAX_MSG_BYTES {
+        wire.MAX_MSG_BYTES
+    } else {
+        max_msg_bytes
+    };
+    if fields_len > cap_limit || body_len > cap_limit {
+        return .MessageTooLarge;
+    }
+    let raw_hdr = 16_usize +% fields_len;
+    let rem = raw_hdr % 8_usize;
+    let header_len = if rem == 0_usize { raw_hdr } else { raw_hdr +% (8_usize - rem) };
+    if header_len > cap_limit || body_len > cap_limit - header_len {
+        return .MessageTooLarge;
+    }
+    let total_len = header_len +% body_len;
+    return FramePeek.{
+        ready: buf.len >= total_len,
+        total_len: total_len,
+        header_len: header_len,
+        body_len: body_len,
+        big_endian: big_endian,
+        msg_type: msg_type,
+        flags: flags,
+        serial: serial,
+    };
+}
+
+/// Parses one complete D-Bus message frame (both LE `'l'` and BE `'B'`).
+pub fn parse_message(
+    alloc: *mut AllocCap,
+    frame: *[u8],
+    max_msg_bytes: usize,
+) -> DbusMessage ! wire.DbusError {
+    let peek = try peek_frame(frame, max_msg_bytes);
+    if !peek.ready {
+        return .Truncated;
+    }
+    var m = try DbusMessage.new_empty(alloc, peek.msg_type);
+    errdefer m.destroy(alloc);
+    m.flags = peek.flags;
+    m.serial = peek.serial;
+    m.big_endian = peek.big_endian;
+
+    var r = wire.WireReader.init_sub(frame, 12_usize, peek.header_len, 0_usize, peek.big_endian);
+    let arr_end = try r.read_array_end(8_usize);
+    if arr_end > peek.header_len {
+        return .MalformedMessage;
+    }
+
+    var seen_mask: u16 = 0_u16;
+    let saved_limit = r.limit;
+    r.limit = arr_end;
+    while r.pos < arr_end {
+        try r.begin_struct();
+        let code = try r.read_u8();
+        if code == FIELD_INVALID {
+            return .MalformedMessage;
+        }
+        let vsp = try r.read_variant_sig_span();
+        let vsig = wire.span_slice(frame, vsp);
+
+        if code <= FIELD_UNIX_FDS {
+            let bit: u16 = 1_u16 <<% (code.widen.[u16]() & 15_u16);
+            if (seen_mask & bit) != 0_u16 {
+                return .MalformedMessage;
+            }
+            seen_mask = seen_mask | bit;
+        }
+
+        if code == FIELD_PATH {
+            if vsig.len != 1_usize || vsig[0_usize] != b'o' {
+                return .TypeMismatch;
+            }
+            let sp = try r.read_object_path_span();
+            try copy_into(alloc, &mut m.path, wire.span_slice(frame, sp));
+        } else if code == FIELD_INTERFACE {
+            if vsig.len != 1_usize || vsig[0_usize] != b's' {
+                return .TypeMismatch;
+            }
+            let sp = try r.read_string_span();
+            let sl = wire.span_slice(frame, sp);
+            try wire.validate_interface_name(sl);
+            try copy_into(alloc, &mut m.interface, sl);
+        } else if code == FIELD_MEMBER {
+            if vsig.len != 1_usize || vsig[0_usize] != b's' {
+                return .TypeMismatch;
+            }
+            let sp = try r.read_string_span();
+            let sl = wire.span_slice(frame, sp);
+            try wire.validate_member_name(sl);
+            try copy_into(alloc, &mut m.member, sl);
+        } else if code == FIELD_ERROR_NAME {
+            if vsig.len != 1_usize || vsig[0_usize] != b's' {
+                return .TypeMismatch;
+            }
+            let sp = try r.read_string_span();
+            let sl = wire.span_slice(frame, sp);
+            try wire.validate_interface_name(sl);
+            try copy_into(alloc, &mut m.error_name, sl);
+        } else if code == FIELD_REPLY_SERIAL {
+            if vsig.len != 1_usize || vsig[0_usize] != b'u' {
+                return .TypeMismatch;
+            }
+            let rs = try r.read_u32();
+            if rs == 0_u32 {
+                return .MalformedMessage;
+            }
+            m.reply_serial = rs;
+        } else if code == FIELD_DESTINATION {
+            if vsig.len != 1_usize || vsig[0_usize] != b's' {
+                return .TypeMismatch;
+            }
+            let sp = try r.read_string_span();
+            let sl = wire.span_slice(frame, sp);
+            try wire.validate_bus_name(sl);
+            try copy_into(alloc, &mut m.destination, sl);
+        } else if code == FIELD_SENDER {
+            if vsig.len != 1_usize || vsig[0_usize] != b's' {
+                return .TypeMismatch;
+            }
+            let sp = try r.read_string_span();
+            let sl = wire.span_slice(frame, sp);
+            try wire.validate_bus_name(sl);
+            try copy_into(alloc, &mut m.sender, sl);
+        } else if code == FIELD_SIGNATURE {
+            if vsig.len != 1_usize || vsig[0_usize] != b'g' {
+                return .TypeMismatch;
+            }
+            let sp = try r.read_signature_span();
+            try copy_into(alloc, &mut m.signature, wire.span_slice(frame, sp));
+        } else if code == FIELD_UNIX_FDS {
+            if vsig.len != 1_usize || vsig[0_usize] != b'u' {
+                return .TypeMismatch;
+            }
+            m.unix_fds = try r.read_u32();
+        } else {
+            // D-Bus spec: ignore unknown header field codes by skipping their variant value.
+            try r.skip_variant_body(vsig, 1_u32);
+        }
+    }
+    r.limit = saved_limit;
+    if r.pos != arr_end {
+        return .MalformedMessage;
+    }
+    // Verify header trailing 8-byte alignment padding is strictly 0x00.
+    try r.align_to(8_usize);
+    if r.pos != peek.header_len {
+        return .MalformedMessage;
+    }
+
+    // Validate required header fields per message type.
+    match m.msg_type {
+        .MethodCall => {
+            if m.path.len() == 0_usize || m.member.len() == 0_usize {
+                return .MalformedMessage;
+            }
+        }
+        .MethodReturn => {
+            if m.reply_serial == 0_u32 {
+                return .MalformedMessage;
+            }
+        }
+        .Error => {
+            if m.error_name.len() == 0_usize || m.reply_serial == 0_u32 {
+                return .MalformedMessage;
+            }
+        }
+        .Signal => {
+            if m.path.len() == 0_usize || m.interface.len() == 0_usize || m.member.len() == 0_usize {
+                return .MalformedMessage;
+            }
+        }
+    }
+
+    if m.signature.len() == 0_usize && peek.body_len > 0_usize {
+        return .MalformedMessage;
+    }
+
+    if peek.body_len > 0_usize {
+        let body_slice = frame.sub(peek.header_len, peek.total_len) catch {
+            return .Truncated;
+        };
+        try copy_into(alloc, &mut m.body, body_slice);
+    }
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// Direct Zero-Scratch Message Serializer (Appends directly into `out`)
+// ---------------------------------------------------------------------------
+
+fn out_align(
+    alloc: *mut AllocCap,
+    out: *mut col.DynBuf[u8],
+    base: usize,
+    align: usize,
+) -> !wire.DbusError {
+    if align <= 1_usize {
+        return;
+    }
+    let cur = out.len();
+    let rel = if cur >= base { cur - base } else { 0_usize };
+    let rem = rel % align;
+    if rem == 0_usize {
+        return;
+    }
+    let pad = align - rem;
+    var i: usize = 0_usize;
+    while i < pad {
+        out.push(alloc, 0_u8) catch {
+            return .OutOfMemory;
+        };
+        i = i +% 1_usize;
+    }
+    return;
+}
+
+fn out_push_u32(
+    alloc: *mut AllocCap,
+    out: *mut col.DynBuf[u8],
+    base: usize,
+    v: u32,
+    big_endian: bool,
+) -> !wire.DbusError {
+    try out_align(alloc, out, base, 4_usize);
+    let b0 = (v & 0xFF_u32).trunc.[u8]();
+    let b1 = ((v >> 8_u32) & 0xFF_u32).trunc.[u8]();
+    let b2 = ((v >> 16_u32) & 0xFF_u32).trunc.[u8]();
+    let b3 = ((v >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    if big_endian {
+        out.push(alloc, b3) catch { return .OutOfMemory; };
+        out.push(alloc, b2) catch { return .OutOfMemory; };
+        out.push(alloc, b1) catch { return .OutOfMemory; };
+        out.push(alloc, b0) catch { return .OutOfMemory; };
+    } else {
+        out.push(alloc, b0) catch { return .OutOfMemory; };
+        out.push(alloc, b1) catch { return .OutOfMemory; };
+        out.push(alloc, b2) catch { return .OutOfMemory; };
+        out.push(alloc, b3) catch { return .OutOfMemory; };
+    }
+    return;
+}
+
+fn out_field_str_like(
+    alloc: *mut AllocCap,
+    out: *mut col.DynBuf[u8],
+    base: usize,
+    code: u8,
+    sig_char: u8,
+    val: *[u8],
+    big_endian: bool,
+) -> !wire.DbusError {
+    try out_align(alloc, out, base, 8_usize);
+    out.push(alloc, code) catch { return .OutOfMemory; };
+    out.push(alloc, 1_u8) catch { return .OutOfMemory; };
+    out.push(alloc, sig_char) catch { return .OutOfMemory; };
+    out.push(alloc, 0_u8) catch { return .OutOfMemory; };
+    try out_push_u32(alloc, out, base, val.len.trunc.[u32](), big_endian);
+    out.push_slice(alloc, val) catch { return .OutOfMemory; };
+    out.push(alloc, 0_u8) catch { return .OutOfMemory; };
+    return;
+}
+
+fn out_field_sig(
+    alloc: *mut AllocCap,
+    out: *mut col.DynBuf[u8],
+    base: usize,
+    sig: *[u8],
+) -> !wire.DbusError {
+    try out_align(alloc, out, base, 8_usize);
+    out.push(alloc, FIELD_SIGNATURE) catch { return .OutOfMemory; };
+    out.push(alloc, 1_u8) catch { return .OutOfMemory; };
+    out.push(alloc, b'g') catch { return .OutOfMemory; };
+    out.push(alloc, 0_u8) catch { return .OutOfMemory; };
+    out.push(alloc, sig.len.trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push_slice(alloc, sig) catch { return .OutOfMemory; };
+    out.push(alloc, 0_u8) catch { return .OutOfMemory; };
+    return;
+}
+
+fn out_field_u32(
+    alloc: *mut AllocCap,
+    out: *mut col.DynBuf[u8],
+    base: usize,
+    code: u8,
+    val: u32,
+    big_endian: bool,
+) -> !wire.DbusError {
+    try out_align(alloc, out, base, 8_usize);
+    out.push(alloc, code) catch { return .OutOfMemory; };
+    out.push(alloc, 1_u8) catch { return .OutOfMemory; };
+    out.push(alloc, b'u') catch { return .OutOfMemory; };
+    out.push(alloc, 0_u8) catch { return .OutOfMemory; };
+    try out_push_u32(alloc, out, base, val, big_endian);
+    return;
+}
+
+/// Appends the complete wire serialization of `msg` directly to `out`.
+/// Uses ZERO intermediate heap copies of `msg.body`, safe for `send_call_secret`.
+pub fn serialize_message(
+    alloc: *mut AllocCap,
+    msg: *DbusMessage,
+    serial_override: u32,
+    out: *mut col.DynBuf[u8],
+) -> !wire.DbusError {
+    let serial = if serial_override != 0_u32 { serial_override } else { msg.serial };
+    if serial == 0_u32 {
+        return .InvalidArgument;
+    }
+    let body_sl = msg.body.as_slice();
+    let sig_sl = msg.signature.as_slice();
+    if body_sl.len > wire.MAX_MSG_BYTES {
+        return .MessageTooLarge;
+    }
+    try wire.validate_signature(sig_sl);
+    if sig_sl.len == 0_usize && body_sl.len > 0_usize {
+        return .InvalidArgument;
+    }
+
+    // Validate required fields per message type before writing bytes.
+    match msg.msg_type {
+        .MethodCall => {
+            if msg.path.len() == 0_usize || msg.member.len() == 0_usize {
+                return .InvalidArgument;
+            }
+        }
+        .MethodReturn => {
+            if msg.reply_serial == 0_u32 {
+                return .InvalidArgument;
+            }
+        }
+        .Error => {
+            if msg.error_name.len() == 0_usize || msg.reply_serial == 0_u32 {
+                return .InvalidArgument;
+            }
+        }
+        .Signal => {
+            if msg.path.len() == 0_usize || msg.interface.len() == 0_usize || msg.member.len() == 0_usize {
+                return .InvalidArgument;
+            }
+        }
+    }
+    if msg.path.len() > 0_usize {
+        try wire.validate_object_path(msg.path.as_slice());
+    }
+
+    let base = out.len();
+    let be = msg.big_endian;
+    let endian_b = if be { wire.ENDIAN_BIG } else { wire.ENDIAN_LITTLE };
+
+    // 12-byte fixed header + 4-byte header fields length placeholder
+    out.push(alloc, endian_b) catch { return .OutOfMemory; };
+    out.push(alloc, encode_msg_type(msg.msg_type)) catch { return .OutOfMemory; };
+    out.push(alloc, msg.flags) catch { return .OutOfMemory; };
+    out.push(alloc, PROTOCOL_VERSION) catch { return .OutOfMemory; };
+    try out_push_u32(alloc, out, base, body_sl.len.trunc.[u32](), be);
+    try out_push_u32(alloc, out, base, serial, be);
+    let fields_len_pos = out.len();
+    try out_push_u32(alloc, out, base, 0_u32, be);
+    let fields_start = out.len();
+
+    if msg.path.len() > 0_usize {
+        try out_field_str_like(alloc, out, base, FIELD_PATH, b'o', msg.path.as_slice(), be);
+    }
+    if msg.interface.len() > 0_usize {
+        try out_field_str_like(alloc, out, base, FIELD_INTERFACE, b's', msg.interface.as_slice(), be);
+    }
+    if msg.member.len() > 0_usize {
+        try out_field_str_like(alloc, out, base, FIELD_MEMBER, b's', msg.member.as_slice(), be);
+    }
+    if msg.error_name.len() > 0_usize {
+        try out_field_str_like(alloc, out, base, FIELD_ERROR_NAME, b's', msg.error_name.as_slice(), be);
+    }
+    if msg.reply_serial != 0_u32 {
+        try out_field_u32(alloc, out, base, FIELD_REPLY_SERIAL, msg.reply_serial, be);
+    }
+    if msg.destination.len() > 0_usize {
+        try out_field_str_like(alloc, out, base, FIELD_DESTINATION, b's', msg.destination.as_slice(), be);
+    }
+    if msg.sender.len() > 0_usize {
+        try out_field_str_like(alloc, out, base, FIELD_SENDER, b's', msg.sender.as_slice(), be);
+    }
+    if sig_sl.len > 0_usize {
+        try out_field_sig(alloc, out, base, sig_sl);
+    }
+    if msg.unix_fds != 0_u32 {
+        try out_field_u32(alloc, out, base, FIELD_UNIX_FDS, msg.unix_fds, be);
+    }
+
+    let fields_end = out.len();
+    let fields_len = if fields_end >= fields_start { fields_end - fields_start } else { 0_usize };
+    if fields_len > wire.MAX_ARRAY_BYTES {
+        return .ArrayTooLarge;
+    }
+    wire.patch_u32_at(out.as_mut_slice(), fields_len_pos, fields_len.trunc.[u32](), be);
+
+    // Pad header end to 8-byte boundary before body
+    try out_align(alloc, out, base, 8_usize);
+    let cur_out_len = out.len();
+    let hdr_len = if cur_out_len >= base { cur_out_len - base } else { 0_usize };
+    if hdr_len > wire.MAX_MSG_BYTES || body_sl.len > wire.MAX_MSG_BYTES - hdr_len {
+        return .MessageTooLarge;
+    }
+    if body_sl.len > 0_usize {
+        out.push_slice(alloc, body_sl) catch {
+            return .OutOfMemory;
+        };
+    }
+    return;
+}

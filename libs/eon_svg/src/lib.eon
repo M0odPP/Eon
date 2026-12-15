@@ -1,0 +1,307 @@
+module eon_svg.lib;
+
+import core.col;
+import core.color;
+import core.math_vec;
+import eon_svg.path;
+import eon_svg.parser;
+import eon_svg.raster;
+
+// ============================================================================
+// Pure-Eon Freestanding Vector SVG Engine (`libs/eon_svg/src/lib.eon`)
+// 0 `@hal`, 0 `raw`, 0 syscalls (`core/`-only). Enforces MAX_COMMANDS=16384
+// and MAX_DEPTH=32 against SVG bombs and deep XML nesting.
+// ============================================================================
+
+pub const MAX_COMMANDS: usize = path.MAX_COMMANDS;
+pub const MAX_DEPTH: u32 = path.MAX_DEPTH;
+
+pub error SvgError {
+    InvalidXml,
+    InvalidPath,
+    InvalidNumber,
+    ComplexityLimitExceeded,
+    DepthLimitExceeded,
+    OutOfMemory,
+}
+
+pub struct ViewBox {
+    pub min_x: f32;
+    pub min_y: f32;
+    pub width: f32;
+    pub height: f32;
+}
+
+impl ViewBox {
+    @inline
+    pub fn new(min_x: f32, min_y: f32, width: f32, height: f32) -> ViewBox @noalloc {
+        return ViewBox.{ min_x: min_x, min_y: min_y, width: width, height: height };
+    }
+}
+
+pub enum LineCap : u8 {
+    Butt = 0,
+    Round = 1,
+    Square = 2,
+}
+
+pub enum LineJoin : u8 {
+    Miter = 0,
+    Round = 1,
+    Bevel = 2,
+}
+
+pub enum FillRule : u8 {
+    NonZero = 0,
+    EvenOdd = 1,
+}
+
+pub struct Style {
+    pub fill: color.Rgba;
+    pub has_fill: bool;
+    pub stroke: color.Rgba;
+    pub has_stroke: bool;
+    pub stroke_width: f32;
+    pub line_cap: LineCap;
+    pub line_join: LineJoin;
+    pub fill_rule: FillRule;
+    pub opacity: f32;
+}
+
+impl Style {
+    /// Standard RixDE / Lucide rounded monochrome stroke style (`fill="none"`, `1.5px` round/round).
+    @inline
+    pub fn default_stroke(stroke_width: f32) -> Style {
+        return Style.{
+            fill: color.Rgba.transparent(),
+            has_fill: false,
+            stroke: color.Rgba.white(),
+            has_stroke: true,
+            stroke_width: stroke_width,
+            line_cap: .Round,
+            line_join: .Round,
+            fill_rule: .NonZero,
+            opacity: 1.0_f32,
+        };
+    }
+
+    /// Solid fill style with no stroke.
+    @inline
+    pub fn default_fill(fill_color: color.Rgba) -> Style {
+        return Style.{
+            fill: fill_color,
+            has_fill: true,
+            stroke: color.Rgba.transparent(),
+            has_stroke: false,
+            stroke_width: 0.0_f32,
+            line_cap: .Butt,
+            line_join: .Miter,
+            fill_rule: .NonZero,
+            opacity: 1.0_f32,
+        };
+    }
+}
+
+/// Linearly owned parsed vector SVG document with flat SoA shape & command storage
+/// (0 per-command heap allocations).
+pub linear struct SvgDoc {
+    pub view_box: ViewBox;
+    shapes: col.DynBuf[path.ShapeRec];
+    cmds: col.DynBuf[path.PathCmd];
+    total_cmd_count: usize;
+}
+
+impl SvgDoc {
+    pub fn shape_count(self: *Self) -> usize @noalloc {
+        return self.shapes.len();
+    }
+
+    pub fn command_count(self: *Self) -> usize @noalloc {
+        return self.total_cmd_count;
+    }
+
+    pub fn destroy(self: SvgDoc, alloc: *mut AllocCap) {
+        let SvgDoc.{ view_box: _, shapes, cmds, total_cmd_count: _ } = self;
+        shapes.destroy(alloc);
+        cmds.destroy(alloc);
+    }
+}
+
+fn cap_to_u8(c: LineCap) -> u8 @noalloc {
+    match c {
+        .Butt => { return path.LINE_CAP_BUTT; }
+        .Round => { return path.LINE_CAP_ROUND; }
+        .Square => { return path.LINE_CAP_SQUARE; }
+    }
+}
+
+fn join_to_u8(j: LineJoin) -> u8 @noalloc {
+    match j {
+        .Miter => { return path.LINE_JOIN_MITER; }
+        .Round => { return path.LINE_JOIN_ROUND; }
+        .Bevel => { return path.LINE_JOIN_BEVEL; }
+    }
+}
+
+fn rule_to_u8(r: FillRule) -> u8 @noalloc {
+    match r {
+        .NonZero => { return path.FILL_RULE_NONZERO; }
+        .EvenOdd => { return path.FILL_RULE_EVENODD; }
+    }
+}
+
+fn rethrow_parse_err(e: parser.ParseErr) -> !SvgError @noalloc {
+    match e {
+        .InvalidXml => { return .InvalidXml; }
+        .InvalidPath => { return .InvalidPath; }
+        .InvalidNumber => { return .InvalidNumber; }
+        .ComplexityLimitExceeded => { return .ComplexityLimitExceeded; }
+        .DepthLimitExceeded => { return .DepthLimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+fn rethrow_path_err(e: path.PathErr) -> !SvgError @noalloc {
+    match e {
+        .InvalidPath => { return .InvalidPath; }
+        .InvalidNumber => { return .InvalidNumber; }
+        .ComplexityLimitExceeded => { return .ComplexityLimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+/// Parse a complete SVG XML byte slice into a flat `SvgDoc`.
+/// Enforces `MAX_COMMANDS = 16_384` and `MAX_DEPTH = 32` and blocks XML entities.
+pub fn parse(alloc: *mut AllocCap, svg_xml: *[u8]) -> SvgDoc ! SvgError {
+    var shapes = col.DynBuf.[path.ShapeRec].init(alloc, 8_usize) catch {
+        return .OutOfMemory;
+    };
+    errdefer shapes.destroy(alloc);
+    var cmds = col.DynBuf.[path.PathCmd].init(alloc, 32_usize) catch {
+        return .OutOfMemory;
+    };
+    errdefer cmds.destroy(alloc);
+    var total_cmds: usize = 0_usize;
+
+    let vb = parser.parse_svg_xml(alloc, svg_xml, &mut shapes, &mut cmds, &mut total_cmds) catch |pe| {
+        try rethrow_parse_err(pe);
+        return .InvalidXml;
+    };
+    return SvgDoc.{
+        view_box: ViewBox.{ min_x: vb.min_x, min_y: vb.min_y, width: vb.width, height: vb.height },
+        shapes: shapes,
+        cmds: cmds,
+        total_cmd_count: total_cmds,
+    };
+}
+
+/// Ultra-fast path-only parser for Lucide / RixIcon single-path `d` strings (0 XML overhead!).
+pub fn parse_path_only(
+    alloc: *mut AllocCap,
+    d_attr: *[u8],
+    vb_w: f32,
+    vb_h: f32,
+    style: Style,
+) -> SvgDoc ! SvgError {
+    if !path.is_finite_f32(vb_w) || !path.is_finite_f32(vb_h) || !(vb_w > 0.0_f32) || !(vb_h > 0.0_f32) {
+        return .InvalidNumber;
+    }
+    var shapes = col.DynBuf.[path.ShapeRec].init(alloc, 4_usize) catch {
+        return .OutOfMemory;
+    };
+    errdefer shapes.destroy(alloc);
+    var cmds = col.DynBuf.[path.PathCmd].init(alloc, 32_usize) catch {
+        return .OutOfMemory;
+    };
+    errdefer cmds.destroy(alloc);
+    var total_cmds: usize = 0_usize;
+
+    path.parse_path_d(alloc, d_attr, &mut cmds, &mut total_cmds) catch |pe| {
+        try rethrow_path_err(pe);
+    };
+
+    if cmds.len() > 0_usize && (style.has_fill || style.has_stroke) {
+        let sw = if path.is_finite_f32(style.stroke_width) && style.stroke_width > 0.0_f32 {
+            style.stroke_width
+        } else {
+            0.0_f32
+        };
+        let op = if path.is_finite_f32(style.opacity) {
+            math_vec.clamp_f32(style.opacity, 0.0_f32, 1.0_f32)
+        } else {
+            0.0_f32
+        };
+        let rec = path.ShapeRec.{
+            fill: style.fill,
+            has_fill: style.has_fill,
+            stroke: style.stroke,
+            has_stroke: style.has_stroke,
+            stroke_width: sw,
+            line_cap: cap_to_u8(style.line_cap),
+            line_join: join_to_u8(style.line_join),
+            fill_rule: rule_to_u8(style.fill_rule),
+            opacity: op,
+            fill_opacity: 1.0_f32,
+            stroke_opacity: 1.0_f32,
+            miter_limit: 4.0_f32,
+            fill_tint_mode: path.TINT_LITERAL,
+            stroke_tint_mode: path.TINT_LITERAL,
+            xform: path.Transform2D.identity(),
+            cmd_start: 0_u32,
+            cmd_len: cmds.len().trunc.[u32](),
+        };
+        shapes.push(alloc, rec) catch {
+            return .OutOfMemory;
+        };
+    }
+
+    return SvgDoc.{
+        view_box: ViewBox.{ min_x: 0.0_f32, min_y: 0.0_f32, width: vb_w, height: vb_h },
+        shapes: shapes,
+        cmds: cmds,
+        total_cmd_count: total_cmds,
+    };
+}
+
+/// Rasterize `doc` into monochrome R8 coverage `[0..255]` (`out_r8.len >= w * h`)
+/// for crisp `1.5px` UI chrome icons into `MonoSprite` atlas.
+pub fn rasterize_r8(
+    alloc: *mut AllocCap,
+    doc: *SvgDoc,
+    out_r8: *mut [u8],
+    w: u32,
+    h: u32,
+    stroke_scale: f32,
+) -> !OutOfMemory {
+    try raster.rasterize_r8(
+        alloc,
+        doc.view_box.min_x, doc.view_box.min_y, doc.view_box.width, doc.view_box.height,
+        doc.shapes.as_slice(),
+        doc.cmds.as_slice(),
+        out_r8, w, h, stroke_scale,
+    );
+    return;
+}
+
+/// Rasterize `doc` into straight RGBA8 (`out_rgba8.len >= w * h * 4`) supporting
+/// full-color SVGs, `currentColor -> primary_tint`, and `data-layer="secondary" -> secondary_tint`.
+pub fn rasterize_rgba8(
+    alloc: *mut AllocCap,
+    doc: *SvgDoc,
+    out_rgba8: *mut [u8],
+    w: u32,
+    h: u32,
+    stroke_scale: f32,
+    primary_tint: color.Rgba,
+    secondary_tint: color.Rgba,
+) -> !OutOfMemory {
+    try raster.rasterize_rgba8(
+        alloc,
+        doc.view_box.min_x, doc.view_box.min_y, doc.view_box.width, doc.view_box.height,
+        doc.shapes.as_slice(),
+        doc.cmds.as_slice(),
+        out_rgba8, w, h, stroke_scale,
+        primary_tint, secondary_tint,
+    );
+    return;
+}

@@ -1,0 +1,205 @@
+module eon_xdg.thumbnail;
+
+import core.col;
+import core.hash;
+import std.env;
+import std.fs;
+import eon_xdg.lib as xdg;
+
+// ============================================================================
+// Freedesktop Thumbnail Managing Standard v0.8.0
+// (`libs/eon_xdg/src/thumbnail.eon`) — 0 `@hal`, 0 `raw`.
+// Canonical `file://` URI encoder, MD5 lowercase hex, cache path builder,
+// and zero-alloc PNG `tEXt::Thumb::URI` / `Thumb::MTime` validator.
+// ============================================================================
+
+pub enum ThumbnailSize : u8 {
+    Normal = 0,
+    Large = 1,
+    XLarge = 2,
+    XXLarge = 3,
+}
+
+impl ThumbnailSize {
+    pub fn max_dim(self: Self) -> u32 @noalloc {
+        match self {
+            .Normal => { return 128_u32; }
+            .Large => { return 256_u32; }
+            .XLarge => { return 512_u32; }
+            .XXLarge => { return 1024_u32; }
+        }
+    }
+
+    pub view fn dir_name(self: *Self) -> *str @noalloc {
+        match self.* {
+            .Normal => { return "normal"; }
+            .Large => { return "large"; }
+            .XLarge => { return "x-large"; }
+            .XXLarge => { return "xx-large"; }
+        }
+    }
+}
+
+/// Encodes an absolute Linux byte path into a canonical RFC 3986 `file://` URI.
+/// Example: `/home/jens/persönlich/bild.png` -> `file:///home/jens/pers%C3%B6nlich/bild.png`.
+pub fn encode_file_uri(alloc: *mut AllocCap, canonical_path: *[u8], out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out.clear();
+    if canonical_path.len == 0_usize || canonical_path[0_usize] != b'/' || xdg.has_nul(canonical_path) {
+        return .InvalidInput;
+    }
+    try xdg.push_s(alloc, out, "file://".as_bytes());
+    try xdg.percent_encode_path(alloc, canonical_path, out);
+    return;
+}
+
+/// Computes Freedesktop Thumbnail v0.8.0 lowercase 32-hex MD5 of `uri` into `out_hex[0..32]`.
+pub fn uri_md5_hex(uri: *[u8], out_hex: *mut [u8]) -> bool @noalloc {
+    if out_hex.len < 32_usize { return false; }
+    let digest = hash.md5(uri);
+    hash.hex_encode_lower(&digest, out_hex);
+    return true;
+}
+
+/// Encodes `canonical_path` as `file://...` and writes its 32-char lowercase MD5 hex digest.
+pub fn path_md5_hex(alloc: *mut AllocCap, canonical_path: *[u8], out_hex: *mut [u8]) -> !xdg.XdgError {
+    if out_hex.len < 32_usize { return .InvalidInput; }
+    var uri = try xdg.dbuf(alloc, canonical_path.len +% 16_usize);
+    errdefer uri.destroy(alloc);
+    try encode_file_uri(alloc, canonical_path, &mut uri);
+    let ok = uri_md5_hex(uri.as_slice(), out_hex);
+    if !ok { return .InvalidInput; }
+    uri.destroy(alloc);
+    return;
+}
+
+/// Builds `<cache_home>/thumbnails/<tier>/<md5>.png` for `canonical_path`.
+pub fn cache_path_in(
+    alloc: *mut AllocCap,
+    cache_home: *[u8],
+    canonical_path: *[u8],
+    tier: ThumbnailSize,
+) -> col.DynBuf[u8] ! xdg.XdgError {
+    if cache_home.len == 0_usize || cache_home[0_usize] != b'/' || xdg.has_nul(cache_home) {
+        return .InvalidInput;
+    }
+    var hex: [32]u8 = [0_u8; 32];
+    try path_md5_hex(alloc, canonical_path, &mut hex);
+
+    let tier_s = tier.dir_name().as_bytes();
+    var base = try xdg.dbuf(alloc, cache_home.len +% 16_usize);
+    errdefer base.destroy(alloc);
+    try xdg.join_path(alloc, cache_home, "thumbnails".as_bytes(), &mut base);
+
+    var out = try xdg.dbuf(alloc, base.len() +% tier_s.len +% 48_usize);
+    errdefer out.destroy(alloc);
+    try xdg.join_path(alloc, base.as_slice(), tier_s, &mut out);
+    try xdg.push_b(alloc, &mut out, b'/');
+    try xdg.push_s(alloc, &mut out, &hex);
+    try xdg.push_s(alloc, &mut out, ".png".as_bytes());
+    base.destroy(alloc);
+    return out;
+}
+
+/// Builds `$XDG_CACHE_HOME/thumbnails/<tier>/<md5>.png` using live environment.
+pub fn cache_path(alloc: *mut AllocCap, canonical_path: *[u8], tier: ThumbnailSize) -> col.DynBuf[u8] ! xdg.XdgError {
+    var cache_home = try xdg.dbuf(alloc, 64_usize);
+    errdefer cache_home.destroy(alloc);
+    let ok = env.xdg_cache_home_bytes(alloc, &mut cache_home) catch { return .OutOfMemory; };
+    if !ok { return .NotFound; }
+    let res = try cache_path_in(alloc, cache_home.as_slice(), canonical_path, tier);
+    cache_home.destroy(alloc);
+    return res;
+}
+
+/// Builds `<cache_home>/thumbnails/fail/<app_name>/<md5>.png` per Thumbnail v0.8.0.
+pub fn fail_path_in(
+    alloc: *mut AllocCap,
+    cache_home: *[u8],
+    app_name: *[u8],
+    canonical_path: *[u8],
+) -> col.DynBuf[u8] ! xdg.XdgError {
+    if cache_home.len == 0_usize || cache_home[0_usize] != b'/' || xdg.has_nul(cache_home) { return .InvalidInput; }
+    if app_name.len == 0_usize || xdg.has_nul(app_name) || fs.is_dot_entry(app_name) { return .InvalidInput; }
+    var ai: usize = 0_usize;
+    while ai < app_name.len { if app_name[ai] == b'/' { return .InvalidInput; } ai = ai +% 1_usize; }
+    var hex: [32]u8 = [0_u8; 32];
+    try path_md5_hex(alloc, canonical_path, &mut hex);
+
+    var base = try xdg.dbuf(alloc, cache_home.len +% 24_usize);
+    errdefer base.destroy(alloc);
+    try xdg.join_path(alloc, cache_home, "thumbnails/fail".as_bytes(), &mut base);
+
+    var out = try xdg.dbuf(alloc, base.len() +% app_name.len +% 48_usize);
+    errdefer out.destroy(alloc);
+    try xdg.join_path(alloc, base.as_slice(), app_name, &mut out);
+    try xdg.push_b(alloc, &mut out, b'/');
+    try xdg.push_s(alloc, &mut out, &hex);
+    try xdg.push_s(alloc, &mut out, ".png".as_bytes());
+    base.destroy(alloc);
+    return out;
+}
+
+fn read_be_u32(b: *[u8], off: usize) -> u32 @noalloc {
+    if b.len < 4_usize || off > b.len - 4_usize { return 0_u32; }
+    return (b[off].widen.[u32]() <<% 24_u32) | (b[off +% 1_usize].widen.[u32]() <<% 16_u32)
+        | (b[off +% 2_usize].widen.[u32]() <<% 8_u32) | b[off +% 3_usize].widen.[u32]();
+}
+
+fn parse_i64_dec(s: *[u8]) -> ?i64 @noalloc {
+    if s.len == 0_usize { return null; }
+    var neg = false;
+    var i: usize = 0_usize;
+    if s[0_usize] == b'-' { neg = true; i = 1_usize; if i >= s.len { return null; } }
+    let max_mag: u64 = if neg { 0x8000000000000000_u64 } else { 0x7FFFFFFFFFFFFFFF_u64 };
+    var acc: u64 = 0_u64;
+    while i < s.len {
+        let ch = s[i];
+        if ch < b'0' || ch > b'9' { return null; }
+        let d = (ch -% b'0').widen.[u64]();
+        if acc > (max_mag -% d) / 10_u64 { return null; }
+        acc = acc *% 10_u64 +% d;
+        i = i +% 1_usize;
+    }
+    let val = acc.bitcast.[i64]();
+    return if neg { 0_i64 -% val } else { val };
+}
+
+/// Zero-alloc PNG `tEXt` chunk inspector verifying Freedesktop `Thumb::URI` and `Thumb::MTime`.
+pub fn is_png_thumbnail_valid(png_bytes: *[u8], expected_uri: *[u8], expected_mtime: i64) -> bool @noalloc {
+    let sig: [8]u8 = [0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8];
+    if png_bytes.len < 8_usize { return false; }
+    var si: usize = 0_usize;
+    while si < 8_usize {
+        if png_bytes[si] != sig[si] { return false; }
+        si = si +% 1_usize;
+    }
+    var found_uri = false;
+    var found_mtime = false;
+    var pos: usize = 8_usize;
+    while pos <= png_bytes.len && png_bytes.len - pos >= 12_usize {
+        let clen = read_be_u32(png_bytes, pos).widen.[usize]();
+        let ct = pos + 4_usize;
+        let data_off = pos + 8_usize;
+        let rem = png_bytes.len - data_off;
+        if rem < 4_usize || clen > rem - 4_usize { break; }
+        let c0 = png_bytes[ct]; let c1 = png_bytes[ct + 1_usize];
+        let c2 = png_bytes[ct + 2_usize]; let c3 = png_bytes[ct + 3_usize];
+        if c0 == b't' && c1 == b'E' && c2 == b'X' && c3 == b't' {
+            let cd = png_bytes.sub(data_off, data_off +% clen) catch { break; };
+            var nul: usize = 0_usize;
+            while nul < cd.len && cd[nul] != 0_u8 { nul = nul +% 1_usize; }
+            if nul < cd.len {
+                let k = cd.sub(0_usize, nul) catch { break; };
+                let v = cd.sub(nul +% 1_usize, cd.len) catch { break; };
+                if xdg.bytes_eq(k, "Thumb::URI".as_bytes()) { found_uri = xdg.bytes_eq(v, expected_uri); }
+                else if xdg.bytes_eq(k, "Thumb::MTime".as_bytes()) {
+                    if let mt = parse_i64_dec(v) { found_mtime = mt == expected_mtime; }
+                }
+            }
+        } else if c0 == b'I' && c1 == b'E' && c2 == b'N' && c3 == b'D' {
+            break;
+        }
+        pos = data_off +% clen +% 4_usize;
+    }
+    return found_uri && found_mtime;
+}

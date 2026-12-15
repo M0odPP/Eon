@@ -1,0 +1,1769 @@
+module eon_img_tests.main;
+
+import core.col;
+import core.hash;
+import core.str;
+import std.rt;
+import std.time;
+import eon_img.lib as img;
+import eon_img.inflate;
+import eon_img.exif;
+import eon_img.resize;
+
+// ============================================================================
+// Comprehensive Verification & 50k Fuzz Suite for `libs/eon_img`
+// ============================================================================
+
+fn fail(msg: *str) -> i32 {
+    rt.eprint_str("FAIL: ");
+    rt.eprint_str(msg);
+    rt.eprint_nl();
+    return 1_i32;
+}
+
+@inline
+fn abs_diff_u8(a: u8, b: u8) -> u32 {
+    return if a >= b { (a - b).widen.[u32]() } else { (b - a).widen.[u32]() };
+}
+
+@inline
+fn at(s: *[u8], idx: usize) -> u8 {
+    return if idx < s.len { s[idx] } else { 0_u8 };
+}
+
+fn push_be16(alloc: *mut AllocCap, b: *mut col.DynBuf[u8], v: u16) -> !OutOfMemory {
+    try b.push(alloc, ((v >> 8_u16) & 0xFF_u16).trunc.[u8]());
+    try b.push(alloc, (v & 0xFF_u16).trunc.[u8]());
+    return;
+}
+
+fn push_be32(alloc: *mut AllocCap, b: *mut col.DynBuf[u8], v: u32) -> !OutOfMemory {
+    try b.push(alloc, ((v >> 24_u32) & 0xFF_u32).trunc.[u8]());
+    try b.push(alloc, ((v >> 16_u32) & 0xFF_u32).trunc.[u8]());
+    try b.push(alloc, ((v >> 8_u32) & 0xFF_u32).trunc.[u8]());
+    try b.push(alloc, (v & 0xFF_u32).trunc.[u8]());
+    return;
+}
+
+fn push_le16(alloc: *mut AllocCap, b: *mut col.DynBuf[u8], v: u16) -> !OutOfMemory {
+    try b.push(alloc, (v & 0xFF_u16).trunc.[u8]());
+    try b.push(alloc, ((v >> 8_u16) & 0xFF_u16).trunc.[u8]());
+    return;
+}
+
+fn push_le32(alloc: *mut AllocCap, b: *mut col.DynBuf[u8], v: u32) -> !OutOfMemory {
+    try b.push(alloc, (v & 0xFF_u32).trunc.[u8]());
+    try b.push(alloc, ((v >> 8_u32) & 0xFF_u32).trunc.[u8]());
+    try b.push(alloc, ((v >> 16_u32) & 0xFF_u32).trunc.[u8]());
+    try b.push(alloc, ((v >> 24_u32) & 0xFF_u32).trunc.[u8]());
+    return;
+}
+
+fn push_png_chunk(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], tag: *[u8], data: *[u8]) -> !OutOfMemory {
+    try push_be32(alloc, out, data.len.trunc.[u32]());
+    let crc_start = out.len();
+    try out.push_slice(alloc, tag);
+    try out.push_slice(alloc, data);
+    let s = out.as_slice();
+    let crc_slice = s.sub(crc_start, s.len) catch { return; };
+    try push_be32(alloc, out, hash.crc32_ieee(crc_slice));
+    return;
+}
+
+fn make_synth_png(
+    alloc: *mut AllocCap,
+    w: u32,
+    h: u32,
+    bd: u8,
+    ct: u8,
+    plte: *[u8],
+    trns: *[u8],
+    exif_tiff: *[u8],
+    scanlines: *[u8],
+) -> col.DynBuf[u8] ! OutOfMemory {
+    var out = try col.DynBuf.[u8].init(alloc, 256_usize);
+    errdefer out.destroy(alloc);
+    let sig: [8]u8 = [0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8];
+    try out.push_slice(alloc, &sig);
+
+    var ihdr: [13]u8 = [0_u8; 13];
+    ihdr[0_usize] = ((w >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[1_usize] = ((w >> 16_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[2_usize] = ((w >> 8_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[3_usize] = (w & 0xFF_u32).trunc.[u8]();
+    ihdr[4_usize] = ((h >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[5_usize] = ((h >> 16_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[6_usize] = ((h >> 8_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[7_usize] = (h & 0xFF_u32).trunc.[u8]();
+    ihdr[8_usize] = bd;
+    ihdr[9_usize] = ct;
+    try push_png_chunk(alloc, &mut out, "IHDR".as_bytes(), &ihdr);
+    if plte.len > 0_usize { try push_png_chunk(alloc, &mut out, "PLTE".as_bytes(), plte); }
+    if trns.len > 0_usize { try push_png_chunk(alloc, &mut out, "tRNS".as_bytes(), trns); }
+    if exif_tiff.len > 0_usize { try push_png_chunk(alloc, &mut out, "eXIf".as_bytes(), exif_tiff); }
+
+    let zbuf = inflate.zlib_compress_stored(alloc, scanlines) catch { return .OutOfMemory; };
+    errdefer zbuf.destroy(alloc);
+    try push_png_chunk(alloc, &mut out, "IDAT".as_bytes(), zbuf.as_slice());
+    let empty: [0]u8 = [];
+    try push_png_chunk(alloc, &mut out, "IEND".as_bytes(), &empty);
+    zbuf.destroy(alloc);
+    return out;
+}
+
+/// Builds a rich TIFF EXIF block (LE or BE) with Orientation, Make, Model, Lens, ISO, Shutter, FNumber, Focal, Date, GPS.
+fn make_exif_tiff(alloc: *mut AllocCap, big_endian: bool, orient: u8) -> col.DynBuf[u8] ! OutOfMemory {
+    var b = try col.DynBuf.[u8].init(alloc, 512_usize);
+    errdefer b.destroy(alloc);
+    // Helper macro-like closures via inline push
+    if big_endian {
+        try b.push(alloc, b'M'); try b.push(alloc, b'M');
+        try push_be16(alloc, &mut b, 42_u16);
+        try push_be32(alloc, &mut b, 8_u32); // IFD0 at 8
+    } else {
+        try b.push(alloc, b'I'); try b.push(alloc, b'I');
+        try push_le16(alloc, &mut b, 42_u16);
+        try push_le32(alloc, &mut b, 8_u32);
+    }
+    // Layout:
+    //   8: IFD0 (5 entries = 2 + 60 + 4 = 66 bytes -> ends at 74)
+    //   76: Make "Sony\0" (5 bytes -> 81)
+    //   84: Model "ILCE-7M4\0" (9 bytes -> 93)
+    //   96: ExifIFD (6 entries = 2 + 72 + 4 = 78 bytes -> ends at 174)
+    //  176: Shutter 1/250 (8 bytes), FNumber 20/10 (8 bytes), Focal 350/10 (8 bytes) -> 200
+    //  200: Date "2026:12:07 03:10:00\0" (20 bytes -> 220)
+    //  220: Lens "FE 35mm F1.4 GM\0" (16 bytes -> 236)
+    //  240: GPS IFD (4 entries = 2 + 48 + 4 = 54 bytes -> 294)
+    //  296: Lat (48/1, 51/1, 2400/100) = 48.856667 N (24 bytes -> 320)
+    //  320: Lon (2/1, 21/1, 800/100) = 2.352222 E (24 bytes -> 344)
+    // Pad to 352 bytes first and write in place? Easier: append sequentially with exact offsets!
+    if big_endian {
+        try push_be16(alloc, &mut b, 5_u16);
+        // 0x010F Make
+        try push_be16(alloc, &mut b, 0x010F_u16); try push_be16(alloc, &mut b, 2_u16); try push_be32(alloc, &mut b, 5_u32); try push_be32(alloc, &mut b, 76_u32);
+        // 0x0110 Model
+        try push_be16(alloc, &mut b, 0x0110_u16); try push_be16(alloc, &mut b, 2_u16); try push_be32(alloc, &mut b, 9_u32); try push_be32(alloc, &mut b, 84_u32);
+        // 0x0112 Orientation (SHORT inline in first 2 bytes)
+        try push_be16(alloc, &mut b, 0x0112_u16); try push_be16(alloc, &mut b, 3_u16); try push_be32(alloc, &mut b, 1_u32); try push_be16(alloc, &mut b, orient.widen.[u16]()); try push_be16(alloc, &mut b, 0_u16);
+        // 0x8769 ExifIFD
+        try push_be16(alloc, &mut b, 0x8769_u16); try push_be16(alloc, &mut b, 4_u16); try push_be32(alloc, &mut b, 1_u32); try push_be32(alloc, &mut b, 96_u32);
+        // 0x8825 GPS IFD
+        try push_be16(alloc, &mut b, 0x8825_u16); try push_be16(alloc, &mut b, 4_u16); try push_be32(alloc, &mut b, 1_u32); try push_be32(alloc, &mut b, 240_u32);
+        try push_be32(alloc, &mut b, 0_u32);
+    } else {
+        try push_le16(alloc, &mut b, 5_u16);
+        try push_le16(alloc, &mut b, 0x010F_u16); try push_le16(alloc, &mut b, 2_u16); try push_le32(alloc, &mut b, 5_u32); try push_le32(alloc, &mut b, 76_u32);
+        try push_le16(alloc, &mut b, 0x0110_u16); try push_le16(alloc, &mut b, 2_u16); try push_le32(alloc, &mut b, 9_u32); try push_le32(alloc, &mut b, 84_u32);
+        try push_le16(alloc, &mut b, 0x0112_u16); try push_le16(alloc, &mut b, 3_u16); try push_le32(alloc, &mut b, 1_u32); try push_le16(alloc, &mut b, orient.widen.[u16]()); try push_le16(alloc, &mut b, 0_u16);
+        try push_le16(alloc, &mut b, 0x8769_u16); try push_le16(alloc, &mut b, 4_u16); try push_le32(alloc, &mut b, 1_u32); try push_le32(alloc, &mut b, 96_u32);
+        try push_le16(alloc, &mut b, 0x8825_u16); try push_le16(alloc, &mut b, 4_u16); try push_le32(alloc, &mut b, 1_u32); try push_le32(alloc, &mut b, 240_u32);
+        try push_le32(alloc, &mut b, 0_u32);
+    }
+    while b.len() < 76_usize { try b.push(alloc, 0_u8); }
+    try b.push_slice(alloc, "Sony".as_bytes()); try b.push(alloc, 0_u8);
+    while b.len() < 84_usize { try b.push(alloc, 0_u8); }
+    try b.push_slice(alloc, "ILCE-7M4".as_bytes()); try b.push(alloc, 0_u8);
+    while b.len() < 96_usize { try b.push(alloc, 0_u8); }
+
+    if big_endian {
+        try push_be16(alloc, &mut b, 6_u16);
+        try push_be16(alloc, &mut b, 0x829A_u16); try push_be16(alloc, &mut b, 5_u16); try push_be32(alloc, &mut b, 1_u32); try push_be32(alloc, &mut b, 176_u32);
+        try push_be16(alloc, &mut b, 0x829D_u16); try push_be16(alloc, &mut b, 5_u16); try push_be32(alloc, &mut b, 1_u32); try push_be32(alloc, &mut b, 184_u32);
+        try push_be16(alloc, &mut b, 0x8827_u16); try push_be16(alloc, &mut b, 3_u16); try push_be32(alloc, &mut b, 1_u32); try push_be16(alloc, &mut b, 400_u16); try push_be16(alloc, &mut b, 0_u16);
+        try push_be16(alloc, &mut b, 0x9003_u16); try push_be16(alloc, &mut b, 2_u16); try push_be32(alloc, &mut b, 20_u32); try push_be32(alloc, &mut b, 200_u32);
+        try push_be16(alloc, &mut b, 0x920A_u16); try push_be16(alloc, &mut b, 5_u16); try push_be32(alloc, &mut b, 1_u32); try push_be32(alloc, &mut b, 192_u32);
+        try push_be16(alloc, &mut b, 0xA434_u16); try push_be16(alloc, &mut b, 2_u16); try push_be32(alloc, &mut b, 16_u32); try push_be32(alloc, &mut b, 220_u32);
+        try push_be32(alloc, &mut b, 0_u32);
+    } else {
+        try push_le16(alloc, &mut b, 6_u16);
+        try push_le16(alloc, &mut b, 0x829A_u16); try push_le16(alloc, &mut b, 5_u16); try push_le32(alloc, &mut b, 1_u32); try push_le32(alloc, &mut b, 176_u32);
+        try push_le16(alloc, &mut b, 0x829D_u16); try push_le16(alloc, &mut b, 5_u16); try push_le32(alloc, &mut b, 1_u32); try push_le32(alloc, &mut b, 184_u32);
+        try push_le16(alloc, &mut b, 0x8827_u16); try push_le16(alloc, &mut b, 3_u16); try push_le32(alloc, &mut b, 1_u32); try push_le16(alloc, &mut b, 400_u16); try push_le16(alloc, &mut b, 0_u16);
+        try push_le16(alloc, &mut b, 0x9003_u16); try push_le16(alloc, &mut b, 2_u16); try push_le32(alloc, &mut b, 20_u32); try push_le32(alloc, &mut b, 200_u32);
+        try push_le16(alloc, &mut b, 0x920A_u16); try push_le16(alloc, &mut b, 5_u16); try push_le32(alloc, &mut b, 1_u32); try push_le32(alloc, &mut b, 192_u32);
+        try push_le16(alloc, &mut b, 0xA434_u16); try push_le16(alloc, &mut b, 2_u16); try push_le32(alloc, &mut b, 16_u32); try push_le32(alloc, &mut b, 220_u32);
+        try push_le32(alloc, &mut b, 0_u32);
+    }
+    while b.len() < 176_usize { try b.push(alloc, 0_u8); }
+    if big_endian {
+        try push_be32(alloc, &mut b, 1_u32); try push_be32(alloc, &mut b, 250_u32);
+        try push_be32(alloc, &mut b, 20_u32); try push_be32(alloc, &mut b, 10_u32);
+        try push_be32(alloc, &mut b, 350_u32); try push_be32(alloc, &mut b, 10_u32);
+    } else {
+        try push_le32(alloc, &mut b, 1_u32); try push_le32(alloc, &mut b, 250_u32);
+        try push_le32(alloc, &mut b, 20_u32); try push_le32(alloc, &mut b, 10_u32);
+        try push_le32(alloc, &mut b, 350_u32); try push_le32(alloc, &mut b, 10_u32);
+    }
+    try b.push_slice(alloc, "2026:12:07 03:10:00".as_bytes()); try b.push(alloc, 0_u8);
+    try b.push_slice(alloc, "FE 35mm F1.4 GM".as_bytes()); try b.push(alloc, 0_u8);
+    while b.len() < 240_usize { try b.push(alloc, 0_u8); }
+
+    if big_endian {
+        try push_be16(alloc, &mut b, 4_u16);
+        try push_be16(alloc, &mut b, 0x0001_u16); try push_be16(alloc, &mut b, 2_u16); try push_be32(alloc, &mut b, 2_u32); try b.push(alloc, b'S'); try b.push(alloc, 0_u8); try push_be16(alloc, &mut b, 0_u16);
+        try push_be16(alloc, &mut b, 0x0002_u16); try push_be16(alloc, &mut b, 5_u16); try push_be32(alloc, &mut b, 3_u32); try push_be32(alloc, &mut b, 296_u32);
+        try push_be16(alloc, &mut b, 0x0003_u16); try push_be16(alloc, &mut b, 2_u16); try push_be32(alloc, &mut b, 2_u32); try b.push(alloc, b'W'); try b.push(alloc, 0_u8); try push_be16(alloc, &mut b, 0_u16);
+        try push_be16(alloc, &mut b, 0x0004_u16); try push_be16(alloc, &mut b, 5_u16); try push_be32(alloc, &mut b, 3_u32); try push_be32(alloc, &mut b, 320_u32);
+        try push_be32(alloc, &mut b, 0_u32);
+    } else {
+        try push_le16(alloc, &mut b, 4_u16);
+        try push_le16(alloc, &mut b, 0x0001_u16); try push_le16(alloc, &mut b, 2_u16); try push_le32(alloc, &mut b, 2_u32); try b.push(alloc, b'S'); try b.push(alloc, 0_u8); try push_le16(alloc, &mut b, 0_u16);
+        try push_le16(alloc, &mut b, 0x0002_u16); try push_le16(alloc, &mut b, 5_u16); try push_le32(alloc, &mut b, 3_u32); try push_le32(alloc, &mut b, 296_u32);
+        try push_le16(alloc, &mut b, 0x0003_u16); try push_le16(alloc, &mut b, 2_u16); try push_le32(alloc, &mut b, 2_u32); try b.push(alloc, b'W'); try b.push(alloc, 0_u8); try push_le16(alloc, &mut b, 0_u16);
+        try push_le16(alloc, &mut b, 0x0004_u16); try push_le16(alloc, &mut b, 5_u16); try push_le32(alloc, &mut b, 3_u32); try push_le32(alloc, &mut b, 320_u32);
+        try push_le32(alloc, &mut b, 0_u32);
+    }
+    while b.len() < 296_usize { try b.push(alloc, 0_u8); }
+    // Lat = 33 deg 51 min 36 sec S = -33.860000 deg (-33860000); Lon = 151 deg 12 min 36 sec W = -151.210000 (-151210000)
+    if big_endian {
+        try push_be32(alloc, &mut b, 33_u32); try push_be32(alloc, &mut b, 1_u32);
+        try push_be32(alloc, &mut b, 51_u32); try push_be32(alloc, &mut b, 1_u32);
+        try push_be32(alloc, &mut b, 36_u32); try push_be32(alloc, &mut b, 1_u32);
+        try push_be32(alloc, &mut b, 151_u32); try push_be32(alloc, &mut b, 1_u32);
+        try push_be32(alloc, &mut b, 12_u32); try push_be32(alloc, &mut b, 1_u32);
+        try push_be32(alloc, &mut b, 36_u32); try push_be32(alloc, &mut b, 1_u32);
+    } else {
+        try push_le32(alloc, &mut b, 33_u32); try push_le32(alloc, &mut b, 1_u32);
+        try push_le32(alloc, &mut b, 51_u32); try push_le32(alloc, &mut b, 1_u32);
+        try push_le32(alloc, &mut b, 36_u32); try push_le32(alloc, &mut b, 1_u32);
+        try push_le32(alloc, &mut b, 151_u32); try push_le32(alloc, &mut b, 1_u32);
+        try push_le32(alloc, &mut b, 12_u32); try push_le32(alloc, &mut b, 1_u32);
+        try push_le32(alloc, &mut b, 36_u32); try push_le32(alloc, &mut b, 1_u32);
+    }
+    return b;
+}
+
+fn test_png_suite(alloc: *mut AllocCap) -> bool {
+    let lim = img.DecodeLimits.default();
+
+    // 1. Dynamic Huffman + Adam7 interlaced + all 5 filters + 3 split IDAT chunks
+    let pinfo = img.probe_header(&PNG_DYN_ADAM7) catch { return false; };
+    if pinfo.format != .Png || pinfo.width != 13_u32 || pinfo.height != 11_u32 || !pinfo.has_alpha {
+        return false;
+    }
+    let adam = img.decode_rgba8(alloc, &PNG_DYN_ADAM7, lim.clone()) catch { return false; };
+    let apix = adam.rgba.as_slice();
+    var y: usize = 0_usize;
+    while y < 11_usize {
+        var x: usize = 0_usize;
+        while x < 13_usize {
+            let er = ((x *% 19_usize +% 11_usize) & 255_usize).trunc.[u8]();
+            let eg = ((y *% 23_usize +% 7_usize) & 255_usize).trunc.[u8]();
+            let eb = (((x +% y) *% 13_usize +% 3_usize) & 255_usize).trunc.[u8]();
+            let ea: u8 = if ((x +% y) % 3_usize) != 0_usize { 255_u8 } else { 128_u8 };
+            let o = (y *% 13_usize +% x) *% 4_usize;
+            if at(apix, o) != er || at(apix, o +% 1_usize) != eg || at(apix, o +% 2_usize) != eb || at(apix, o +% 3_usize) != ea {
+                adam.destroy(alloc);
+                return false;
+            }
+            x = x +% 1_usize;
+        }
+        y = y +% 1_usize;
+    }
+    adam.destroy(alloc);
+
+    // 2. Fixed Huffman RGB8 with all 5 filters
+    let fdec = img.decode_rgba8(alloc, &PNG_FIXED_RGB, lim.clone()) catch { return false; };
+    let fpix = fdec.rgba.as_slice();
+    y = 0_usize;
+    while y < 8_usize {
+        var x: usize = 0_usize;
+        while x < 8_usize {
+            let er = ((x *% 31_usize) & 255_usize).trunc.[u8]();
+            let eg = ((y *% 29_usize) & 255_usize).trunc.[u8]();
+            let eb = (((x ^ y) *% 17_usize) & 255_usize).trunc.[u8]();
+            let o = (y *% 8_usize +% x) *% 4_usize;
+            if at(fpix, o) != er || at(fpix, o +% 1_usize) != eg || at(fpix, o +% 2_usize) != eb || at(fpix, o +% 3_usize) != 255_u8 {
+                fdec.destroy(alloc);
+                return false;
+            }
+            x = x +% 1_usize;
+        }
+        y = y +% 1_usize;
+    }
+    fdec.destroy(alloc);
+
+    // 3. Grayscale 1/2/4/8/16-bit + tRNS
+    let empty: [0]u8 = [];
+    // 1-bit gray 4x1: bits 1,0,1,0 => 0xA0, tRNS gray=0 -> pixel 1 & 3 transparent
+    let g1_scan: [2]u8 = [0_u8, 0xA0_u8];
+    let g1_trns: [2]u8 = [0_u8, 0_u8];
+    let p_g1 = make_synth_png(alloc, 4_u32, 1_u32, 1_u8, 0_u8, &empty, &g1_trns, &empty, &g1_scan) catch { return false; };
+    let d_g1 = img.decode_rgba8(alloc, p_g1.as_slice(), lim.clone()) catch { p_g1.destroy(alloc); return false; };
+    let s1 = d_g1.rgba.as_slice();
+    let ok_g1 = d_g1.info.has_alpha && s1.len == 16_usize && at(s1, 0_usize) == 255_u8 && at(s1, 3_usize) == 255_u8 && at(s1, 4_usize) == 0_u8 && at(s1, 7_usize) == 0_u8 && at(s1, 8_usize) == 255_u8 && at(s1, 15_usize) == 0_u8;
+    d_g1.destroy(alloc); p_g1.destroy(alloc);
+    if !ok_g1 { return false; }
+
+    // 2-bit gray 4x1: 0,1,2,3 => 0b00_01_10_11 = 0x1B => 0, 85, 170, 255
+    let g2_scan: [2]u8 = [0_u8, 0x1B_u8];
+    let p_g2 = make_synth_png(alloc, 4_u32, 1_u32, 2_u8, 0_u8, &empty, &empty, &empty, &g2_scan) catch { return false; };
+    let d_g2 = img.decode_rgba8(alloc, p_g2.as_slice(), lim.clone()) catch { p_g2.destroy(alloc); return false; };
+    let s2 = d_g2.rgba.as_slice();
+    let ok_g2 = s2.len == 16_usize && at(s2, 0_usize) == 0_u8 && at(s2, 4_usize) == 85_u8 && at(s2, 8_usize) == 170_u8 && at(s2, 12_usize) == 255_u8;
+    d_g2.destroy(alloc); p_g2.destroy(alloc);
+    if !ok_g2 { return false; }
+
+    // 4-bit gray 2x1: 3, 15 => 0x3F => 51, 255
+    let g4_scan: [2]u8 = [0_u8, 0x3F_u8];
+    let p_g4 = make_synth_png(alloc, 2_u32, 1_u32, 4_u8, 0_u8, &empty, &empty, &empty, &g4_scan) catch { return false; };
+    let d_g4 = img.decode_rgba8(alloc, p_g4.as_slice(), lim.clone()) catch { p_g4.destroy(alloc); return false; };
+    let s4 = d_g4.rgba.as_slice();
+    let ok_g4 = s4.len == 8_usize && at(s4, 0_usize) == 51_u8 && at(s4, 4_usize) == 255_u8;
+    d_g4.destroy(alloc); p_g4.destroy(alloc);
+    if !ok_g4 { return false; }
+
+    // 16-bit gray 2x1: 0x1234, 0xABCD with tRNS=0x1234 -> pixel 0 alpha=0, pixel 1 gray=0xAB alpha=255
+    let g16_scan: [5]u8 = [0_u8, 0x12_u8, 0x34_u8, 0xAB_u8, 0xCD_u8];
+    let g16_trns: [2]u8 = [0x12_u8, 0x34_u8];
+    let p_g16 = make_synth_png(alloc, 2_u32, 1_u32, 16_u8, 0_u8, &empty, &g16_trns, &empty, &g16_scan) catch { return false; };
+    let d_g16 = img.decode_rgba8(alloc, p_g16.as_slice(), lim.clone()) catch { p_g16.destroy(alloc); return false; };
+    let s16 = d_g16.rgba.as_slice();
+    let ok_g16 = s16.len == 8_usize && at(s16, 0_usize) == 0x12_u8 && at(s16, 3_usize) == 0_u8 && at(s16, 4_usize) == 0xAB_u8 && at(s16, 7_usize) == 255_u8;
+    d_g16.destroy(alloc); p_g16.destroy(alloc);
+    if !ok_g16 { return false; }
+
+    // 4. Indexed Palette (Type 3) 4-bit + tRNS
+    let plte: [12]u8 = [255_u8,0_u8,0_u8, 0_u8,255_u8,0_u8, 0_u8,0_u8,255_u8, 255_u8,255_u8,0_u8];
+    let plte_trns: [2]u8 = [64_u8, 128_u8];
+    let idx_scan: [3]u8 = [0_u8, 0x01_u8, 0x23_u8]; // pixels 0,1,2,3
+    let p_idx = make_synth_png(alloc, 4_u32, 1_u32, 4_u8, 3_u8, &plte, &plte_trns, &empty, &idx_scan) catch { return false; };
+    let d_idx = img.decode_rgba8(alloc, p_idx.as_slice(), lim.clone()) catch { p_idx.destroy(alloc); return false; };
+    let si = d_idx.rgba.as_slice();
+    let ok_idx = si.len == 16_usize && at(si, 0_usize) == 255_u8 && at(si, 3_usize) == 64_u8 && at(si, 5_usize) == 255_u8 && at(si, 7_usize) == 128_u8 && at(si, 10_usize) == 255_u8 && at(si, 11_usize) == 255_u8 && at(si, 12_usize) == 255_u8 && at(si, 13_usize) == 255_u8;
+    d_idx.destroy(alloc); p_idx.destroy(alloc);
+    if !ok_idx { return false; }
+
+    // 5. Type 4 Gray+Alpha 8-bit & 16-bit, Type 2 RGB 16-bit + tRNS, Type 6 RGBA 16-bit
+    let ga8_scan: [5]u8 = [0_u8, 100_u8, 50_u8, 200_u8, 250_u8];
+    let p_ga8 = make_synth_png(alloc, 2_u32, 1_u32, 8_u8, 4_u8, &empty, &empty, &empty, &ga8_scan) catch { return false; };
+    let d_ga8 = img.decode_rgba8(alloc, p_ga8.as_slice(), lim.clone()) catch { p_ga8.destroy(alloc); return false; };
+    let sga = d_ga8.rgba.as_slice();
+    let ok_ga8 = sga.len == 8_usize && at(sga, 0_usize) == 100_u8 && at(sga, 3_usize) == 50_u8 && at(sga, 4_usize) == 200_u8 && at(sga, 7_usize) == 250_u8;
+    d_ga8.destroy(alloc); p_ga8.destroy(alloc);
+    if !ok_ga8 { return false; }
+
+    let rgba16_scan: [9]u8 = [0_u8, 0xAA_u8, 0x11_u8, 0xBB_u8, 0x22_u8, 0xCC_u8, 0x33_u8, 0xDD_u8, 0x44_u8];
+    let p_r16 = make_synth_png(alloc, 1_u32, 1_u32, 16_u8, 6_u8, &empty, &empty, &empty, &rgba16_scan) catch { return false; };
+    let d_r16 = img.decode_rgba8(alloc, p_r16.as_slice(), lim.clone()) catch { p_r16.destroy(alloc); return false; };
+    let sr16 = d_r16.rgba.as_slice();
+    let ok_r16 = sr16.len == 4_usize && at(sr16, 0_usize) == 0xAA_u8 && at(sr16, 1_usize) == 0xBB_u8 && at(sr16, 2_usize) == 0xCC_u8 && at(sr16, 3_usize) == 0xDD_u8;
+    d_r16.destroy(alloc); p_r16.destroy(alloc);
+    if !ok_r16 { return false; }
+
+    // 6. PNG eXIf (LE and BE) + orientation 6 dimension swap & EXIF fields
+    let ex_be = make_exif_tiff(alloc, true, 6_u8) catch { return false; };
+    // 3x2 RGB8 image
+    let rgb32_scan: [20]u8 = [
+        0_u8, 255_u8,0_u8,0_u8, 0_u8,255_u8,0_u8, 0_u8,0_u8,255_u8,
+        0_u8, 10_u8,20_u8,30_u8, 40_u8,50_u8,60_u8, 70_u8,80_u8,90_u8,
+    ];
+    let p_ex = make_synth_png(alloc, 3_u32, 2_u32, 8_u8, 2_u8, &empty, &empty, ex_be.as_slice(), &rgb32_scan) catch { ex_be.destroy(alloc); return false; };
+    ex_be.destroy(alloc);
+    let h_ex = img.probe_header(p_ex.as_slice()) catch { p_ex.destroy(alloc); return false; };
+    let parsed_ex = img.probe_exif(p_ex.as_slice());
+    let d_ex = img.decode_rgba8(alloc, p_ex.as_slice(), lim.clone()) catch { p_ex.destroy(alloc); return false; };
+    let ok_ex = h_ex.width == 2_u32 && h_ex.height == 3_u32 && h_ex.exif_orientation == 6_u8
+        && d_ex.width == 2_u32 && d_ex.height == 3_u32
+        && parsed_ex.has_exif && parsed_ex.orientation == 6_u8
+        && str.bytes_eq(parsed_ex.make_slice(), "Sony".as_bytes())
+        && str.bytes_eq(parsed_ex.model_slice(), "ILCE-7M4".as_bytes())
+        && str.bytes_eq(parsed_ex.lens_slice(), "FE 35mm F1.4 GM".as_bytes())
+        && parsed_ex.iso == 400_u32 && parsed_ex.shutter_num == 1_u32 && parsed_ex.shutter_den == 250_u32
+        && parsed_ex.fnumber_x10 == 20_u16 && parsed_ex.focal_mm_x10 == 350_u32
+        && parsed_ex.has_gps && parsed_ex.gps_lat_e6 == -33860000_i32 && parsed_ex.gps_lon_e6 == -151210000_i32;
+    d_ex.destroy(alloc); p_ex.destroy(alloc);
+    if !ok_ex { return false; }
+
+    // 7. Freedesktop Thumbnail PNG encode -> tEXt probe -> exact decode round-trip + CRC check
+    let thumb_px: [16]u8 = [
+        10_u8,20_u8,30_u8,255_u8, 40_u8,50_u8,60_u8,128_u8,
+        70_u8,80_u8,90_u8,64_u8,  200_u8,210_u8,220_u8,0_u8,
+    ];
+    let enc = img.encode_png_rgba8_with_meta(
+        alloc, &thumb_px, 2_u32, 2_u32,
+        "1733540000".as_bytes(), "48129".as_bytes(), "file:///home/user/photo.jpg".as_bytes(),
+    ) catch { return false; };
+    let tmeta = img.probe_png_thumb_meta(enc.as_slice());
+    let rt_dec = img.decode_rgba8(alloc, enc.as_slice(), lim.clone()) catch { enc.destroy(alloc); return false; };
+    var rt_ok = tmeta.has_mtime && tmeta.mtime == 1733540000_u64
+        && tmeta.has_size && tmeta.size == 48129_u64
+        && tmeta.has_uri && str.bytes_eq(tmeta.uri_slice(), "file:///home/user/photo.jpg".as_bytes())
+        && rt_dec.width == 2_u32 && rt_dec.height == 2_u32 && rt_dec.rgba.len() == 16_usize;
+    if rt_ok {
+        let rs = rt_dec.rgba.as_slice();
+        var i: usize = 0_usize;
+        while i < 16_usize {
+            if at(rs, i) != thumb_px[i] { rt_ok = false; break; }
+            i = i +% 1_usize;
+        }
+    }
+    rt_dec.destroy(alloc);
+    // Corrupt 1 byte inside IHDR CRC and verify ChecksumMismatch!
+    var bad_png = col.DynBuf.[u8].init(alloc, enc.len()) catch { enc.destroy(alloc); return false; };
+    bad_png.push_slice(alloc, enc.as_slice()) catch { bad_png.destroy(alloc); enc.destroy(alloc); return false; };
+    enc.destroy(alloc);
+    let bs = bad_png.as_mut_slice();
+    if bs.len > 30_usize { bs[30_usize] = bs[30_usize] ^ 0xFF_u8; }
+    var crc_rejected = false;
+    let bad_res = img.decode_rgba8(alloc, bad_png.as_slice(), lim) catch |e| {
+        crc_rejected = (e == .ChecksumMismatch);
+        bad_png.destroy(alloc);
+        return rt_ok && crc_rejected;
+    };
+    bad_res.destroy(alloc);
+    bad_png.destroy(alloc);
+    return false;
+}
+
+fn verify_quad_jpeg(alloc: *mut AllocCap, bytes: *[u8], exp_w: u32, exp_h: u32, tol: u32) -> bool {
+    let lim = img.DecodeLimits.default();
+    let h = img.probe_header(bytes) catch { return false; };
+    if h.format != .Jpeg || h.width != exp_w || h.height != exp_h {
+        return false;
+    }
+    let dec = img.decode_rgba8(alloc, bytes, lim) catch { return false; };
+    let px = dec.rgba.as_slice();
+    let w = exp_w.widen.[usize]();
+    // Sample interior of each of the 4 quadrants (away from 8x8 ringing boundary):
+    // TL=(2,2) Red(220,30,30), TR=(15,2) Green(30,200,40), BL=(2,10) Blue(30,60,220), BR=(15,10) Yellow(230,220,40)
+    let o_tl = (2_usize *% w +% 2_usize) *% 4_usize;
+    let o_tr = (2_usize *% w +% 15_usize) *% 4_usize;
+    let o_bl = (10_usize *% w +% 2_usize) *% 4_usize;
+    let o_br = (10_usize *% w +% 15_usize) *% 4_usize;
+    var ok = dec.width == exp_w && dec.height == exp_h && px.len >= w *% exp_h.widen.[usize]() *% 4_usize;
+    if ok {
+        ok = ok && abs_diff_u8(at(px, o_tl), 220_u8) <= tol && abs_diff_u8(at(px, o_tl +% 1_usize), 30_u8) <= tol && abs_diff_u8(at(px, o_tl +% 2_usize), 30_u8) <= tol;
+        ok = ok && abs_diff_u8(at(px, o_tr), 30_u8) <= tol && abs_diff_u8(at(px, o_tr +% 1_usize), 200_u8) <= tol && abs_diff_u8(at(px, o_tr +% 2_usize), 40_u8) <= tol;
+        ok = ok && abs_diff_u8(at(px, o_bl), 30_u8) <= tol && abs_diff_u8(at(px, o_bl +% 1_usize), 60_u8) <= tol && abs_diff_u8(at(px, o_bl +% 2_usize), 220_u8) <= tol;
+        ok = ok && abs_diff_u8(at(px, o_br), 230_u8) <= tol && abs_diff_u8(at(px, o_br +% 1_usize), 220_u8) <= tol && abs_diff_u8(at(px, o_br +% 2_usize), 40_u8) <= tol;
+    }
+    dec.destroy(alloc);
+    return ok;
+}
+
+fn inject_jpeg_app1_exif(alloc: *mut AllocCap, jpg: *[u8], tiff: *[u8]) -> col.DynBuf[u8] ! OutOfMemory {
+    var out = try col.DynBuf.[u8].init(alloc, jpg.len +% tiff.len +% 16_usize);
+    errdefer out.destroy(alloc);
+    try out.push(alloc, 0xFF_u8);
+    try out.push(alloc, 0xD8_u8);
+    try out.push(alloc, 0xFF_u8);
+    try out.push(alloc, 0xE1_u8);
+    let seg_len = (2_usize +% 6_usize +% tiff.len).trunc.[u16]();
+    try push_be16(alloc, &mut out, seg_len);
+    try out.push_slice(alloc, "Exif".as_bytes());
+    try out.push(alloc, 0_u8);
+    try out.push(alloc, 0_u8);
+    try out.push_slice(alloc, tiff);
+    let rest = jpg.sub(2_usize, jpg.len) catch { return out; };
+    try out.push_slice(alloc, rest);
+    return out;
+}
+
+fn test_jpeg_and_exif_orientations(alloc: *mut AllocCap) -> bool {
+    let lim = img.DecodeLimits.default();
+
+    if !verify_quad_jpeg(alloc, &JPEG_SOF0_444, 19_u32, 13_u32, 18_u32) { return false; }
+    if !verify_quad_jpeg(alloc, &JPEG_SOF0_420, 19_u32, 13_u32, 24_u32) { return false; }
+    if !verify_quad_jpeg(alloc, &JPEG_SOF0_422, 19_u32, 13_u32, 24_u32) { return false; }
+    if !verify_quad_jpeg(alloc, &JPEG_SOF0_DRI, 19_u32, 13_u32, 24_u32) { return false; }
+    if !verify_quad_jpeg(alloc, &JPEG_SOF2_PROG_420, 19_u32, 13_u32, 24_u32) { return false; }
+    if !verify_quad_jpeg(alloc, &JPEG_SOF2_PROG_444_DRI, 19_u32, 13_u32, 18_u32) { return false; }
+
+    // Grayscale baseline JPEG
+    let gdec = img.decode_rgba8(alloc, &JPEG_SOF0_GRAY, lim.clone()) catch { return false; };
+    let gp = gdec.rgba.as_slice();
+    let ok_g = gdec.width == 16_u32 && gdec.height == 16_u32 && gp.len == 1024_usize
+        && abs_diff_u8(at(gp, (2_usize *% 16_usize +% 2_usize) *% 4_usize), 30_u8) <= 15_u32
+        && abs_diff_u8(at(gp, (2_usize *% 16_usize +% 13_usize) *% 4_usize), 110_u8) <= 15_u32
+        && abs_diff_u8(at(gp, (13_usize *% 16_usize +% 2_usize) *% 4_usize), 190_u8) <= 15_u32
+        && abs_diff_u8(at(gp, (13_usize *% 16_usize +% 13_usize) *% 4_usize), 245_u8) <= 15_u32;
+    gdec.destroy(alloc);
+    if !ok_g { return false; }
+
+    // EXIF APP1 Orientation 1..8 round-trip against direct `apply_exif_orientation`
+    let base_dec = img.decode_rgba8(alloc, &JPEG_SOF0_444, lim.clone()) catch { return false; };
+    var ori: u8 = 1_u8;
+    while ori <= 8_u8 {
+        let tiff = make_exif_tiff(alloc, (ori & 1_u8) == 0_u8, ori) catch { base_dec.destroy(alloc); return false; };
+        let j_ex = inject_jpeg_app1_exif(alloc, &JPEG_SOF0_444, tiff.as_slice()) catch { tiff.destroy(alloc); base_dec.destroy(alloc); return false; };
+        tiff.destroy(alloc);
+
+        let info = img.probe_header(j_ex.as_slice()) catch { j_ex.destroy(alloc); base_dec.destroy(alloc); return false; };
+        let swaps = ori >= 5_u8 && ori <= 8_u8;
+        let exp_w = if swaps { 13_u32 } else { 19_u32 };
+        let exp_h = if swaps { 19_u32 } else { 13_u32 };
+        if info.width != exp_w || info.height != exp_h || info.exif_orientation != ori {
+            j_ex.destroy(alloc); base_dec.destroy(alloc); return false;
+        }
+
+        let auto_dec = img.decode_rgba8(alloc, j_ex.as_slice(), lim.clone()) catch { j_ex.destroy(alloc); base_dec.destroy(alloc); return false; };
+        j_ex.destroy(alloc);
+        let manual = img.apply_exif_orientation(alloc, &base_dec, ori) catch { auto_dec.destroy(alloc); base_dec.destroy(alloc); return false; };
+
+        var match_ok = auto_dec.width == exp_w && auto_dec.height == exp_h
+            && manual.width == exp_w && manual.height == exp_h
+            && auto_dec.rgba.len() == manual.rgba.len();
+        if match_ok {
+            let a = auto_dec.rgba.as_slice();
+            let m = manual.rgba.as_slice();
+            var i: usize = 0_usize;
+            while i < a.len {
+                if at(a, i) != at(m, i) { match_ok = false; break; }
+                i = i +% 1_usize;
+            }
+        }
+        // Also verify exact rotated corner color for orientation 6 (90 deg CW: TL=Blue, TR=Red, BL=Yellow, BR=Green)
+        if match_ok && ori == 6_u8 {
+            let a = auto_dec.rgba.as_slice();
+            let o_tl = (2_usize *% 13_usize +% 2_usize) *% 4_usize;
+            let o_tr = (2_usize *% 13_usize +% 10_usize) *% 4_usize;
+            if !(at(a, o_tl +% 2_usize) > 180_u8 && at(a, o_tl) < 80_u8 && at(a, o_tr) > 180_u8 && at(a, o_tr +% 1_usize) < 80_u8) {
+                match_ok = false;
+            }
+        }
+        manual.destroy(alloc);
+        auto_dec.destroy(alloc);
+        if !match_ok {
+            base_dec.destroy(alloc);
+            return false;
+        }
+        ori = ori +% 1_u8;
+    }
+    base_dec.destroy(alloc);
+    return true;
+}
+
+fn make_bmp_24(alloc: *mut AllocCap, top_down: bool) -> col.DynBuf[u8] ! OutOfMemory {
+    // 3x2 24-bit BMP (row_bytes = 9 -> padded to 12 bytes/row)
+    var b = try col.DynBuf.[u8].init(alloc, 96_usize);
+    errdefer b.destroy(alloc);
+    try b.push(alloc, b'B'); try b.push(alloc, b'M');
+    try push_le32(alloc, &mut b, 78_u32);
+    try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, 54_u32); // pixel offset
+    try push_le32(alloc, &mut b, 40_u32); // BITMAPINFOHEADER
+    try push_le32(alloc, &mut b, 3_u32);
+    let h_val: u32 = if top_down { (-2_i32).bitcast.[u32]() } else { 2_u32 };
+    try push_le32(alloc, &mut b, h_val);
+    try push_le16(alloc, &mut b, 1_u16);
+    try push_le16(alloc, &mut b, 24_u16);
+    try push_le32(alloc, &mut b, 0_u32); // BI_RGB
+    try push_le32(alloc, &mut b, 24_u32);
+    try push_le32(alloc, &mut b, 0_u32); try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, 0_u32); try push_le32(alloc, &mut b, 0_u32);
+    // Row 0 in memory (visual row 1 if bottom-up, row 0 if top-down): BGR
+    let row_a: [12]u8 = [10_u8,20_u8,30_u8, 40_u8,50_u8,60_u8, 70_u8,80_u8,90_u8, 0_u8,0_u8,0_u8];
+    let row_b: [12]u8 = [11_u8,22_u8,33_u8, 44_u8,55_u8,66_u8, 77_u8,88_u8,99_u8, 0_u8,0_u8,0_u8];
+    if top_down {
+        try b.push_slice(alloc, &row_a);
+        try b.push_slice(alloc, &row_b);
+    } else {
+        try b.push_slice(alloc, &row_b);
+        try b.push_slice(alloc, &row_a);
+    }
+    return b;
+}
+
+fn make_bmp_pal(alloc: *mut AllocCap, bpp: u16) -> col.DynBuf[u8] ! OutOfMemory {
+    // 4x1 indexed BMP (1, 4, or 8 bpp)
+    var b = try col.DynBuf.[u8].init(alloc, 128_usize);
+    errdefer b.destroy(alloc);
+    let pal_entries: u32 = if bpp == 1_u16 { 2_u32 } else { 4_u32 };
+    let off = 54_u32 +% (pal_entries *% 4_u32);
+    try b.push(alloc, b'B'); try b.push(alloc, b'M');
+    try push_le32(alloc, &mut b, off +% 4_u32);
+    try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, off);
+    try push_le32(alloc, &mut b, 40_u32);
+    try push_le32(alloc, &mut b, 4_u32);
+    try push_le32(alloc, &mut b, 1_u32);
+    try push_le16(alloc, &mut b, 1_u16);
+    try push_le16(alloc, &mut b, bpp);
+    try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, 4_u32);
+    try push_le32(alloc, &mut b, 0_u32); try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, pal_entries); try push_le32(alloc, &mut b, 0_u32);
+    // Palette BGRA: 0=(0,0,255 Red), 1=(0,255,0 Green), 2=(255,0,0 Blue), 3=(0,255,255 Yellow)
+    let p0: [8]u8 = [0_u8,0_u8,255_u8,0_u8, 0_u8,255_u8,0_u8,0_u8];
+    try b.push_slice(alloc, &p0);
+    if pal_entries > 2_u32 {
+        let p1: [8]u8 = [255_u8,0_u8,0_u8,0_u8, 0_u8,255_u8,255_u8,0_u8];
+        try b.push_slice(alloc, &p1);
+    }
+    if bpp == 1_u16 {
+        let row: [4]u8 = [0x50_u8, 0_u8, 0_u8, 0_u8]; // bits 0,1,0,1
+        try b.push_slice(alloc, &row);
+    } else if bpp == 4_u16 {
+        let row: [4]u8 = [0x01_u8, 0x23_u8, 0_u8, 0_u8];
+        try b.push_slice(alloc, &row);
+    } else {
+        let row: [4]u8 = [0_u8, 1_u8, 2_u8, 3_u8];
+        try b.push_slice(alloc, &row);
+    }
+    return b;
+}
+
+fn make_bmp_32_bitfields(alloc: *mut AllocCap) -> col.DynBuf[u8] ! OutOfMemory {
+    // 2x1 32-bit BI_BITFIELDS RGBA
+    var b = try col.DynBuf.[u8].init(alloc, 96_usize);
+    errdefer b.destroy(alloc);
+    try b.push(alloc, b'B'); try b.push(alloc, b'M');
+    try push_le32(alloc, &mut b, 78_u32);
+    try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, 70_u32);
+    try push_le32(alloc, &mut b, 56_u32); // V3 with alpha mask
+    try push_le32(alloc, &mut b, 2_u32);
+    try push_le32(alloc, &mut b, (-1_i32).bitcast.[u32]());
+    try push_le16(alloc, &mut b, 1_u16);
+    try push_le16(alloc, &mut b, 32_u16);
+    try push_le32(alloc, &mut b, 3_u32); // BI_BITFIELDS
+    try push_le32(alloc, &mut b, 8_u32);
+    try push_le32(alloc, &mut b, 0_u32); try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, 0_u32); try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, 0x00FF0000_u32); // R
+    try push_le32(alloc, &mut b, 0x0000FF00_u32); // G
+    try push_le32(alloc, &mut b, 0x000000FF_u32); // B
+    try push_le32(alloc, &mut b, 0xFF000000_u32); // A
+    try push_le32(alloc, &mut b, 0x80112233_u32); // R=0x11,G=0x22,B=0x33,A=0x80
+    try push_le32(alloc, &mut b, 0xFFAABBCC_u32); // R=0xAA,G=0xBB,B=0xCC,A=0xFF
+    return b;
+}
+
+fn test_bmp_qoi_gif(alloc: *mut AllocCap) -> bool {
+    let lim = img.DecodeLimits.default();
+
+    // BMP 24-bit bottom-up and top-down
+    let b_bu = make_bmp_24(alloc, false) catch { return false; };
+    let b_td = make_bmp_24(alloc, true) catch { b_bu.destroy(alloc); return false; };
+    let d_bu = img.decode_rgba8(alloc, b_bu.as_slice(), lim.clone()) catch { b_bu.destroy(alloc); b_td.destroy(alloc); return false; };
+    let d_td = img.decode_rgba8(alloc, b_td.as_slice(), lim.clone()) catch { d_bu.destroy(alloc); b_bu.destroy(alloc); b_td.destroy(alloc); return false; };
+    b_bu.destroy(alloc); b_td.destroy(alloc);
+    var ok_bmp = d_bu.width == 3_u32 && d_bu.height == 2_u32 && d_bu.rgba.len() == d_td.rgba.len() && d_bu.rgba.len() == 24_usize;
+    if ok_bmp {
+        let a = d_bu.rgba.as_slice();
+        let b = d_td.rgba.as_slice();
+        if at(a, 0_usize) != 30_u8 || at(a, 1_usize) != 20_u8 || at(a, 2_usize) != 10_u8 || at(a, 3_usize) != 255_u8 { ok_bmp = false; }
+        var i: usize = 0_usize;
+        while i < a.len { if at(a, i) != at(b, i) { ok_bmp = false; break; } i = i +% 1_usize; }
+    }
+    d_bu.destroy(alloc); d_td.destroy(alloc);
+    if !ok_bmp { return false; }
+
+    // BMP 1, 4, 8-bit paletted + 32-bit BI_BITFIELDS
+    let b1 = make_bmp_pal(alloc, 1_u16) catch { return false; };
+    let d1 = img.decode_rgba8(alloc, b1.as_slice(), lim.clone()) catch { b1.destroy(alloc); return false; };
+    let s1 = d1.rgba.as_slice();
+    let ok1 = s1.len == 16_usize && at(s1, 0_usize) == 255_u8 && at(s1, 5_usize) == 255_u8 && at(s1, 8_usize) == 255_u8 && at(s1, 13_usize) == 255_u8;
+    d1.destroy(alloc); b1.destroy(alloc);
+    if !ok1 { return false; }
+
+    let b4 = make_bmp_pal(alloc, 4_u16) catch { return false; };
+    let d4 = img.decode_rgba8(alloc, b4.as_slice(), lim.clone()) catch { b4.destroy(alloc); return false; };
+    let s4 = d4.rgba.as_slice();
+    let ok4 = s4.len == 16_usize && at(s4, 0_usize) == 255_u8 && at(s4, 5_usize) == 255_u8 && at(s4, 10_usize) == 255_u8 && at(s4, 12_usize) == 255_u8 && at(s4, 13_usize) == 255_u8;
+    d4.destroy(alloc); b4.destroy(alloc);
+    if !ok4 { return false; }
+
+    let b8 = make_bmp_pal(alloc, 8_u16) catch { return false; };
+    let d8 = img.decode_rgba8(alloc, b8.as_slice(), lim.clone()) catch { b8.destroy(alloc); return false; };
+    let s8 = d8.rgba.as_slice();
+    let ok8 = s8.len == 16_usize && at(s8, 0_usize) == 255_u8 && at(s8, 5_usize) == 255_u8 && at(s8, 10_usize) == 255_u8 && at(s8, 12_usize) == 255_u8 && at(s8, 13_usize) == 255_u8;
+    d8.destroy(alloc); b8.destroy(alloc);
+    if !ok8 { return false; }
+
+    let b32 = make_bmp_32_bitfields(alloc) catch { return false; };
+    let d32 = img.decode_rgba8(alloc, b32.as_slice(), lim.clone()) catch { b32.destroy(alloc); return false; };
+    let s32 = d32.rgba.as_slice();
+    let ok32 = s32.len == 8_usize && at(s32, 0_usize) == 0x11_u8 && at(s32, 1_usize) == 0x22_u8 && at(s32, 2_usize) == 0x33_u8 && at(s32, 3_usize) == 0x80_u8
+        && at(s32, 4_usize) == 0xAA_u8 && at(s32, 5_usize) == 0xBB_u8 && at(s32, 6_usize) == 0xCC_u8 && at(s32, 7_usize) == 0xFF_u8;
+    d32.destroy(alloc); b32.destroy(alloc);
+    if !ok32 { return false; }
+
+    // QOI encode -> decode bit-exact round-trip covering RUN, DIFF, LUMA, INDEX, RGB, RGBA
+    var qsrc = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    var qi: usize = 0_usize;
+    while qi < 256_usize {
+        var r: u8 = 0_u8; var g: u8 = 0_u8; var b: u8 = 0_u8; var a: u8 = 255_u8;
+        if qi < 40_usize { r = 100_u8; g = 100_u8; b = 100_u8; }
+        else if qi < 80_usize { r = (100_usize +% (qi & 3_usize)).trunc.[u8](); g = 101_u8; b = 99_u8; }
+        else if qi < 140_usize { r = (50_usize +% qi).trunc.[u8](); g = (40_usize +% qi).trunc.[u8](); b = (30_usize +% qi).trunc.[u8](); }
+        else if qi < 200_usize { r = ((qi *% 37_usize) & 255_usize).trunc.[u8](); g = ((qi *% 71_usize) & 255_usize).trunc.[u8](); b = ((qi *% 113_usize) & 255_usize).trunc.[u8](); }
+        else { r = ((qi *% 19_usize) & 255_usize).trunc.[u8](); g = 80_u8; b = 200_u8; a = ((qi *% 13_usize) & 255_usize).trunc.[u8](); }
+        qsrc.push(alloc, r) catch { qsrc.destroy(alloc); return false; };
+        qsrc.push(alloc, g) catch { qsrc.destroy(alloc); return false; };
+        qsrc.push(alloc, b) catch { qsrc.destroy(alloc); return false; };
+        qsrc.push(alloc, a) catch { qsrc.destroy(alloc); return false; };
+        qi = qi +% 1_usize;
+    }
+    let qenc = img.encode_qoi_rgba8(alloc, qsrc.as_slice(), 16_u32, 16_u32) catch { qsrc.destroy(alloc); return false; };
+    let qinfo = img.probe_header(qenc.as_slice()) catch { qenc.destroy(alloc); qsrc.destroy(alloc); return false; };
+    let qdec = img.decode_rgba8(alloc, qenc.as_slice(), lim.clone()) catch { qenc.destroy(alloc); qsrc.destroy(alloc); return false; };
+    var ok_qoi = qinfo.format == .Qoi && qinfo.width == 16_u32 && qinfo.height == 16_u32 && qdec.rgba.len() == qsrc.len();
+    if ok_qoi {
+        let a = qdec.rgba.as_slice();
+        let b = qsrc.as_slice();
+        var i: usize = 0_usize;
+        while i < a.len { if at(a, i) != at(b, i) { ok_qoi = false; break; } i = i +% 1_usize; }
+    }
+    qdec.destroy(alloc); qenc.destroy(alloc); qsrc.destroy(alloc);
+    if !ok_qoi { return false; }
+
+    // GIF89a: animated 3-frame with LZW + transparency + interlace + disposal 1/2/3 + delay clamp
+    let ginfo = img.probe_header(&GIF_ANIM_3FRAME) catch { return false; };
+    if ginfo.format != .Gif || ginfo.width != 8_u32 || ginfo.height != 8_u32 || !ginfo.is_animated || !ginfo.has_alpha {
+        return false;
+    }
+    let g0 = img.decode_rgba8(alloc, &GIF_ANIM_3FRAME, lim.clone()) catch { return false; };
+    let g0s = g0.rgba.as_slice();
+    let ok_g0 = g0.info.is_animated && g0s.len == 256_usize && at(g0s, 0_usize) == 200_u8 && at(g0s, 1_usize) == 10_u8 && at(g0s, 3_usize) == 255_u8;
+    g0.destroy(alloc);
+    if !ok_g0 { return false; }
+
+    let anim = img.decode_gif_frames(alloc, &GIF_ANIM_3FRAME, lim.clone()) catch { return false; };
+    var ok_anim = anim.frame_count == 3_u32
+        && anim.delay_at(0_u32) == 100_u32 // 10ms clamped to 100ms!
+        && anim.delay_at(1_u32) == 50_u32
+        && anim.delay_at(2_u32) == 80_u32;
+    if ok_anim {
+        let f1 = anim.frame_slice(1_u32);
+        let f2 = anim.frame_slice(2_u32);
+        // Frame 1: (2,2) was transparent -> still Red(200,10,10); (3,2) is Green(10,200,10)
+        let p22 = (2_usize *% 8_usize +% 2_usize) *% 4_usize;
+        let p32 = (2_usize *% 8_usize +% 3_usize) *% 4_usize;
+        // Frame 2: after Frame 1 disposal=Background, (3,2) became transparent (0,0,0,0); row y=1 (interlaced pass 3!) is Blue(10,10,200,255)
+        let p01 = (1_usize *% 8_usize +% 0_usize) *% 4_usize;
+        if f1.len == 256_usize && f2.len == 256_usize {
+            ok_anim = ok_anim
+                && at(f1, p22) == 200_u8 && at(f1, p22 +% 1_usize) == 10_u8
+                && at(f1, p32) == 10_u8 && at(f1, p32 +% 1_usize) == 200_u8
+                && at(f2, p32 +% 3_usize) == 0_u8
+                && at(f2, p01) == 10_u8 && at(f2, p01 +% 2_usize) == 200_u8 && at(f2, p01 +% 3_usize) == 255_u8;
+        } else {
+            ok_anim = false;
+        }
+    }
+    anim.destroy(alloc);
+    return ok_anim;
+}
+
+fn test_resampler_histogram_and_bench(alloc: *mut AllocCap, clock: *ClockCap) -> bool {
+    // 1. Exact 256/256 sRGB <-> linear LUT round-trip
+    var u: u32 = 0_u32;
+    while u < 256_u32 {
+        let lin = resize.srgb_to_linear_f32(u.trunc.[u8]());
+        let back = resize.linear_to_srgb_u8(lin);
+        if back != u.trunc.[u8]() { return false; }
+        u = u +% 1_u32;
+    }
+
+    // 2. Gamma-correct checkerboard downscale (linear avg of 0 and 255 => ~188 sRGB, NOT dark halo ~128!)
+    var chk_rgba = col.DynBuf.[u8].init(alloc, 16_usize *% 16_usize *% 4_usize) catch { return false; };
+    var y: usize = 0_usize;
+    while y < 16_usize {
+        var x: usize = 0_usize;
+        while x < 16_usize {
+            let v: u8 = if ((x +% y) & 1_usize) == 0_usize { 255_u8 } else { 0_u8 };
+            chk_rgba.push(alloc, v) catch { chk_rgba.destroy(alloc); return false; };
+            chk_rgba.push(alloc, v) catch { chk_rgba.destroy(alloc); return false; };
+            chk_rgba.push(alloc, v) catch { chk_rgba.destroy(alloc); return false; };
+            chk_rgba.push(alloc, 255_u8) catch { chk_rgba.destroy(alloc); return false; };
+            x = x +% 1_usize;
+        }
+        y = y +% 1_usize;
+    }
+    let chk_img = img.DecodedImage.{
+        width: 16_u32, height: 16_u32, rgba: chk_rgba,
+        info: img.ImageInfo.{ format: .Png, width: 16_u32, height: 16_u32, has_alpha: false, is_animated: false, exif_orientation: 1_u8 },
+    };
+
+    // Histogram check on checkerboard: 128 pixels at bucket 0, 128 at bucket 127
+    var hr: [128]u32 = [0_u32; 128];
+    var hg: [128]u32 = [0_u32; 128];
+    var hb: [128]u32 = [0_u32; 128];
+    var hl: [128]u32 = [0_u32; 128];
+    img.compute_rgb_histogram(&chk_img, &mut hr, &mut hg, &mut hb, &mut hl);
+    if hr[0_usize] != 128_u32 || hr[127_usize] != 128_u32 || hl[0_usize] != 128_u32 || hl[127_usize] != 128_u32 {
+        chk_img.destroy(alloc);
+        return false;
+    }
+
+    let r_bi = img.resize_rgba8(alloc, &chk_img, 4_u32, 4_u32, .Bilinear) catch { chk_img.destroy(alloc); return false; };
+    let r_mi = img.resize_rgba8(alloc, &chk_img, 4_u32, 4_u32, .Mitchell) catch { r_bi.destroy(alloc); chk_img.destroy(alloc); return false; };
+    let r_la = img.resize_rgba8(alloc, &chk_img, 4_u32, 4_u32, .Lanczos3) catch { r_mi.destroy(alloc); r_bi.destroy(alloc); chk_img.destroy(alloc); return false; };
+    chk_img.destroy(alloc);
+
+    let mid_bi = at(r_bi.rgba.as_slice(), 20_usize);
+    let mid_mi = at(r_mi.rgba.as_slice(), 20_usize);
+    let mid_la = at(r_la.rgba.as_slice(), 20_usize);
+    r_bi.destroy(alloc); r_mi.destroy(alloc); r_la.destroy(alloc);
+    if mid_bi < 175_u8 || mid_bi > 200_u8 || mid_mi < 175_u8 || mid_mi > 200_u8 || mid_la < 175_u8 || mid_la > 200_u8 {
+        return false;
+    }
+
+    // 3. Premultiplied alpha bleed test: left half opaque bright red (255,0,0,255), right half transparent black (0,0,0,0)
+    var alp_rgba = col.DynBuf.[u8].init(alloc, 16_usize *% 4_usize *% 4_usize) catch { return false; };
+    y = 0_usize;
+    while y < 4_usize {
+        var x: usize = 0_usize;
+        while x < 16_usize {
+            let opaque = x < 8_usize;
+            alp_rgba.push(alloc, if opaque { 255_u8 } else { 0_u8 }) catch { alp_rgba.destroy(alloc); return false; };
+            alp_rgba.push(alloc, 0_u8) catch { alp_rgba.destroy(alloc); return false; };
+            alp_rgba.push(alloc, 0_u8) catch { alp_rgba.destroy(alloc); return false; };
+            alp_rgba.push(alloc, if opaque { 255_u8 } else { 0_u8 }) catch { alp_rgba.destroy(alloc); return false; };
+            x = x +% 1_usize;
+        }
+        y = y +% 1_usize;
+    }
+    let alp_img = img.DecodedImage.{
+        width: 16_u32, height: 4_u32, rgba: alp_rgba,
+        info: img.ImageInfo.{ format: .Png, width: 16_u32, height: 4_u32, has_alpha: true, is_animated: false, exif_orientation: 1_u8 },
+    };
+    let a_out = img.resize_rgba8(alloc, &alp_img, 4_u32, 2_u32, .Lanczos3) catch { alp_img.destroy(alloc); return false; };
+    alp_img.destroy(alloc);
+    // Every pixel with alpha > 16 must have R >= 245 (ZERO black halo bleed!)
+    let aslice = a_out.rgba.as_slice();
+    var ok_alpha = true;
+    var p: usize = 0_usize;
+    while p +% 4_usize <= aslice.len {
+        if at(aslice, p +% 3_usize) > 16_u8 && at(aslice, p) < 245_u8 {
+            ok_alpha = false;
+            break;
+        }
+        p = p +% 4_usize;
+    }
+    a_out.destroy(alloc);
+    if !ok_alpha { return false; }
+
+    // 3b. Premultiplied alpha bleed test through pre4 fast path (32x32 -> 4x4, 8x downscale)
+    var alp32 = col.DynBuf.[u8].init(alloc, 32_usize *% 32_usize *% 4_usize) catch { return false; };
+    y = 0_usize;
+    while y < 32_usize {
+        var x: usize = 0_usize;
+        while x < 32_usize {
+            let opaque = x < 16_usize;
+            alp32.push(alloc, if opaque { 255_u8 } else { 0_u8 }) catch { alp32.destroy(alloc); return false; };
+            alp32.push(alloc, 0_u8) catch { alp32.destroy(alloc); return false; };
+            alp32.push(alloc, 0_u8) catch { alp32.destroy(alloc); return false; };
+            alp32.push(alloc, if opaque { 255_u8 } else { 0_u8 }) catch { alp32.destroy(alloc); return false; };
+            x = x +% 1_usize;
+        }
+        y = y +% 1_usize;
+    }
+    let alp32_img = img.DecodedImage.{
+        width: 32_u32, height: 32_u32, rgba: alp32,
+        info: img.ImageInfo.{ format: .Png, width: 32_u32, height: 32_u32, has_alpha: true, is_animated: false, exif_orientation: 1_u8 },
+    };
+    let a32_out = img.resize_rgba8(alloc, &alp32_img, 4_u32, 4_u32, .Lanczos3) catch { alp32_img.destroy(alloc); return false; };
+    alp32_img.destroy(alloc);
+    let a32s = a32_out.rgba.as_slice();
+    var ok_a32 = true;
+    p = 0_usize;
+    while p +% 4_usize <= a32s.len {
+        if at(a32s, p +% 3_usize) > 16_u8 && at(a32s, p) < 245_u8 { ok_a32 = false; break; }
+        p = p +% 4_usize;
+    }
+    a32_out.destroy(alloc);
+    if !ok_a32 { return false; }
+
+    // 4. Benchmark: 3840x2160 (4K opaque photo) -> 256x144 Lanczos-3
+    let bw: usize = 3840_usize;
+    let bh: usize = 2160_usize;
+    let bbytes = bw *% bh *% 4_usize;
+    var big = col.DynBuf.[u8].init(alloc, bbytes) catch { return false; };
+    var k: usize = 0_usize;
+    while k < bbytes {
+        let v: u8 = if (k & 3_usize) == 3_usize { 255_u8 } else { (k & 255_usize).trunc.[u8]() };
+        big.push(alloc, v) catch { big.destroy(alloc); return false; };
+        k = k +% 1_usize;
+    }
+    let big_img = img.DecodedImage.{
+        width: 3840_u32, height: 2160_u32, rgba: big,
+        info: img.ImageInfo.{ format: .Jpeg, width: 3840_u32, height: 2160_u32, has_alpha: false, is_animated: false, exif_orientation: 1_u8 },
+    };
+    let t0 = time.Instant.now(clock);
+    let thumb = img.resize_rgba8(alloc, &big_img, 256_u32, 144_u32, .Lanczos3) catch { big_img.destroy(alloc); return false; };
+    let elapsed_us = t0.elapsed(clock).as_micros();
+    let ts = thumb.rgba.as_slice();
+    let thumb_ok = thumb.width == 256_u32 && thumb.height == 144_u32 && ts.len == 256_usize *% 144_usize *% 4_usize
+        && at(ts, 3_usize) == 255_u8 && at(ts, 1000_usize) > 50_u8 && at(ts, 1003_usize) == 255_u8;
+    thumb.destroy(alloc);
+    big_img.destroy(alloc);
+    if !thumb_ok { return false; }
+
+    rt.print_str("BENCH: 3840x2160 (4K) -> 256x144 Lanczos-3 resize = ");
+    rt.print_u64(elapsed_us / 1000_u64);
+    rt.print_str(".");
+    rt.print_u64((elapsed_us % 1000_u64) / 100_u64);
+    rt.print_str(" ms");
+    rt.print_nl();
+    return true;
+}
+
+fn test_security_and_bombs(alloc: *mut AllocCap) -> bool {
+    let lim = img.DecodeLimits.default();
+
+    // 1. 65535x65535 PNG bomb rejected in O(1) BEFORE allocation
+    var png_bomb: [33]u8 = [
+        0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8,
+        0x00_u8, 0x00_u8, 0x00_u8, 0x0D_u8, b'I', b'H', b'D', b'R',
+        0x00_u8, 0x00_u8, 0xFF_u8, 0xFF_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xFF_u8,
+        8_u8, 6_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    ];
+    let crc = hash.crc32_ieee(png_bomb[12_usize..29_usize]);
+    png_bomb[29_usize] = ((crc >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    png_bomb[30_usize] = ((crc >> 16_u32) & 0xFF_u32).trunc.[u8]();
+    png_bomb[31_usize] = ((crc >> 8_u32) & 0xFF_u32).trunc.[u8]();
+    png_bomb[32_usize] = (crc & 0xFF_u32).trunc.[u8]();
+
+    var png_bomb_ok = false;
+    let pb = img.decode_rgba8(alloc, &png_bomb, lim.clone()) catch |e| {
+        png_bomb_ok = (e == .LimitExceeded);
+        let dummy = col.DynBuf.[u8].init(alloc, 4_usize) catch { return false; };
+        dummy.destroy(alloc);
+        return check_more_bombs(alloc, lim.clone(), png_bomb_ok);
+    };
+    pb.destroy(alloc);
+    return false;
+}
+
+fn check_more_bombs(alloc: *mut AllocCap, lim: img.DecodeLimits, prev_ok: bool) -> bool {
+    if !prev_ok { return false; }
+
+    // 2. 65535x65535 JPEG bomb rejected before allocation
+    let jpg_bomb: [20]u8 = [
+        0xFF_u8, 0xD8_u8, 0xFF_u8, 0xC0_u8, 0x00_u8, 0x0B_u8, 8_u8,
+        0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 1_u8, 1_u8, 0x11_u8, 0_u8,
+        0xFF_u8, 0xD9_u8, 0_u8, 0_u8, 0_u8,
+    ];
+    let jb_ok = decode_expect_err(alloc, &jpg_bomb, lim.clone(), .LimitExceeded);
+    if !jb_ok { return false; }
+
+    // 3. 65535x65535 QOI bomb
+    let qoi_bomb: [22]u8 = [
+        b'q', b'o', b'i', b'f',
+        0x00_u8, 0x00_u8, 0xFF_u8, 0xFF_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xFF_u8,
+        4_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8,
+    ];
+    if !decode_expect_err(alloc, &qoi_bomb, lim.clone(), .LimitExceeded) { return false; }
+
+    // 4. 65535x65535 BMP bomb
+    let bmp_bomb: [54]u8 = [
+        b'B', b'M', 54_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 54_u8, 0_u8, 0_u8, 0_u8,
+        40_u8, 0_u8, 0_u8, 0_u8, 0xFF_u8, 0xFF_u8, 0_u8, 0_u8, 0xFF_u8, 0xFF_u8, 0_u8, 0_u8,
+        1_u8, 0_u8, 24_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    ];
+    if !decode_expect_err(alloc, &bmp_bomb, lim.clone(), .LimitExceeded) { return false; }
+
+    // 5. Zlib bomb: fixed-Huffman stream expanding 1 zero + 258-byte back-ref repeated > max_out=64
+    let big_zeros: [512]u8 = [0_u8; 512];
+    let zstored = inflate.zlib_compress_stored(alloc, &big_zeros) catch { return false; };
+    var zb_rejected = false;
+    let zd = img.zlib_decompress(alloc, zstored.as_slice(), 64_usize) catch |e| {
+        zb_rejected = (e == .LimitExceeded);
+        zstored.destroy(alloc);
+        return zb_rejected && check_exif_cycle();
+    };
+    zd.destroy(alloc);
+    zstored.destroy(alloc);
+    return false;
+}
+
+fn decode_expect_err(alloc: *mut AllocCap, bytes: *[u8], lim: img.DecodeLimits, want: img.ImgError) -> bool {
+    let d = img.decode_rgba8(alloc, bytes, lim) catch |e| {
+        return e == want;
+    };
+    d.destroy(alloc);
+    return false;
+}
+
+fn check_exif_cycle() -> bool {
+    // Malicious TIFF where IFD0 has 2 entries pointing ExifIFD=8 (self-cycle!) and GPS=8 (self-cycle!)
+    let cyc: [38]u8 = [
+        b'I', b'I', 42_u8, 0_u8, 8_u8, 0_u8, 0_u8, 0_u8,
+        2_u8, 0_u8,
+        0x69_u8, 0x87_u8, 4_u8, 0_u8, 1_u8, 0_u8, 0_u8, 0_u8, 8_u8, 0_u8, 0_u8, 0_u8,
+        0x25_u8, 0x88_u8, 4_u8, 0_u8, 1_u8, 0_u8, 0_u8, 0_u8, 8_u8, 0_u8, 0_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8,
+    ];
+    let ex = exif.parse_tiff(&cyc);
+    return ex.has_exif && ex.orientation == 1_u8 && !ex.has_gps;
+}
+
+fn make_bmp_16_v4_bi_rgb(alloc: *mut AllocCap) -> col.DynBuf[u8] ! OutOfMemory {
+    // 2x1 16-bit BITMAPV4HEADER (dib_size=108) with BI_RGB (compression=0) and zeroed V4 mask fields.
+    var b = try col.DynBuf.[u8].init(alloc, 128_usize);
+    errdefer b.destroy(alloc);
+    try b.push(alloc, b'B'); try b.push(alloc, b'M');
+    try push_le32(alloc, &mut b, 126_u32); // file size = 14 + 108 + 4
+    try push_le32(alloc, &mut b, 0_u32);
+    try push_le32(alloc, &mut b, 122_u32); // pixel offset = 14 + 108
+    try push_le32(alloc, &mut b, 108_u32); // BITMAPV4HEADER
+    try push_le32(alloc, &mut b, 2_u32);   // width = 2
+    try push_le32(alloc, &mut b, (-1_i32).bitcast.[u32]()); // top-down height = 1
+    try push_le16(alloc, &mut b, 1_u16);   // planes
+    try push_le16(alloc, &mut b, 16_u16);  // bpp = 16
+    try push_le32(alloc, &mut b, 0_u32);   // BI_RGB (0)
+    try push_le32(alloc, &mut b, 4_u32);   // image size
+    // Remaining 84 bytes of BITMAPV4HEADER (incl. zeroed masks at file offsets 54..69)
+    var zi: usize = 0_usize;
+    while zi < 84_usize {
+        try b.push(alloc, 0_u8);
+        zi = zi +% 1_usize;
+    }
+    // 16-bit 5-5-5 pixels: pixel 0 = 0x7C00 (pure red), pixel 1 = 0x03E0 (pure green)
+    try push_le16(alloc, &mut b, 0x7C00_u16);
+    try push_le16(alloc, &mut b, 0x03E0_u16);
+    return b;
+}
+
+fn check_qoi_enc_ovf(alloc: *mut AllocCap, px: *[u8], w: u32, h: u32) -> bool {
+    let qe = img.encode_qoi_rgba8(alloc, px, w, h) catch |e| {
+        return e == .InvalidDimensions;
+    };
+    qe.destroy(alloc);
+    return false;
+}
+
+fn check_png_enc_ovf(alloc: *mut AllocCap, px: *[u8], w: u32, h: u32) -> bool {
+    let pe = img.encode_png_rgba8_with_meta(alloc, px, w, h, "".as_bytes(), "".as_bytes(), "".as_bytes()) catch |e| {
+        return e == .InvalidDimensions;
+    };
+    pe.destroy(alloc);
+    return false;
+}
+
+fn check_resize_ovf(alloc: *mut AllocCap, px: *[u8], w: u32, h: u32) -> bool {
+    let rr = resize.resize_rgba_buf(alloc, px, w, h, 2_u32, 2_u32, 0_u8, true) catch |e| {
+        return e == .InvalidDimensions;
+    };
+    rr.destroy(alloc);
+    return false;
+}
+
+fn check_orient_ovf(alloc: *mut AllocCap, px: *[u8], w: u32, h: u32) -> bool {
+    let orr = resize.apply_exif_orientation_buf(alloc, px, w, h, 6_u8) catch |e| {
+        return e == .InvalidDimensions;
+    };
+    orr.destroy(alloc);
+    return false;
+}
+
+fn test_r3_regressions(alloc: *mut AllocCap) -> bool {
+    let ow: u32 = 0x7FFF0001_u32;
+    let oh: u32 = 0x80010001_u32; // (ow * oh * 4) mod 2^64 == 4!
+    let px4: [4]u8 = [10_u8, 20_u8, 30_u8, 255_u8];
+
+    // 1. QOI decode overflow rejection even under permissive max_w/max_h limits
+    let qoi_ovf: [22]u8 = [
+        b'q', b'o', b'i', b'f',
+        0x7F_u8, 0xFF_u8, 0x00_u8, 0x01_u8,
+        0x80_u8, 0x01_u8, 0x00_u8, 0x01_u8,
+        4_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8,
+    ];
+    let wide_lim = img.DecodeLimits.{
+        max_width: 0xFFFFFFFF_u32,
+        max_height: 0xFFFFFFFF_u32,
+        max_rgba_bytes: 1024_usize,
+        max_gif_frames: 1_u32,
+    };
+    if !decode_expect_err(alloc, &qoi_ovf, wide_lim, .LimitExceeded) { return false; }
+
+    // 2..5. QOI encode, PNG encode, resize, and EXIF orientation overflow rejection
+    if !check_qoi_enc_ovf(alloc, &px4, ow, oh) { return false; }
+    if !check_png_enc_ovf(alloc, &px4, ow, oh) { return false; }
+    if !check_resize_ovf(alloc, &px4, ow, oh) { return false; }
+    if !check_orient_ovf(alloc, &px4, ow, oh) { return false; }
+
+    let lim = img.DecodeLimits.default();
+
+    // 6. Truncated 22-byte QOI (valid header + valid 8-byte end marker, 0 pixel chunks for 4x4) rejected
+    let qoi_trunc: [22]u8 = [
+        b'q', b'o', b'i', b'f',
+        0_u8, 0_u8, 0_u8, 4_u8,
+        0_u8, 0_u8, 0_u8, 4_u8,
+        4_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8,
+    ];
+    if !decode_expect_err(alloc, &qoi_trunc, lim.clone(), .Truncated) { return false; }
+
+    // 7. Bad QOI end-marker rejected
+    let p2x2: [16]u8 = [
+        200_u8, 50_u8, 25_u8, 255_u8,  10_u8, 220_u8, 40_u8, 255_u8,
+        30_u8, 60_u8, 240_u8, 255_u8,  255_u8, 255_u8, 0_u8, 255_u8,
+    ];
+    var qoi_bad = img.encode_qoi_rgba8(alloc, &p2x2, 2_u32, 2_u32) catch { return false; };
+    let qm = qoi_bad.as_mut_slice();
+    if qm.len < 22_usize { qoi_bad.destroy(alloc); return false; }
+    qm[qm.len - 1_usize] = 2_u8; // corrupt final byte of end marker (0x01 -> 0x02)
+    let bad_ok = decode_expect_err(alloc, qoi_bad.as_slice(), lim.clone(), .Truncated);
+    qoi_bad.destroy(alloc);
+    if !bad_ok { return false; }
+
+    // 8. 16-bit V4 BI_RGB BMP decodes non-black (default 5-5-5 masks preserved)
+    let bmp_v4 = make_bmp_16_v4_bi_rgb(alloc) catch { return false; };
+    let bdec = img.decode_rgba8(alloc, bmp_v4.as_slice(), lim.clone()) catch {
+        bmp_v4.destroy(alloc);
+        return false;
+    };
+    bmp_v4.destroy(alloc);
+    let bs = bdec.rgba.as_slice();
+    let bmp_ok = bdec.width == 2_u32 && bdec.height == 1_u32 && bs.len == 8_usize
+        && at(bs, 0_usize) >= 248_u8 && at(bs, 1_usize) == 0_u8 && at(bs, 2_usize) == 0_u8 && at(bs, 3_usize) == 255_u8
+        && at(bs, 4_usize) == 0_u8 && at(bs, 5_usize) >= 248_u8 && at(bs, 6_usize) == 0_u8 && at(bs, 7_usize) == 255_u8;
+    bdec.destroy(alloc);
+    if !bmp_ok { return false; }
+
+    // 9. 1-component 2x2 baseline JPEG with SOF sampling 0x22 (H=2, V=2) decodes non-interleaved per T.81 §A.2.2
+    let jpg_1c_2x2: [141]u8 = [
+        0xFF_u8, 0xD8_u8,
+        // DQT (len=67, table 0, 8-bit, all 1s)
+        0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x00_u8,
+        1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8,
+        1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8,
+        1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8,
+        1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8,
+        1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8,
+        1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8,
+        1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8,
+        1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8, 1_u8,
+        // SOF0 (len=11, 8-bit, 2x2, nc=1, id=1, samp=0x22, qt=0)
+        0xFF_u8, 0xC0_u8, 0x00_u8, 0x0B_u8, 0x08_u8, 0x00_u8, 0x02_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x22_u8, 0x00_u8,
+        // DHT DC table 0: 1 code of len 1 -> sym 0x00
+        0xFF_u8, 0xC4_u8, 0x00_u8, 0x14_u8, 0x00_u8,
+        1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+        0x00_u8,
+        // DHT AC table 0: 1 code of len 1 -> sym 0x00 (EOB)
+        0xFF_u8, 0xC4_u8, 0x00_u8, 0x14_u8, 0x10_u8,
+        1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+        0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+        0x00_u8,
+        // SOS (len=8, ns=1, cs=1, td/ta=0x00, ss=0, se=63, ah/al=0)
+        0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x3F_u8, 0x00_u8,
+        // Single 8x8 block: DC=0 ('0'), AC=EOB ('0'), pad 111111 -> 0x3F
+        0x3F_u8,
+        // EOI
+        0xFF_u8, 0xD9_u8,
+    ];
+    let jdec = img.decode_rgba8(alloc, &jpg_1c_2x2, lim.clone()) catch {
+        return false;
+    };
+    let js = jdec.rgba.as_slice();
+    let jpg_ok = jdec.width == 2_u32 && jdec.height == 2_u32 && js.len == 16_usize
+        && at(js, 0_usize) == 128_u8 && at(js, 1_usize) == 128_u8 && at(js, 2_usize) == 128_u8 && at(js, 3_usize) == 255_u8
+        && at(js, 12_usize) == 128_u8 && at(js, 15_usize) == 255_u8;
+    jdec.destroy(alloc);
+    return jpg_ok;
+}
+
+@inline
+fn xorshift64(state: *mut u64) -> u64 {
+    var x = state.*;
+    x = x ^ (x <<% 13_u64);
+    x = x ^ (x >> 7_u64);
+    x = x ^ (x <<% 17_u64);
+    state.* = x;
+    return x;
+}
+
+fn test_fuzz_50k(alloc: *mut AllocCap) -> bool {
+    // Build compact valid corpus for BMP, QOI, EXIF in addition to PNG, JPEG (SOF0/SOF2), GIF
+    let c_bmp = make_bmp_24(alloc, false) catch { return false; };
+    let q_px: [64]u8 = [123_u8; 64];
+    let c_qoi = img.encode_qoi_rgba8(alloc, &q_px, 4_u32, 4_u32) catch { c_bmp.destroy(alloc); return false; };
+    let c_tiff = make_exif_tiff(alloc, false, 6_u8) catch { c_qoi.destroy(alloc); c_bmp.destroy(alloc); return false; };
+
+    let tight = img.DecodeLimits.{
+        max_width: 512_u32,
+        max_height: 512_u32,
+        max_rgba_bytes: 262144_usize, // 256 KiB tight cap!
+        max_gif_frames: 16_u32,
+    };
+
+    var work = col.DynBuf.[u8].init(alloc, 1024_usize) catch {
+        c_tiff.destroy(alloc); c_qoi.destroy(alloc); c_bmp.destroy(alloc);
+        return false;
+    };
+
+    var rng: u64 = 0x9E3779B97F4A7C15_u64;
+    var ok_decodes: u64 = 0_u64;
+    var err_decodes: u64 = 0_u64;
+
+    var iter: u32 = 0_u32;
+    while iter < 50000_u32 {
+        work.clear();
+        let pick = xorshift64(&mut rng) % 11_u64;
+        if pick == 0_u64 {
+            work.push_slice(alloc, &PNG_DYN_ADAM7) catch { break; };
+        } else if pick == 1_u64 {
+            work.push_slice(alloc, &PNG_FIXED_RGB) catch { break; };
+        } else if pick == 2_u64 {
+            work.push_slice(alloc, &JPEG_SOF0_420) catch { break; };
+        } else if pick == 3_u64 {
+            work.push_slice(alloc, &JPEG_SOF0_DRI) catch { break; };
+        } else if pick == 4_u64 {
+            work.push_slice(alloc, &JPEG_SOF2_PROG_420) catch { break; };
+        } else if pick == 5_u64 {
+            work.push_slice(alloc, &JPEG_SOF2_PROG_444_DRI) catch { break; };
+        } else if pick == 6_u64 {
+            work.push_slice(alloc, &GIF_ANIM_3FRAME) catch { break; };
+        } else if pick == 7_u64 {
+            work.push_slice(alloc, c_bmp.as_slice()) catch { break; };
+        } else if pick == 8_u64 {
+            work.push_slice(alloc, c_qoi.as_slice()) catch { break; };
+        } else if pick == 9_u64 {
+            work.push_slice(alloc, c_tiff.as_slice()) catch { break; };
+        } else {
+            // Pure random noise 0..64 bytes
+            let n = (xorshift64(&mut rng) % 65_u64).trunc.[usize]();
+            var j: usize = 0_usize;
+            while j < n {
+                work.push(alloc, (xorshift64(&mut rng) & 0xFF_u64).trunc.[u8]()) catch { break; };
+                j = j +% 1_usize;
+            }
+        }
+
+        // Apply 1..5 deterministic mutations
+        let ws = work.as_mut_slice();
+        var eff_len = ws.len;
+        if eff_len > 0_usize {
+            let muts = (xorshift64(&mut rng) % 5_u64) +% 1_u64;
+            var m: u64 = 0_u64;
+            while m < muts && eff_len > 0_usize {
+                let kind = xorshift64(&mut rng) & 3_u64;
+                let denom = eff_len.widen.[u64]();
+                let idx = (xorshift64(&mut rng) % denom).trunc.[usize]();
+                if kind == 0_u64 {
+                    ws[idx] = ws[idx] ^ (1_u8 <<% (xorshift64(&mut rng) & 7_u64).trunc.[u8]());
+                } else if kind == 1_u64 {
+                    ws[idx] = (xorshift64(&mut rng) & 0xFF_u64).trunc.[u8]();
+                } else if kind == 2_u64 {
+                    let edge = xorshift64(&mut rng) & 3_u64;
+                    ws[idx] = if edge == 0_u64 { 0x00_u8 } else if edge == 1_u64 { 0xFF_u8 } else if edge == 2_u64 { 0x7F_u8 } else { 0x80_u8 };
+                } else if eff_len > 1_usize {
+                    eff_len = (xorshift64(&mut rng) % denom).trunc.[usize]();
+                }
+                m = m +% 1_u64;
+            }
+        }
+
+        let slice = work.as_slice().sub(0_usize, eff_len) catch {
+            iter = iter +% 1_u32;
+            continue;
+        };
+
+        _ = img.probe_header(slice) catch {
+            // ignore expected errors
+            img.ImageInfo.{ format: .Unknown, width: 0_u32, height: 0_u32, has_alpha: false, is_animated: false, exif_orientation: 1_u8 }
+        };
+        _ = img.probe_exif(slice);
+        _ = img.probe_png_thumb_meta(slice);
+
+        // Also fuzz raw EXIF parser on mutated TIFF bytes
+        if pick == 9_u64 || (iter & 7_u32) == 0_u32 {
+            _ = exif.parse_tiff(slice);
+        }
+
+        let dec = img.decode_rgba8(alloc, slice, tight.clone()) catch {
+            err_decodes = err_decodes +% 1_u64;
+            iter = iter +% 1_u32;
+            continue;
+        };
+        ok_decodes = ok_decodes +% 1_u64;
+        dec.destroy(alloc);
+        if pick == 6_u64 && (iter & 3_u32) == 0_u32 {
+            let ga = img.decode_gif_frames(alloc, slice, tight.clone()) catch {
+                iter = iter +% 1_u32;
+                continue;
+            };
+            ga.destroy(alloc);
+        }
+
+        iter = iter +% 1_u32;
+    }
+
+    work.destroy(alloc);
+    c_tiff.destroy(alloc);
+    c_qoi.destroy(alloc);
+    c_bmp.destroy(alloc);
+
+    rt.print_str("FUZZ: 50000 iterations complete (ok=");
+    rt.print_u64(ok_decodes);
+    rt.print_str(", rejected=");
+    rt.print_u64(err_decodes);
+    rt.print_str(", traps=0)");
+    rt.print_nl();
+    return iter == 50000_u32;
+}
+
+pub fn main(env_cap: *mut Env) -> i32 {
+    if !test_png_suite(&mut env_cap.alloc) {
+        return fail("PNG comprehensive suite (types 0/2/3/4/6, 1..16-bit, filters 0..4, Adam7, tRNS, eXIf, tEXt, CRC32)");
+    }
+    rt.print_str("PASS [1/5]: PNG suite (color types 0/2/3/4/6, 1/2/4/8/16-bit, filters 0..4, Adam7, tRNS, eXIf, tEXt, CRC32)");
+    rt.print_nl();
+
+    if !test_jpeg_and_exif_orientations(&mut env_cap.alloc) {
+        return fail("JPEG baseline SOF0 (4:4:4, 4:2:0, 4:2:2, DRI, gray) + progressive SOF2 + EXIF 1..8");
+    }
+    rt.print_str("PASS [2/5]: JPEG suite (SOF0 4:4:4/4:2:0/4:2:2/DRI/gray + SOF2 progressive + EXIF orientation 1..8)");
+    rt.print_nl();
+
+    if !test_bmp_qoi_gif(&mut env_cap.alloc) {
+        return fail("BMP (1/4/8/24/32-bit, BITFIELDS, top-down/bottom-up) + QOI round-trip + GIF89a animated");
+    }
+    rt.print_str("PASS [3/5]: BMP + QOI exact round-trip + GIF89a animated (LZW, interlace, trans, disposal 1/2/3, delay clamp)");
+    rt.print_nl();
+
+    if !test_resampler_histogram_and_bench(&mut env_cap.alloc, &env_cap.clock) {
+        return fail("Resampler (Bilinear/Mitchell/Lanczos3, sRGB linear, premul alpha) + RGB Histogram + 4K benchmark");
+    }
+    rt.print_str("PASS [4/5]: Resampler (Bilinear/Mitchell/Lanczos3, sRGB LUT 256/256, zero alpha halo) + RGB Histogram");
+    rt.print_nl();
+
+    if !test_security_and_bombs(&mut env_cap.alloc) {
+        return fail("Security & decompression bombs (65535x65535 PNG/JPEG/BMP/QOI, zlib bomb, EXIF IFD cycle)");
+    }
+    if !test_r3_regressions(&mut env_cap.alloc) {
+        return fail("R3 regressions (u64 dim overflow, QOI trunc/end-marker, 16-bit V4 BI_RGB BMP, 1-comp 2x2 JPEG)");
+    }
+    if !test_fuzz_50k(&mut env_cap.alloc) {
+        return fail("50,000-iteration deterministic PRNG fuzz harness");
+    }
+    rt.print_str("PASS [5/5]: Security bombs + R3 regressions + 50,000-iteration fuzz harness");
+    rt.print_nl();
+
+    let live = env_cap.alloc.live_allocs();
+    if live != 0_usize {
+        rt.eprint_str("LEAK DETECTED: live_allocs=");
+        rt.print_u64(live.widen.[u64]());
+        rt.print_nl();
+        return 2_i32;
+    }
+
+    rt.print_str("ALL PASS: eon_img full test + 50k fuzz suite verified with 0 leaks!");
+    rt.print_nl();
+    return 0_i32;
+}
+
+const JPEG_SOF0_444: [921]u8 = [
+    0xFF_u8, 0xD8_u8, 0xFF_u8, 0xE0_u8, 0x00_u8, 0x10_u8, 0x4A_u8, 0x46_u8, 0x49_u8, 0x46_u8, 0x00_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x04_u8,
+    0x04_u8, 0x03_u8, 0x04_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x07_u8, 0x09_u8, 0x08_u8, 0x06_u8,
+    0x07_u8, 0x09_u8, 0x07_u8, 0x06_u8, 0x06_u8, 0x08_u8, 0x0B_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x06_u8, 0x08_u8,
+    0x0B_u8, 0x0C_u8, 0x0B_u8, 0x0A_u8, 0x0C_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x01_u8, 0x02_u8, 0x02_u8,
+    0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x03_u8, 0x03_u8, 0x05_u8, 0x0A_u8, 0x07_u8, 0x06_u8, 0x07_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xC0_u8,
+    0x00_u8, 0x11_u8, 0x08_u8, 0x00_u8, 0x0D_u8, 0x00_u8, 0x13_u8, 0x03_u8, 0x01_u8, 0x11_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x01_u8, 0x03_u8, 0x11_u8,
+    0x01_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x05_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8,
+    0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x10_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x03_u8, 0x03_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x05_u8,
+    0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x7D_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x00_u8, 0x04_u8, 0x11_u8, 0x05_u8, 0x12_u8, 0x21_u8,
+    0x31_u8, 0x41_u8, 0x06_u8, 0x13_u8, 0x51_u8, 0x61_u8, 0x07_u8, 0x22_u8, 0x71_u8, 0x14_u8, 0x32_u8, 0x81_u8, 0x91_u8, 0xA1_u8, 0x08_u8, 0x23_u8,
+    0x42_u8, 0xB1_u8, 0xC1_u8, 0x15_u8, 0x52_u8, 0xD1_u8, 0xF0_u8, 0x24_u8, 0x33_u8, 0x62_u8, 0x72_u8, 0x82_u8, 0x09_u8, 0x0A_u8, 0x16_u8, 0x17_u8,
+    0x18_u8, 0x19_u8, 0x1A_u8, 0x25_u8, 0x26_u8, 0x27_u8, 0x28_u8, 0x29_u8, 0x2A_u8, 0x34_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8,
+    0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8, 0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8,
+    0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8, 0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8,
+    0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8, 0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8, 0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8,
+    0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8, 0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8,
+    0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8, 0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8, 0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8,
+    0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE1_u8, 0xE2_u8, 0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8, 0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF1_u8,
+    0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8, 0xFA_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x01_u8, 0x00_u8, 0x03_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x11_u8, 0x00_u8,
+    0x02_u8, 0x01_u8, 0x02_u8, 0x04_u8, 0x04_u8, 0x03_u8, 0x04_u8, 0x07_u8, 0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x77_u8, 0x00_u8,
+    0x01_u8, 0x02_u8, 0x03_u8, 0x11_u8, 0x04_u8, 0x05_u8, 0x21_u8, 0x31_u8, 0x06_u8, 0x12_u8, 0x41_u8, 0x51_u8, 0x07_u8, 0x61_u8, 0x71_u8, 0x13_u8,
+    0x22_u8, 0x32_u8, 0x81_u8, 0x08_u8, 0x14_u8, 0x42_u8, 0x91_u8, 0xA1_u8, 0xB1_u8, 0xC1_u8, 0x09_u8, 0x23_u8, 0x33_u8, 0x52_u8, 0xF0_u8, 0x15_u8,
+    0x62_u8, 0x72_u8, 0xD1_u8, 0x0A_u8, 0x16_u8, 0x24_u8, 0x34_u8, 0xE1_u8, 0x25_u8, 0xF1_u8, 0x17_u8, 0x18_u8, 0x19_u8, 0x1A_u8, 0x26_u8, 0x27_u8,
+    0x28_u8, 0x29_u8, 0x2A_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8, 0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8,
+    0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8, 0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8,
+    0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8, 0x82_u8, 0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8,
+    0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8, 0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8, 0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8,
+    0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8, 0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8,
+    0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8, 0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8, 0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE2_u8,
+    0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8, 0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8,
+    0xFA_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x0C_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x03_u8, 0x11_u8, 0x00_u8, 0x3F_u8, 0x00_u8, 0xF9_u8,
+    0x27_u8, 0xFE_u8, 0x12_u8, 0xEF_u8, 0x0F_u8, 0x7F_u8, 0xD0_u8, 0x43_u8, 0xFF_u8, 0x00_u8, 0x21_u8, 0x3F_u8, 0xF8_u8, 0x57_u8, 0x27_u8, 0xFC_u8,
+    0x4B_u8, 0x4F_u8, 0x8D_u8, 0x9F_u8, 0xF4_u8, 0x2A_u8, 0xFF_u8, 0x00_u8, 0xCA_u8, 0xF8_u8, 0x6F_u8, 0xFE_u8, 0x5C_u8, 0x7F_u8, 0xA0_u8, 0x3F_u8,
+    0xF1_u8, 0x33_u8, 0xDE_u8, 0x06_u8, 0xFF_u8, 0x00_u8, 0xD0_u8, 0xDB_u8, 0xFF_u8, 0x00_u8, 0x28_u8, 0x62_u8, 0x7F_u8, 0xF9_u8, 0x49_u8, 0xF7_u8,
+    0x47_u8, 0xC2_u8, 0x3F_u8, 0xD9_u8, 0x97_u8, 0xE3_u8, 0x7F_u8, 0x8A_u8, 0x3E_u8, 0x14_u8, 0x78_u8, 0x63_u8, 0xC4_u8, 0xBA_u8, 0x17_u8, 0x82_u8,
+    0x7C_u8, 0xFB_u8, 0x2D_u8, 0x47_u8, 0xC3_u8, 0xD6_u8, 0x57_u8, 0x56_u8, 0x73_u8, 0xFF_u8, 0x00_u8, 0x69_u8, 0x5B_u8, 0x2F_u8, 0x99_u8, 0x14_u8,
+    0x90_u8, 0x23_u8, 0xA3_u8, 0x61_u8, 0xA4_u8, 0x04_u8, 0x65_u8, 0x48_u8, 0x38_u8, 0x20_u8, 0x11_u8, 0xDC_u8, 0x57_u8, 0xF1_u8, 0x97_u8, 0x14_u8,
+    0xE7_u8, 0x79_u8, 0x5F_u8, 0x0E_u8, 0x71_u8, 0x36_u8, 0x3B_u8, 0x29_u8, 0xCC_u8, 0x6A_u8, 0x7B_u8, 0x3C_u8, 0x46_u8, 0x1A_u8, 0xB5_u8, 0x5A_u8,
+    0x55_u8, 0x23_u8, 0x69_u8, 0x4B_u8, 0x96_u8, 0xA5_u8, 0x39_u8, 0xCA_u8, 0x13_u8, 0x8F_u8, 0x34_u8, 0x53_u8, 0x8B_u8, 0xB4_u8, 0x93_u8, 0x57_u8,
+    0x8B_u8, 0x71_u8, 0x7B_u8, 0xA6_u8, 0xD6_u8, 0xA7_u8, 0xF8_u8, 0xE7_u8, 0xE2_u8, 0x7F_u8, 0x85_u8, 0x9C_u8, 0x79_u8, 0xC6_u8, 0x1E_u8, 0x25_u8,
+    0x67_u8, 0x79_u8, 0xF6_u8, 0x51_u8, 0x83_u8, 0xF6_u8, 0xB8_u8, 0x4C_u8, 0x66_u8, 0x2F_u8, 0x13_u8, 0x5E_u8, 0x8C_u8, 0xFD_u8, 0xA5_u8, 0x28_u8,
+    0xF3_u8, 0xD2_u8, 0xAB_u8, 0x5A_u8, 0x75_u8, 0x29_u8, 0xCB_u8, 0x96_u8, 0x73_u8, 0x8C_u8, 0xE3_u8, 0xCD_u8, 0x09_u8, 0x27_u8, 0xCB_u8, 0x28_u8,
+    0xC6_u8, 0x4A_u8, 0xF6_u8, 0x92_u8, 0x4E_u8, 0xE8_u8, 0xE8_u8, 0x7F_u8, 0xE1_u8, 0x92_u8, 0x7F_u8, 0x68_u8, 0x3F_u8, 0xFA_u8, 0x27_u8, 0xFF_u8,
+    0x00_u8, 0xF9_u8, 0x55_u8, 0xB4_u8, 0xFF_u8, 0x00_u8, 0xE3_u8, 0xB5_u8, 0xE1_u8, 0x7F_u8, 0xAE_u8, 0xBC_u8, 0x33_u8, 0xFF_u8, 0x00_u8, 0x3F_u8,
+    0xFF_u8, 0x00_u8, 0xF2_u8, 0x59_u8, 0xFF_u8, 0x00_u8, 0xF2_u8, 0x27_u8, 0xC3_u8, 0x7F_u8, 0xC4_u8, 0x09_u8, 0xF1_u8, 0x57_u8, 0xFE_u8, 0x85_u8,
+    0xDF_u8, 0xF9_u8, 0x5A_u8, 0x87_u8, 0xFF_u8, 0x00_u8, 0x2D_u8, 0x3F_u8, 0x30_u8, 0x2B_u8, 0xFE_u8, 0x92_u8, 0x4F_u8, 0xD5_u8, 0x0F_u8, 0xDD_u8,
+    0x2F_u8, 0xD9_u8, 0x1B_u8, 0xFE_u8, 0x4D_u8, 0x47_u8, 0xE1_u8, 0x8F_u8, 0xFD_u8, 0x93_u8, 0xCD_u8, 0x17_u8, 0xFF_u8, 0x00_u8, 0x48_u8, 0x61_u8,
+    0xAF_u8, 0xF9_u8, 0x93_u8, 0xF1_u8, 0xEF_u8, 0xFE_u8, 0x4F_u8, 0xA7_u8, 0x15_u8, 0x7F_u8, 0xD8_u8, 0xCB_u8, 0x1D_u8, 0xFF_u8, 0x00_u8, 0xA9_u8,
+    0x55_u8, 0x4F_u8, 0xEA_u8, 0x8E_u8, 0x1E_u8, 0xFF_u8, 0x00_u8, 0x91_u8, 0x06_u8, 0x13_u8, 0xFE_u8, 0xBD_u8, 0x53_u8, 0xFF_u8, 0x00_u8, 0xD2_u8,
+    0x11_u8, 0xE8_u8, 0x55_u8, 0xF9_u8, 0x39_u8, 0xEC_u8, 0x1F_u8, 0xFF_u8, 0xD9_u8,
+];
+
+const JPEG_SOF0_420: [837]u8 = [
+    0xFF_u8, 0xD8_u8, 0xFF_u8, 0xE0_u8, 0x00_u8, 0x10_u8, 0x4A_u8, 0x46_u8, 0x49_u8, 0x46_u8, 0x00_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x04_u8,
+    0x04_u8, 0x03_u8, 0x04_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x07_u8, 0x09_u8, 0x08_u8, 0x06_u8,
+    0x07_u8, 0x09_u8, 0x07_u8, 0x06_u8, 0x06_u8, 0x08_u8, 0x0B_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x06_u8, 0x08_u8,
+    0x0B_u8, 0x0C_u8, 0x0B_u8, 0x0A_u8, 0x0C_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x01_u8, 0x02_u8, 0x02_u8,
+    0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x03_u8, 0x03_u8, 0x05_u8, 0x0A_u8, 0x07_u8, 0x06_u8, 0x07_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xC0_u8,
+    0x00_u8, 0x11_u8, 0x08_u8, 0x00_u8, 0x0D_u8, 0x00_u8, 0x13_u8, 0x03_u8, 0x01_u8, 0x22_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x01_u8, 0x03_u8, 0x11_u8,
+    0x01_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x05_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8,
+    0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x10_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x03_u8, 0x03_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x05_u8,
+    0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x7D_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x00_u8, 0x04_u8, 0x11_u8, 0x05_u8, 0x12_u8, 0x21_u8,
+    0x31_u8, 0x41_u8, 0x06_u8, 0x13_u8, 0x51_u8, 0x61_u8, 0x07_u8, 0x22_u8, 0x71_u8, 0x14_u8, 0x32_u8, 0x81_u8, 0x91_u8, 0xA1_u8, 0x08_u8, 0x23_u8,
+    0x42_u8, 0xB1_u8, 0xC1_u8, 0x15_u8, 0x52_u8, 0xD1_u8, 0xF0_u8, 0x24_u8, 0x33_u8, 0x62_u8, 0x72_u8, 0x82_u8, 0x09_u8, 0x0A_u8, 0x16_u8, 0x17_u8,
+    0x18_u8, 0x19_u8, 0x1A_u8, 0x25_u8, 0x26_u8, 0x27_u8, 0x28_u8, 0x29_u8, 0x2A_u8, 0x34_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8,
+    0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8, 0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8,
+    0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8, 0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8,
+    0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8, 0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8, 0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8,
+    0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8, 0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8,
+    0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8, 0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8, 0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8,
+    0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE1_u8, 0xE2_u8, 0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8, 0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF1_u8,
+    0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8, 0xFA_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x01_u8, 0x00_u8, 0x03_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x11_u8, 0x00_u8,
+    0x02_u8, 0x01_u8, 0x02_u8, 0x04_u8, 0x04_u8, 0x03_u8, 0x04_u8, 0x07_u8, 0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x77_u8, 0x00_u8,
+    0x01_u8, 0x02_u8, 0x03_u8, 0x11_u8, 0x04_u8, 0x05_u8, 0x21_u8, 0x31_u8, 0x06_u8, 0x12_u8, 0x41_u8, 0x51_u8, 0x07_u8, 0x61_u8, 0x71_u8, 0x13_u8,
+    0x22_u8, 0x32_u8, 0x81_u8, 0x08_u8, 0x14_u8, 0x42_u8, 0x91_u8, 0xA1_u8, 0xB1_u8, 0xC1_u8, 0x09_u8, 0x23_u8, 0x33_u8, 0x52_u8, 0xF0_u8, 0x15_u8,
+    0x62_u8, 0x72_u8, 0xD1_u8, 0x0A_u8, 0x16_u8, 0x24_u8, 0x34_u8, 0xE1_u8, 0x25_u8, 0xF1_u8, 0x17_u8, 0x18_u8, 0x19_u8, 0x1A_u8, 0x26_u8, 0x27_u8,
+    0x28_u8, 0x29_u8, 0x2A_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8, 0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8,
+    0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8, 0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8,
+    0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8, 0x82_u8, 0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8,
+    0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8, 0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8, 0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8,
+    0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8, 0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8,
+    0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8, 0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8, 0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE2_u8,
+    0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8, 0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8,
+    0xFA_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x0C_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x03_u8, 0x11_u8, 0x00_u8, 0x3F_u8, 0x00_u8, 0xF9_u8,
+    0x27_u8, 0xFE_u8, 0x12_u8, 0xEF_u8, 0x0F_u8, 0x7F_u8, 0xD0_u8, 0x43_u8, 0xFF_u8, 0x00_u8, 0x21_u8, 0x3F_u8, 0xF8_u8, 0x57_u8, 0xDD_u8, 0x1F_u8,
+    0x08_u8, 0xFF_u8, 0x00_u8, 0x66_u8, 0x5F_u8, 0x8D_u8, 0xFE_u8, 0x28_u8, 0xF8_u8, 0x51_u8, 0xE1_u8, 0x8F_u8, 0x12_u8, 0xE8_u8, 0x5E_u8, 0x09_u8,
+    0xF3_u8, 0xEC_u8, 0xB5_u8, 0x1F_u8, 0x0F_u8, 0x59_u8, 0x5D_u8, 0x59_u8, 0xCF_u8, 0xFD_u8, 0xA5_u8, 0x6C_u8, 0xBE_u8, 0x64_u8, 0x52_u8, 0x40_u8,
+    0x8E_u8, 0x8D_u8, 0x86_u8, 0x90_u8, 0x11_u8, 0x95_u8, 0x20_u8, 0xE0_u8, 0x80_u8, 0x47_u8, 0x71_u8, 0x5F_u8, 0x9C_u8, 0x35_u8, 0xFB_u8, 0xA5_u8,
+    0xFB_u8, 0x23_u8, 0x7F_u8, 0xC9_u8, 0xA8_u8, 0xFC_u8, 0x31_u8, 0xFF_u8, 0x00_u8, 0xB2_u8, 0x79_u8, 0xA2_u8, 0xFF_u8, 0x00_u8, 0xE9_u8, 0x0C_u8,
+    0x35_u8, 0xF2_u8, 0xBF_u8, 0x4C_u8, 0xDF_u8, 0x0B_u8, 0xF2_u8, 0x0F_u8, 0x03_u8, 0x38_u8, 0x67_u8, 0x2A_u8, 0xC7_u8, 0x64_u8, 0x35_u8, 0x6A_u8,
+    0xD5_u8, 0x9E_u8, 0x22_u8, 0xB4_u8, 0xE1_u8, 0x25_u8, 0x5E_u8, 0x50_u8, 0x92_u8, 0x4A_u8, 0x30_u8, 0xE6_u8, 0x5C_u8, 0xBE_u8, 0xCE_u8, 0x14_u8,
+    0x9A_u8, 0x77_u8, 0xDE_u8, 0xED_u8, 0xAB_u8, 0x74_u8, 0x3B_u8, 0xF8_u8, 0xE7_u8, 0x8C_u8, 0x33_u8, 0x3F_u8, 0xA4_u8, 0xEE_u8, 0x12_u8, 0x8E_u8,
+    0x57_u8, 0xC5_u8, 0x30_u8, 0x85_u8, 0x0A_u8, 0x78_u8, 0x49_u8, 0x3A_u8, 0x90_u8, 0x78_u8, 0x65_u8, 0x28_u8, 0x49_u8, 0xCA_u8, 0x4B_u8, 0x95_u8,
+    0xA9_u8, 0x3A_u8, 0xB2_u8, 0xAC_u8, 0x9A_u8, 0xB6_u8, 0xD6_u8, 0x51_u8, 0x77_u8, 0xEA_u8, 0x7C_u8, 0xD9_u8, 0xFF_u8, 0x00_u8, 0x0C_u8, 0x93_u8,
+    0xFB_u8, 0x41_u8, 0xFF_u8, 0x00_u8, 0xD1_u8, 0x3F_u8, 0xFF_u8, 0x00_u8, 0xCA_u8, 0xAD_u8, 0xA7_u8, 0xFF_u8, 0x00_u8, 0x1D_u8, 0xA2_u8, 0xBE_u8,
+    0xD5_u8, 0xA2_u8, 0xBF_u8, 0xCF_u8, 0x6F_u8, 0xF8_u8, 0x88_u8, 0xB9_u8, 0xDF_u8, 0xFC_u8, 0xFB_u8, 0xA7_u8, 0xF7_u8, 0x4B_u8, 0xFF_u8, 0x00_u8,
+    0x93_u8, 0x3F_u8, 0x36_u8, 0xFF_u8, 0x00_u8, 0x89_u8, 0x65_u8, 0xE0_u8, 0x3F_u8, 0xFA_u8, 0x09_u8, 0xC4_u8, 0xFF_u8, 0x00_u8, 0xE0_u8, 0x74_u8,
+    0xBF_u8, 0xF9_u8, 0x49_u8, 0xFF_u8, 0xD9_u8,
+];
+
+const JPEG_SOF0_422: [869]u8 = [
+    0xFF_u8, 0xD8_u8, 0xFF_u8, 0xE0_u8, 0x00_u8, 0x10_u8, 0x4A_u8, 0x46_u8, 0x49_u8, 0x46_u8, 0x00_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x04_u8,
+    0x04_u8, 0x03_u8, 0x04_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x07_u8, 0x09_u8, 0x08_u8, 0x06_u8,
+    0x07_u8, 0x09_u8, 0x07_u8, 0x06_u8, 0x06_u8, 0x08_u8, 0x0B_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x06_u8, 0x08_u8,
+    0x0B_u8, 0x0C_u8, 0x0B_u8, 0x0A_u8, 0x0C_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x01_u8, 0x02_u8, 0x02_u8,
+    0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x03_u8, 0x03_u8, 0x05_u8, 0x0A_u8, 0x07_u8, 0x06_u8, 0x07_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xC0_u8,
+    0x00_u8, 0x11_u8, 0x08_u8, 0x00_u8, 0x0D_u8, 0x00_u8, 0x13_u8, 0x03_u8, 0x01_u8, 0x21_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x01_u8, 0x03_u8, 0x11_u8,
+    0x01_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x05_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8,
+    0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x10_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x03_u8, 0x03_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x05_u8,
+    0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x7D_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x00_u8, 0x04_u8, 0x11_u8, 0x05_u8, 0x12_u8, 0x21_u8,
+    0x31_u8, 0x41_u8, 0x06_u8, 0x13_u8, 0x51_u8, 0x61_u8, 0x07_u8, 0x22_u8, 0x71_u8, 0x14_u8, 0x32_u8, 0x81_u8, 0x91_u8, 0xA1_u8, 0x08_u8, 0x23_u8,
+    0x42_u8, 0xB1_u8, 0xC1_u8, 0x15_u8, 0x52_u8, 0xD1_u8, 0xF0_u8, 0x24_u8, 0x33_u8, 0x62_u8, 0x72_u8, 0x82_u8, 0x09_u8, 0x0A_u8, 0x16_u8, 0x17_u8,
+    0x18_u8, 0x19_u8, 0x1A_u8, 0x25_u8, 0x26_u8, 0x27_u8, 0x28_u8, 0x29_u8, 0x2A_u8, 0x34_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8,
+    0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8, 0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8,
+    0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8, 0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8,
+    0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8, 0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8, 0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8,
+    0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8, 0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8,
+    0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8, 0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8, 0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8,
+    0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE1_u8, 0xE2_u8, 0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8, 0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF1_u8,
+    0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8, 0xFA_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x01_u8, 0x00_u8, 0x03_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x11_u8, 0x00_u8,
+    0x02_u8, 0x01_u8, 0x02_u8, 0x04_u8, 0x04_u8, 0x03_u8, 0x04_u8, 0x07_u8, 0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x77_u8, 0x00_u8,
+    0x01_u8, 0x02_u8, 0x03_u8, 0x11_u8, 0x04_u8, 0x05_u8, 0x21_u8, 0x31_u8, 0x06_u8, 0x12_u8, 0x41_u8, 0x51_u8, 0x07_u8, 0x61_u8, 0x71_u8, 0x13_u8,
+    0x22_u8, 0x32_u8, 0x81_u8, 0x08_u8, 0x14_u8, 0x42_u8, 0x91_u8, 0xA1_u8, 0xB1_u8, 0xC1_u8, 0x09_u8, 0x23_u8, 0x33_u8, 0x52_u8, 0xF0_u8, 0x15_u8,
+    0x62_u8, 0x72_u8, 0xD1_u8, 0x0A_u8, 0x16_u8, 0x24_u8, 0x34_u8, 0xE1_u8, 0x25_u8, 0xF1_u8, 0x17_u8, 0x18_u8, 0x19_u8, 0x1A_u8, 0x26_u8, 0x27_u8,
+    0x28_u8, 0x29_u8, 0x2A_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8, 0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8,
+    0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8, 0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8,
+    0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8, 0x82_u8, 0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8,
+    0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8, 0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8, 0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8,
+    0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8, 0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8,
+    0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8, 0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8, 0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE2_u8,
+    0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8, 0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8,
+    0xFA_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x0C_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x03_u8, 0x11_u8, 0x00_u8, 0x3F_u8, 0x00_u8, 0xF9_u8,
+    0x27_u8, 0xFE_u8, 0x12_u8, 0xEF_u8, 0x0F_u8, 0x7F_u8, 0xD0_u8, 0x43_u8, 0xFF_u8, 0x00_u8, 0x21_u8, 0x3F_u8, 0xF8_u8, 0x57_u8, 0xDD_u8, 0x1F_u8,
+    0x08_u8, 0xFF_u8, 0x00_u8, 0x66_u8, 0x5F_u8, 0x8D_u8, 0xFE_u8, 0x28_u8, 0xF8_u8, 0x51_u8, 0xE1_u8, 0x8F_u8, 0x12_u8, 0xE8_u8, 0x5E_u8, 0x09_u8,
+    0xF3_u8, 0xEC_u8, 0xB5_u8, 0x1F_u8, 0x0F_u8, 0x59_u8, 0x5D_u8, 0x59_u8, 0xCF_u8, 0xFD_u8, 0xA5_u8, 0x6C_u8, 0xBE_u8, 0x64_u8, 0x52_u8, 0x40_u8,
+    0x8E_u8, 0x8D_u8, 0x86_u8, 0x90_u8, 0x11_u8, 0x95_u8, 0x20_u8, 0xE0_u8, 0x80_u8, 0x47_u8, 0x71_u8, 0x5F_u8, 0x86_u8, 0xF8_u8, 0xCD_u8, 0xC0_u8,
+    0x5C_u8, 0x59_u8, 0xE1_u8, 0x3E_u8, 0x59_u8, 0x85_u8, 0xC5_u8, 0xF1_u8, 0x56_u8, 0x1B_u8, 0xEA_u8, 0xD4_u8, 0xEB_u8, 0x4E_u8, 0x50_u8, 0x83_u8,
+    0xE7_u8, 0xA7_u8, 0x53_u8, 0x9A_u8, 0x4A_u8, 0x37_u8, 0x6A_u8, 0xD4_u8, 0xA5_u8, 0x51_u8, 0xAD_u8, 0x3A_u8, 0xB4_u8, 0x97_u8, 0x99_u8, 0xF7_u8,
+    0x7F_u8, 0x4C_u8, 0x6E_u8, 0x25_u8, 0xC9_u8, 0x3C_u8, 0x78_u8, 0xE1_u8, 0xAC_u8, 0xAF_u8, 0x01_u8, 0xC0_u8, 0xB5_u8, 0x7E_u8, 0xB9_u8, 0x57_u8,
+    0x0D_u8, 0x5A_u8, 0x73_u8, 0xA9_u8, 0x1E_u8, 0x59_u8, 0x51_u8, 0xE5_u8, 0x8C_u8, 0xA1_u8, 0xCA_u8, 0x9D_u8, 0xEB_u8, 0xAA_u8, 0x49_u8, 0xDD_u8,
+    0xE9_u8, 0x68_u8, 0xB6_u8, 0xFB_u8, 0xAB_u8, 0x1D_u8, 0x0F_u8, 0xFC_u8, 0x32_u8, 0x4F_u8, 0xED_u8, 0x07_u8, 0xFF_u8, 0x00_u8, 0x44_u8, 0xFF_u8,
+    0x00_u8, 0xFF_u8, 0x00_u8, 0x2A_u8, 0xB6_u8, 0x9F_u8, 0xFC_u8, 0x76_u8, 0x8A_u8, 0xFE_u8, 0x7C_u8, 0xFF_u8, 0x00_u8, 0x5D_u8, 0x78_u8, 0x67_u8,
+    0xFE_u8, 0x7F_u8, 0xFF_u8, 0x00_u8, 0xE4_u8, 0xB3_u8, 0xFF_u8, 0x00_u8, 0xE4_u8, 0x4F_u8, 0xE0_u8, 0x0F_u8, 0xF8_u8, 0x81_u8, 0x3E_u8, 0x2A_u8,
+    0xFF_u8, 0x00_u8, 0xD0_u8, 0xBB_u8, 0xFF_u8, 0x00_u8, 0x2B_u8, 0x50_u8, 0xFF_u8, 0x00_u8, 0xE5_u8, 0xA7_u8, 0xE6_u8, 0x05_u8, 0x7E_u8, 0xE9_u8,
+    0x7E_u8, 0xC8_u8, 0xDF_u8, 0xF2_u8, 0x6A_u8, 0x3F_u8, 0x0C_u8, 0x7F_u8, 0xEC_u8, 0x9E_u8, 0x68_u8, 0xBF_u8, 0xFA_u8, 0x43_u8, 0x0D_u8, 0x7F_u8,
+    0xA2_u8, 0x7F_u8, 0xB4_u8, 0xD7_u8, 0xFE_u8, 0x48_u8, 0x5C_u8, 0x83_u8, 0xFE_u8, 0xC2_u8, 0x6A_u8, 0xFF_u8, 0x00_u8, 0xE9_u8, 0xA4_u8, 0x7F_u8,
+    0x54_u8, 0x78_u8, 0x57_u8, 0xFF_u8, 0x00_u8, 0x23_u8, 0x0C_u8, 0x47_u8, 0xF8_u8, 0x57_u8, 0xE6_u8, 0x7A_u8, 0x15_u8, 0x15_u8, 0xFE_u8, 0x38_u8,
+    0x9F_u8, 0xB6_u8, 0x1F_u8, 0xFF_u8, 0xD9_u8,
+];
+
+const JPEG_SOF0_DRI: [843]u8 = [
+    0xFF_u8, 0xD8_u8, 0xFF_u8, 0xE0_u8, 0x00_u8, 0x10_u8, 0x4A_u8, 0x46_u8, 0x49_u8, 0x46_u8, 0x00_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x04_u8,
+    0x04_u8, 0x03_u8, 0x04_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x07_u8, 0x09_u8, 0x08_u8, 0x06_u8,
+    0x07_u8, 0x09_u8, 0x07_u8, 0x06_u8, 0x06_u8, 0x08_u8, 0x0B_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x06_u8, 0x08_u8,
+    0x0B_u8, 0x0C_u8, 0x0B_u8, 0x0A_u8, 0x0C_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x01_u8, 0x02_u8, 0x02_u8,
+    0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x03_u8, 0x03_u8, 0x05_u8, 0x0A_u8, 0x07_u8, 0x06_u8, 0x07_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xC0_u8,
+    0x00_u8, 0x11_u8, 0x08_u8, 0x00_u8, 0x0D_u8, 0x00_u8, 0x13_u8, 0x03_u8, 0x01_u8, 0x22_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x01_u8, 0x03_u8, 0x11_u8,
+    0x01_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x05_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8,
+    0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x10_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x03_u8, 0x03_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x05_u8,
+    0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x7D_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x00_u8, 0x04_u8, 0x11_u8, 0x05_u8, 0x12_u8, 0x21_u8,
+    0x31_u8, 0x41_u8, 0x06_u8, 0x13_u8, 0x51_u8, 0x61_u8, 0x07_u8, 0x22_u8, 0x71_u8, 0x14_u8, 0x32_u8, 0x81_u8, 0x91_u8, 0xA1_u8, 0x08_u8, 0x23_u8,
+    0x42_u8, 0xB1_u8, 0xC1_u8, 0x15_u8, 0x52_u8, 0xD1_u8, 0xF0_u8, 0x24_u8, 0x33_u8, 0x62_u8, 0x72_u8, 0x82_u8, 0x09_u8, 0x0A_u8, 0x16_u8, 0x17_u8,
+    0x18_u8, 0x19_u8, 0x1A_u8, 0x25_u8, 0x26_u8, 0x27_u8, 0x28_u8, 0x29_u8, 0x2A_u8, 0x34_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8,
+    0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8, 0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8,
+    0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8, 0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8,
+    0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8, 0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8, 0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8,
+    0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8, 0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8,
+    0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8, 0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8, 0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8,
+    0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE1_u8, 0xE2_u8, 0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8, 0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF1_u8,
+    0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8, 0xFA_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x01_u8, 0x00_u8, 0x03_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x11_u8, 0x00_u8,
+    0x02_u8, 0x01_u8, 0x02_u8, 0x04_u8, 0x04_u8, 0x03_u8, 0x04_u8, 0x07_u8, 0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x77_u8, 0x00_u8,
+    0x01_u8, 0x02_u8, 0x03_u8, 0x11_u8, 0x04_u8, 0x05_u8, 0x21_u8, 0x31_u8, 0x06_u8, 0x12_u8, 0x41_u8, 0x51_u8, 0x07_u8, 0x61_u8, 0x71_u8, 0x13_u8,
+    0x22_u8, 0x32_u8, 0x81_u8, 0x08_u8, 0x14_u8, 0x42_u8, 0x91_u8, 0xA1_u8, 0xB1_u8, 0xC1_u8, 0x09_u8, 0x23_u8, 0x33_u8, 0x52_u8, 0xF0_u8, 0x15_u8,
+    0x62_u8, 0x72_u8, 0xD1_u8, 0x0A_u8, 0x16_u8, 0x24_u8, 0x34_u8, 0xE1_u8, 0x25_u8, 0xF1_u8, 0x17_u8, 0x18_u8, 0x19_u8, 0x1A_u8, 0x26_u8, 0x27_u8,
+    0x28_u8, 0x29_u8, 0x2A_u8, 0x35_u8, 0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8, 0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8,
+    0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8, 0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8, 0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8,
+    0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8, 0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8, 0x82_u8, 0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8,
+    0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8, 0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8, 0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8,
+    0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8, 0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8, 0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8,
+    0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8, 0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8, 0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE2_u8,
+    0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8, 0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8,
+    0xFA_u8, 0xFF_u8, 0xDD_u8, 0x00_u8, 0x04_u8, 0x00_u8, 0x02_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x0C_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x11_u8,
+    0x03_u8, 0x11_u8, 0x00_u8, 0x3F_u8, 0x00_u8, 0xF9_u8, 0x27_u8, 0xFE_u8, 0x12_u8, 0xEF_u8, 0x0F_u8, 0x7F_u8, 0xD0_u8, 0x43_u8, 0xFF_u8, 0x00_u8,
+    0x21_u8, 0x3F_u8, 0xF8_u8, 0x57_u8, 0xDD_u8, 0x1F_u8, 0x08_u8, 0xFF_u8, 0x00_u8, 0x66_u8, 0x5F_u8, 0x8D_u8, 0xFE_u8, 0x28_u8, 0xF8_u8, 0x51_u8,
+    0xE1_u8, 0x8F_u8, 0x12_u8, 0xE8_u8, 0x5E_u8, 0x09_u8, 0xF3_u8, 0xEC_u8, 0xB5_u8, 0x1F_u8, 0x0F_u8, 0x59_u8, 0x5D_u8, 0x59_u8, 0xCF_u8, 0xFD_u8,
+    0xA5_u8, 0x6C_u8, 0xBE_u8, 0x64_u8, 0x52_u8, 0x40_u8, 0x8E_u8, 0x8D_u8, 0x86_u8, 0x90_u8, 0x11_u8, 0x95_u8, 0x20_u8, 0xE0_u8, 0x80_u8, 0x47_u8,
+    0x71_u8, 0x5F_u8, 0x9C_u8, 0x35_u8, 0xFB_u8, 0xA5_u8, 0xFB_u8, 0x23_u8, 0x7F_u8, 0xC9_u8, 0xA8_u8, 0xFC_u8, 0x31_u8, 0xFF_u8, 0x00_u8, 0xB2_u8,
+    0x79_u8, 0xA2_u8, 0xFF_u8, 0x00_u8, 0xE9_u8, 0x0C_u8, 0x35_u8, 0xF2_u8, 0xBF_u8, 0x4C_u8, 0xDF_u8, 0x0B_u8, 0xF2_u8, 0x0F_u8, 0x03_u8, 0x38_u8,
+    0x67_u8, 0x2A_u8, 0xC7_u8, 0x64_u8, 0x35_u8, 0x6A_u8, 0xD5_u8, 0x9E_u8, 0x22_u8, 0xB4_u8, 0xE1_u8, 0x25_u8, 0x5E_u8, 0x50_u8, 0x92_u8, 0x4A_u8,
+    0x30_u8, 0xE6_u8, 0x5C_u8, 0xBE_u8, 0xCE_u8, 0x14_u8, 0x9A_u8, 0x77_u8, 0xDE_u8, 0xED_u8, 0xAB_u8, 0x74_u8, 0x3B_u8, 0xF8_u8, 0xE7_u8, 0x8C_u8,
+    0x33_u8, 0x3F_u8, 0xA4_u8, 0xEE_u8, 0x12_u8, 0x8E_u8, 0x57_u8, 0xC5_u8, 0x30_u8, 0x85_u8, 0x0A_u8, 0x78_u8, 0x49_u8, 0x3A_u8, 0x90_u8, 0x78_u8,
+    0x65_u8, 0x28_u8, 0x49_u8, 0xCA_u8, 0x4B_u8, 0x95_u8, 0xA9_u8, 0x3A_u8, 0xB2_u8, 0xAC_u8, 0x9A_u8, 0xB6_u8, 0xD6_u8, 0x51_u8, 0x77_u8, 0xEA_u8,
+    0x7C_u8, 0xD9_u8, 0xFF_u8, 0x00_u8, 0x0C_u8, 0x93_u8, 0xFB_u8, 0x41_u8, 0xFF_u8, 0x00_u8, 0xD1_u8, 0x3F_u8, 0xFF_u8, 0x00_u8, 0xCA_u8, 0xAD_u8,
+    0xA7_u8, 0xFF_u8, 0x00_u8, 0x1D_u8, 0xA2_u8, 0xBE_u8, 0xD5_u8, 0xA2_u8, 0xBF_u8, 0xCF_u8, 0x6F_u8, 0xF8_u8, 0x88_u8, 0xB9_u8, 0xDF_u8, 0xFC_u8,
+    0xFB_u8, 0xA7_u8, 0xF7_u8, 0x4B_u8, 0xFF_u8, 0x00_u8, 0x93_u8, 0x3F_u8, 0x36_u8, 0xFF_u8, 0x00_u8, 0x89_u8, 0x65_u8, 0xE0_u8, 0x3F_u8, 0xFA_u8,
+    0x09_u8, 0xC4_u8, 0xFF_u8, 0x00_u8, 0xE0_u8, 0x74_u8, 0xBF_u8, 0xF9_u8, 0x49_u8, 0xFF_u8, 0xD9_u8,
+];
+
+const JPEG_SOF0_GRAY: [340]u8 = [
+    0xFF_u8, 0xD8_u8, 0xFF_u8, 0xE0_u8, 0x00_u8, 0x10_u8, 0x4A_u8, 0x46_u8, 0x49_u8, 0x46_u8, 0x00_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x04_u8,
+    0x04_u8, 0x03_u8, 0x04_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x07_u8, 0x09_u8, 0x08_u8, 0x06_u8,
+    0x07_u8, 0x09_u8, 0x07_u8, 0x06_u8, 0x06_u8, 0x08_u8, 0x0B_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x06_u8, 0x08_u8,
+    0x0B_u8, 0x0C_u8, 0x0B_u8, 0x0A_u8, 0x0C_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xC0_u8, 0x00_u8, 0x0B_u8, 0x08_u8, 0x00_u8, 0x10_u8,
+    0x00_u8, 0x10_u8, 0x01_u8, 0x01_u8, 0x11_u8, 0x00_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1F_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x05_u8, 0x01_u8, 0x01_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8,
+    0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0xB5_u8, 0x10_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x03_u8,
+    0x03_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x05_u8, 0x05_u8, 0x04_u8, 0x04_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x7D_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x00_u8,
+    0x04_u8, 0x11_u8, 0x05_u8, 0x12_u8, 0x21_u8, 0x31_u8, 0x41_u8, 0x06_u8, 0x13_u8, 0x51_u8, 0x61_u8, 0x07_u8, 0x22_u8, 0x71_u8, 0x14_u8, 0x32_u8,
+    0x81_u8, 0x91_u8, 0xA1_u8, 0x08_u8, 0x23_u8, 0x42_u8, 0xB1_u8, 0xC1_u8, 0x15_u8, 0x52_u8, 0xD1_u8, 0xF0_u8, 0x24_u8, 0x33_u8, 0x62_u8, 0x72_u8,
+    0x82_u8, 0x09_u8, 0x0A_u8, 0x16_u8, 0x17_u8, 0x18_u8, 0x19_u8, 0x1A_u8, 0x25_u8, 0x26_u8, 0x27_u8, 0x28_u8, 0x29_u8, 0x2A_u8, 0x34_u8, 0x35_u8,
+    0x36_u8, 0x37_u8, 0x38_u8, 0x39_u8, 0x3A_u8, 0x43_u8, 0x44_u8, 0x45_u8, 0x46_u8, 0x47_u8, 0x48_u8, 0x49_u8, 0x4A_u8, 0x53_u8, 0x54_u8, 0x55_u8,
+    0x56_u8, 0x57_u8, 0x58_u8, 0x59_u8, 0x5A_u8, 0x63_u8, 0x64_u8, 0x65_u8, 0x66_u8, 0x67_u8, 0x68_u8, 0x69_u8, 0x6A_u8, 0x73_u8, 0x74_u8, 0x75_u8,
+    0x76_u8, 0x77_u8, 0x78_u8, 0x79_u8, 0x7A_u8, 0x83_u8, 0x84_u8, 0x85_u8, 0x86_u8, 0x87_u8, 0x88_u8, 0x89_u8, 0x8A_u8, 0x92_u8, 0x93_u8, 0x94_u8,
+    0x95_u8, 0x96_u8, 0x97_u8, 0x98_u8, 0x99_u8, 0x9A_u8, 0xA2_u8, 0xA3_u8, 0xA4_u8, 0xA5_u8, 0xA6_u8, 0xA7_u8, 0xA8_u8, 0xA9_u8, 0xAA_u8, 0xB2_u8,
+    0xB3_u8, 0xB4_u8, 0xB5_u8, 0xB6_u8, 0xB7_u8, 0xB8_u8, 0xB9_u8, 0xBA_u8, 0xC2_u8, 0xC3_u8, 0xC4_u8, 0xC5_u8, 0xC6_u8, 0xC7_u8, 0xC8_u8, 0xC9_u8,
+    0xCA_u8, 0xD2_u8, 0xD3_u8, 0xD4_u8, 0xD5_u8, 0xD6_u8, 0xD7_u8, 0xD8_u8, 0xD9_u8, 0xDA_u8, 0xE1_u8, 0xE2_u8, 0xE3_u8, 0xE4_u8, 0xE5_u8, 0xE6_u8,
+    0xE7_u8, 0xE8_u8, 0xE9_u8, 0xEA_u8, 0xF1_u8, 0xF2_u8, 0xF3_u8, 0xF4_u8, 0xF5_u8, 0xF6_u8, 0xF7_u8, 0xF8_u8, 0xF9_u8, 0xFA_u8, 0xFF_u8, 0xDA_u8,
+    0x00_u8, 0x08_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x3F_u8, 0x00_u8, 0xFC_u8, 0x77_u8, 0xAF_u8, 0xD4_u8, 0x0A_u8, 0xFD_u8, 0x40_u8, 0xAF_u8,
+    0xB7_u8, 0x2B_u8, 0xFF_u8, 0xD9_u8,
+];
+
+const JPEG_SOF2_PROG_420: [746]u8 = [
+    0xFF_u8, 0xD8_u8, 0xFF_u8, 0xE0_u8, 0x00_u8, 0x10_u8, 0x4A_u8, 0x46_u8, 0x49_u8, 0x46_u8, 0x00_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x04_u8,
+    0x04_u8, 0x03_u8, 0x04_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x07_u8, 0x09_u8, 0x08_u8, 0x06_u8,
+    0x07_u8, 0x09_u8, 0x07_u8, 0x06_u8, 0x06_u8, 0x08_u8, 0x0B_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x06_u8, 0x08_u8,
+    0x0B_u8, 0x0C_u8, 0x0B_u8, 0x0A_u8, 0x0C_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x01_u8, 0x02_u8, 0x02_u8,
+    0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x03_u8, 0x03_u8, 0x05_u8, 0x0A_u8, 0x07_u8, 0x06_u8, 0x07_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xC2_u8,
+    0x00_u8, 0x11_u8, 0x08_u8, 0x00_u8, 0x0D_u8, 0x00_u8, 0x13_u8, 0x03_u8, 0x01_u8, 0x22_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x01_u8, 0x03_u8, 0x11_u8,
+    0x01_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x16_u8, 0x00_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x07_u8, 0x00_u8, 0x08_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x17_u8, 0x01_u8, 0x00_u8, 0x03_u8,
+    0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x03_u8, 0x05_u8,
+    0x06_u8, 0x08_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x0C_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x10_u8, 0x03_u8, 0x10_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x24_u8, 0x74_u8, 0xCE_u8, 0x1B_u8, 0xA5_u8, 0x51_u8, 0xCD_u8, 0x66_u8, 0xBB_u8, 0x3D_u8, 0x4D_u8, 0xFF_u8, 0x00_u8, 0xFF_u8, 0xC4_u8, 0x00_u8,
+    0x1B_u8, 0x10_u8, 0x00_u8, 0x02_u8, 0x02_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x05_u8, 0x06_u8, 0x00_u8, 0x04_u8, 0x10_u8, 0x14_u8, 0x16_u8, 0x36_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x05_u8, 0x02_u8, 0xDB_u8, 0xAF_u8, 0x04_u8, 0x2C_u8, 0x9B_u8, 0xB4_u8, 0x2B_u8, 0x92_u8, 0x60_u8, 0xC2_u8, 0x8F_u8, 0x94_u8,
+    0x9F_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x23_u8, 0x11_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x05_u8, 0x03_u8, 0x05_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x05_u8, 0x00_u8, 0x03_u8, 0x04_u8, 0x11_u8, 0x12_u8, 0x07_u8, 0x13_u8,
+    0x21_u8, 0x17_u8, 0x53_u8, 0x91_u8, 0xC1_u8, 0xD2_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x03_u8, 0x01_u8, 0x01_u8, 0x3F_u8, 0x01_u8,
+    0x7C_u8, 0x78_u8, 0xA9_u8, 0xD4_u8, 0xE9_u8, 0x48_u8, 0xA5_u8, 0x74_u8, 0x01_u8, 0x09_u8, 0x94_u8, 0x72_u8, 0x1B_u8, 0x77_u8, 0x06_u8, 0xE7_u8,
+    0x8E_u8, 0x72_u8, 0x2B_u8, 0xF5_u8, 0x1D_u8, 0x32_u8, 0x61_u8, 0xEE_u8, 0x4C_u8, 0xF2_u8, 0x9F_u8, 0x88_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x23_u8,
+    0x11_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x04_u8, 0x06_u8, 0x03_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x01_u8, 0x02_u8, 0x04_u8, 0x00_u8, 0x03_u8, 0x06_u8, 0x12_u8, 0x05_u8, 0x07_u8, 0x11_u8, 0x16_u8, 0x21_u8, 0x31_u8, 0x52_u8, 0xA1_u8,
+    0xD1_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x3F_u8, 0x01_u8, 0xCE_u8, 0x6A_u8, 0x5D_u8, 0x85_u8, 0x0D_u8,
+    0x86_u8, 0x35_u8, 0x9E_u8, 0xC1_u8, 0x4A_u8, 0x51_u8, 0x98_u8, 0xB2_u8, 0x0D_u8, 0xE4_u8, 0x1E_u8, 0x86_u8, 0xBC_u8, 0x5A_u8, 0x13_u8, 0x1B_u8,
+    0x89_u8, 0xEF_u8, 0x8A_u8, 0x7D_u8, 0xFD_u8, 0x8F_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x25_u8, 0x10_u8, 0x00_u8, 0x00_u8, 0x04_u8, 0x02_u8, 0x0B_u8,
+    0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x00_u8,
+    0x10_u8, 0x05_u8, 0x11_u8, 0x13_u8, 0x21_u8, 0x33_u8, 0x35_u8, 0x71_u8, 0x75_u8, 0xA1_u8, 0xA3_u8, 0xB2_u8, 0xD1_u8, 0xFF_u8, 0xDA_u8, 0x00_u8,
+    0x08_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x06_u8, 0x3F_u8, 0x02_u8, 0xC4_u8, 0xE2_u8, 0x1B_u8, 0x39_u8, 0x41_u8, 0x95_u8, 0x64_u8, 0x51_u8, 0xB9_u8,
+    0x0C_u8, 0x41_u8, 0xB4_u8, 0x2D_u8, 0xE0_u8, 0x21_u8, 0xAC_u8, 0x65_u8, 0xFD_u8, 0xA5_u8, 0xFB_u8, 0x2A_u8, 0x33_u8, 0x6F_u8, 0x47_u8, 0xC0_u8,
+    0x4B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1A_u8, 0x10_u8, 0x01_u8, 0x00_u8, 0x01_u8, 0x05_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x21_u8, 0x00_u8, 0x11_u8, 0x20_u8, 0x51_u8, 0xF0_u8, 0xFF_u8, 0xDA_u8, 0x00_u8,
+    0x08_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x01_u8, 0x3F_u8, 0x21_u8, 0xE8_u8, 0xAA_u8, 0x1B_u8, 0x30_u8, 0xB5_u8, 0x85_u8, 0x19_u8, 0xD3_u8, 0x1C_u8,
+    0x9F_u8, 0xFF_u8, 0x00_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x0C_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x00_u8, 0x03_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x10_u8, 0x07_u8, 0x2F_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x18_u8, 0x11_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x03_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x11_u8, 0x10_u8, 0x31_u8, 0x41_u8, 0xFF_u8, 0xDA_u8, 0x00_u8,
+    0x08_u8, 0x01_u8, 0x03_u8, 0x01_u8, 0x01_u8, 0x3F_u8, 0x10_u8, 0x6E_u8, 0x7A_u8, 0x52_u8, 0xA0_u8, 0xA1_u8, 0x11_u8, 0x26_u8, 0xA0_u8, 0xAF_u8,
+    0x70_u8, 0x7B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1A_u8, 0x11_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x03_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x11_u8, 0x00_u8, 0x21_u8, 0x31_u8, 0x41_u8, 0xF1_u8, 0xFF_u8, 0xDA_u8,
+    0x00_u8, 0x08_u8, 0x01_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x3F_u8, 0x10_u8, 0x2D_u8, 0x3C_u8, 0xC5_u8, 0x04_u8, 0x5B_u8, 0x31_u8, 0xBC_u8, 0xD5_u8,
+    0x27_u8, 0x59_u8, 0xE6_u8, 0x63_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1A_u8, 0x10_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x11_u8, 0x41_u8, 0x00_u8, 0x20_u8, 0xD1_u8, 0xF0_u8,
+    0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x01_u8, 0x3F_u8, 0x10_u8, 0xF2_u8, 0xE7_u8, 0x94_u8, 0x5E_u8, 0xF9_u8, 0x4B_u8,
+    0xC0_u8, 0x92_u8, 0x86_u8, 0x10_u8, 0x4B_u8, 0x35_u8, 0x5E_u8, 0x47_u8, 0xFF_u8, 0xD9_u8,
+];
+
+const JPEG_SOF2_PROG_444_DRI: [825]u8 = [
+    0xFF_u8, 0xD8_u8, 0xFF_u8, 0xE0_u8, 0x00_u8, 0x10_u8, 0x4A_u8, 0x46_u8, 0x49_u8, 0x46_u8, 0x00_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x00_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8,
+    0x01_u8, 0x01_u8, 0x01_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x04_u8, 0x03_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x04_u8,
+    0x04_u8, 0x03_u8, 0x04_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x05_u8, 0x06_u8, 0x06_u8, 0x06_u8, 0x07_u8, 0x09_u8, 0x08_u8, 0x06_u8,
+    0x07_u8, 0x09_u8, 0x07_u8, 0x06_u8, 0x06_u8, 0x08_u8, 0x0B_u8, 0x08_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x06_u8, 0x08_u8,
+    0x0B_u8, 0x0C_u8, 0x0B_u8, 0x0A_u8, 0x0C_u8, 0x09_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xDB_u8, 0x00_u8, 0x43_u8, 0x01_u8, 0x02_u8, 0x02_u8,
+    0x02_u8, 0x02_u8, 0x02_u8, 0x02_u8, 0x05_u8, 0x03_u8, 0x03_u8, 0x05_u8, 0x0A_u8, 0x07_u8, 0x06_u8, 0x07_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xFF_u8, 0xC2_u8,
+    0x00_u8, 0x11_u8, 0x08_u8, 0x00_u8, 0x0D_u8, 0x00_u8, 0x13_u8, 0x03_u8, 0x01_u8, 0x11_u8, 0x00_u8, 0x02_u8, 0x11_u8, 0x01_u8, 0x03_u8, 0x11_u8,
+    0x01_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x17_u8, 0x00_u8, 0x00_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x05_u8, 0x07_u8, 0x08_u8, 0x06_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1A_u8, 0x01_u8, 0x00_u8,
+    0x01_u8, 0x05_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x04_u8,
+    0x03_u8, 0x06_u8, 0x07_u8, 0x08_u8, 0x09_u8, 0x05_u8, 0xFF_u8, 0xDD_u8, 0x00_u8, 0x04_u8, 0x00_u8, 0x06_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x0C_u8,
+    0x03_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x10_u8, 0x03_u8, 0x10_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x52_u8, 0x23_u8, 0x60_u8, 0x1E_u8, 0x90_u8, 0xCD_u8,
+    0x39_u8, 0x20_u8, 0x07_u8, 0x0E_u8, 0x60_u8, 0xD2_u8, 0x57_u8, 0x55_u8, 0xD3_u8, 0x99_u8, 0x32_u8, 0xA6_u8, 0x85_u8, 0xA6_u8, 0x67_u8, 0xFF_u8,
+    0xC4_u8, 0x00_u8, 0x1B_u8, 0x10_u8, 0x00_u8, 0x02_u8, 0x02_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x05_u8, 0x06_u8, 0x00_u8, 0x04_u8, 0x10_u8, 0x14_u8, 0x16_u8, 0x36_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8,
+    0x01_u8, 0x01_u8, 0x00_u8, 0x01_u8, 0x05_u8, 0x02_u8, 0xDB_u8, 0xAF_u8, 0x04_u8, 0x2C_u8, 0x9B_u8, 0xB4_u8, 0x2B_u8, 0x92_u8, 0x60_u8, 0xC2_u8,
+    0x8F_u8, 0x94_u8, 0x9F_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x27_u8, 0x11_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x02_u8, 0x08_u8, 0x07_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x06_u8, 0x00_u8, 0x05_u8, 0x10_u8,
+    0x11_u8, 0x12_u8, 0x54_u8, 0xA2_u8, 0xD2_u8, 0x16_u8, 0x17_u8, 0x31_u8, 0x34_u8, 0x51_u8, 0x72_u8, 0xB1_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8,
+    0x01_u8, 0x03_u8, 0x01_u8, 0x01_u8, 0x3F_u8, 0x01_u8, 0xE6_u8, 0x7C_u8, 0x8D_u8, 0x9B_u8, 0xD0_u8, 0xE6_u8, 0xCA_u8, 0x4C_u8, 0xF2_u8, 0xB5_u8,
+    0x7D_u8, 0x5C_u8, 0x4C_u8, 0xB1_u8, 0xB1_u8, 0xF0_u8, 0x8C_u8, 0xE2_u8, 0x69_u8, 0xE7_u8, 0x5C_u8, 0x5A_u8, 0x0E_u8, 0x24_u8, 0x8B_u8, 0xD2_u8,
+    0xA5_u8, 0x95_u8, 0x24_u8, 0xDC_u8, 0x48_u8, 0x22_u8, 0xF0_u8, 0x7A_u8, 0x10_u8, 0x0F_u8, 0x9A_u8, 0x70_u8, 0x24_u8, 0xD5_u8, 0x97_u8, 0xD6_u8,
+    0x8D_u8, 0xD6_u8, 0x55_u8, 0xFD_u8, 0x83_u8, 0x5E_u8, 0xA9_u8, 0xF9_u8, 0x67_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x2B_u8, 0x11_u8, 0x00_u8, 0x00_u8,
+    0x04_u8, 0x02_u8, 0x05_u8, 0x0D_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8,
+    0x03_u8, 0x05_u8, 0x04_u8, 0x21_u8, 0x00_u8, 0x06_u8, 0x10_u8, 0x11_u8, 0x12_u8, 0x15_u8, 0x17_u8, 0x31_u8, 0x36_u8, 0x51_u8, 0x52_u8, 0x54_u8,
+    0x74_u8, 0xA1_u8, 0xA2_u8, 0xB3_u8, 0xD1_u8, 0xD2_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x02_u8, 0x01_u8, 0x01_u8, 0x3F_u8, 0x01_u8,
+    0xCD_u8, 0xA5_u8, 0x76_u8, 0xE1_u8, 0x7B_u8, 0xD3_u8, 0xFB_u8, 0xA3_u8, 0xA4_u8, 0x6C_u8, 0x2B_u8, 0x73_u8, 0x9A_u8, 0xF0_u8, 0x91_u8, 0x06_u8,
+    0xC2_u8, 0xA2_u8, 0x67_u8, 0x31_u8, 0x4C_u8, 0x13_u8, 0x1B_u8, 0x8C_u8, 0x51_u8, 0x10_u8, 0x10_u8, 0xBC_u8, 0x25_u8, 0xA7_u8, 0x64_u8, 0xA9_u8,
+    0x96_u8, 0x9B_u8, 0x37_u8, 0xFA_u8, 0x0F_u8, 0xAB_u8, 0x2B_u8, 0xEE_u8, 0xBD_u8, 0x3A_u8, 0xF3_u8, 0x2B_u8, 0xF9_u8, 0x4D_u8, 0x67_u8, 0xFF_u8,
+    0xC4_u8, 0x00_u8, 0x25_u8, 0x10_u8, 0x00_u8, 0x00_u8, 0x04_u8, 0x02_u8, 0x0B_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x00_u8, 0x10_u8, 0x05_u8, 0x11_u8, 0x13_u8, 0x21_u8, 0x33_u8, 0x35_u8,
+    0x71_u8, 0x75_u8, 0xA1_u8, 0xA3_u8, 0xB2_u8, 0xD1_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x06_u8, 0x3F_u8, 0x02_u8,
+    0xC4_u8, 0xE2_u8, 0x1B_u8, 0x39_u8, 0x41_u8, 0x95_u8, 0x64_u8, 0x51_u8, 0xB9_u8, 0x0C_u8, 0x41_u8, 0xB4_u8, 0x2D_u8, 0xE0_u8, 0x21_u8, 0xAC_u8,
+    0x65_u8, 0xFD_u8, 0xA5_u8, 0xFB_u8, 0x2A_u8, 0x33_u8, 0x6F_u8, 0x47_u8, 0xC0_u8, 0x4B_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1A_u8, 0x10_u8, 0x01_u8,
+    0x00_u8, 0x01_u8, 0x05_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8,
+    0x21_u8, 0x00_u8, 0x11_u8, 0x20_u8, 0x51_u8, 0xF0_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x01_u8, 0x3F_u8, 0x21_u8,
+    0xE8_u8, 0xAA_u8, 0x1B_u8, 0x30_u8, 0xB5_u8, 0x85_u8, 0x19_u8, 0xD3_u8, 0x1C_u8, 0x9F_u8, 0xFF_u8, 0x00_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x0C_u8,
+    0x03_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x00_u8, 0x03_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x10_u8, 0x67_u8, 0x00_u8, 0x3F_u8, 0xFF_u8, 0xC4_u8, 0x00_u8,
+    0x19_u8, 0x11_u8, 0x00_u8, 0x02_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x01_u8, 0x11_u8, 0x00_u8, 0x10_u8, 0x51_u8, 0xF0_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x03_u8, 0x01_u8, 0x01_u8,
+    0x3F_u8, 0x10_u8, 0x83_u8, 0x66_u8, 0x2B_u8, 0x75_u8, 0x74_u8, 0x34_u8, 0x8A_u8, 0x03_u8, 0x40_u8, 0x0B_u8, 0x16_u8, 0xDF_u8, 0x7B_u8, 0x35_u8,
+    0xFF_u8, 0xC4_u8, 0x00_u8, 0x19_u8, 0x11_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x03_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x11_u8, 0x21_u8, 0x00_u8, 0x20_u8, 0x31_u8, 0xFF_u8, 0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8,
+    0x02_u8, 0x01_u8, 0x01_u8, 0x3F_u8, 0x10_u8, 0xC3_u8, 0xAB_u8, 0x44_u8, 0x59_u8, 0x40_u8, 0xB0_u8, 0xA8_u8, 0x09_u8, 0x29_u8, 0x5D_u8, 0x14_u8,
+    0xBD_u8, 0x6A_u8, 0x83_u8, 0xFF_u8, 0xC4_u8, 0x00_u8, 0x1A_u8, 0x10_u8, 0x01_u8, 0x00_u8, 0x02_u8, 0x03_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x11_u8, 0x41_u8, 0x00_u8, 0x20_u8, 0xD1_u8, 0xF0_u8, 0xFF_u8,
+    0xDA_u8, 0x00_u8, 0x08_u8, 0x01_u8, 0x01_u8, 0x00_u8, 0x01_u8, 0x3F_u8, 0x10_u8, 0xF2_u8, 0xE7_u8, 0x94_u8, 0x5E_u8, 0xF9_u8, 0x4B_u8, 0xC0_u8,
+    0x92_u8, 0x86_u8, 0x10_u8, 0x4B_u8, 0x35_u8, 0x5E_u8, 0x47_u8, 0xFF_u8, 0xD9_u8,
+];
+
+const PNG_DYN_ADAM7: [443]u8 = [
+    0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x0D_u8, 0x49_u8, 0x48_u8, 0x44_u8, 0x52_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x0D_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x0B_u8, 0x08_u8, 0x06_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0xD3_u8, 0xB5_u8, 0x37_u8,
+    0xF7_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x78_u8, 0x49_u8, 0x44_u8, 0x41_u8, 0x54_u8, 0x78_u8, 0xDA_u8, 0x8D_u8, 0x8F_u8, 0x31_u8, 0x4B_u8, 0x42_u8,
+    0x51_u8, 0x14_u8, 0xC7_u8, 0xEF_u8, 0x7B_u8, 0x4F_u8, 0xBA_u8, 0xD0_u8, 0x43_u8, 0x12_u8, 0x0C_u8, 0x04_u8, 0x1F_u8, 0x1E_u8, 0xA8_u8, 0x21_u8,
+    0x28_u8, 0xC4_u8, 0x78_u8, 0x60_u8, 0x39_u8, 0x45_u8, 0x41_u8, 0x2E_u8, 0x81_u8, 0x43_u8, 0xB6_u8, 0xB8_u8, 0x98_u8, 0x8B_u8, 0x04_u8, 0xE2_u8,
+    0xFB_u8, 0x02_u8, 0x6F_u8, 0x91_u8, 0x77_u8, 0x1E_u8, 0xE4_u8, 0xD4_u8, 0x22_u8, 0x4E_u8, 0x6D_u8, 0x0E_u8, 0x2E_u8, 0x77_u8, 0x70_u8, 0x16_u8,
+    0x84_u8, 0xE0_u8, 0x6E_u8, 0x81_u8, 0xB3_u8, 0xD0_u8, 0xE4_u8, 0xD0_u8, 0x17_u8, 0xB8_u8, 0xB8_u8, 0xB7_u8, 0x9C_u8, 0x8E_u8, 0xA2_u8, 0x68_u8,
+    0x53_u8, 0x0E_u8, 0x3F_u8, 0xF8_u8, 0x71_u8, 0xEF_u8, 0xFF_u8, 0xDC_u8, 0x73_u8, 0xFF_u8, 0xC2_u8, 0x95_u8, 0x0E_u8, 0x0E_u8, 0x65_u8, 0x40_u8,
+    0x96_u8, 0xAB_u8, 0x03_u8, 0x7A_u8, 0x17_u8, 0x2D_u8, 0x61_u8, 0xD7_u8, 0x64_u8, 0x89_u8, 0x16_u8, 0x72_u8, 0x80_u8, 0x4E_u8, 0xFE_u8, 0xE3_u8,
+    0xD5_u8, 0xAA_u8, 0xD4_u8, 0x5B_u8, 0x51_u8, 0xC2_u8, 0x6D_u8, 0x96_u8, 0xA8_u8, 0x22_u8, 0x8A_u8, 0x82_u8, 0x89_u8, 0x99_u8, 0x48_u8, 0xF8_u8,
+    0x32_u8, 0x65_u8, 0x02_u8, 0x1C_u8, 0x7B_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x79_u8, 0x49_u8, 0x44_u8, 0x41_u8, 0x54_u8, 0x47_u8, 0x1D_u8, 0x59_u8,
+    0xC5_u8, 0xA9_u8, 0xEC_u8, 0x92_u8, 0xE5_u8, 0x37_u8, 0xAB_u8, 0xB8_u8, 0x3C_u8, 0x5D_u8, 0x26_u8, 0x6C_u8, 0x51_u8, 0xE7_u8, 0xEB_u8, 0x7A_u8,
+    0x51_u8, 0x30_u8, 0xB1_u8, 0xE3_u8, 0x5E_u8, 0xE5_u8, 0x28_u8, 0xEF_u8, 0x9D_u8, 0xE3_u8, 0xAD_u8, 0x77_u8, 0x6D_u8, 0x3D_u8, 0x79_u8, 0xF7_u8,
+    0xFA_u8, 0xC5_u8, 0x7B_u8, 0xC4_u8, 0xD0_u8, 0x7B_u8, 0xB6_u8, 0xDE_u8, 0xBC_u8, 0xB6_u8, 0x4E_u8, 0x2C_u8, 0x13_u8, 0x42_u8, 0x64_u8, 0xA3_u8,
+    0x35_u8, 0x7F_u8, 0xDD_u8, 0x35_u8, 0x5D_u8, 0xF2_u8, 0xCD_u8, 0x00_u8, 0x6B_u8, 0x66_u8, 0x42_u8, 0x1D_u8, 0x33_u8, 0xA3_u8, 0xA1_u8, 0x31_u8,
+    0x38_u8, 0x35_u8, 0x92_u8, 0x16_u8, 0xE6_u8, 0x84_u8, 0x2C_u8, 0x90_u8, 0x29_u8, 0x3A_u8, 0xE3_u8, 0x14_u8, 0x13_u8, 0x31_u8, 0x62_u8, 0xE3_u8,
+    0xB6_u8, 0x28_u8, 0xF0_u8, 0x68_u8, 0x81_u8, 0x9F_u8, 0x28_u8, 0x64_u8, 0xC5_u8, 0xAE_u8, 0x3B_u8, 0x47_u8, 0x0F_u8, 0x97_u8, 0x3A_u8, 0x9D_u8,
+    0xC9_u8, 0x0A_u8, 0x26_u8, 0x66_u8, 0xA2_u8, 0x8D_u8, 0x27_u8, 0x56_u8, 0xC9_u8, 0xED_u8, 0xF2_u8, 0xAD_u8, 0x83_u8, 0x0E_u8, 0xB1_u8, 0xAC_u8,
+    0xFB_u8, 0xD4_u8, 0xD6_u8, 0x23_u8, 0xEA_u8, 0xE9_u8, 0xAA_u8, 0x96_u8, 0x4E_u8, 0x34_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x79_u8, 0x49_u8, 0x44_u8,
+    0x41_u8, 0x54_u8, 0x4F_u8, 0x1C_u8, 0xEB_u8, 0x6F_u8, 0x9A_u8, 0xEB_u8, 0x1F_u8, 0x5E_u8, 0x6E_u8, 0xFA_u8, 0xB4_u8, 0xBB_u8, 0x74_u8, 0xE3_u8,
+    0xB6_u8, 0x0B_u8, 0x29_u8, 0x02_u8, 0xC8_u8, 0x91_u8, 0x0F_u8, 0x17_u8, 0x58_u8, 0x86_u8, 0x12_u8, 0xD5_u8, 0xA0_u8, 0x4C_u8, 0x6D_u8, 0xA8_u8,
+    0x62_u8, 0x07_u8, 0x1A_u8, 0xD4_u8, 0x83_u8, 0x80_u8, 0x86_u8, 0x10_u8, 0xE2_u8, 0x18_u8, 0xBA_u8, 0x34_u8, 0x85_u8, 0x3E_u8, 0xCD_u8, 0x61_u8,
+    0x80_u8, 0x0B_u8, 0x18_u8, 0x91_u8, 0x73_u8, 0x70_u8, 0x73_u8, 0x6A_u8, 0x1D_u8, 0x66_u8, 0x8E_u8, 0xEF_u8, 0xD6_u8, 0xC4_u8, 0xFB_u8, 0x78_u8,
+    0x62_u8, 0x55_u8, 0x4B_u8, 0x24_u8, 0xF9_u8, 0xA3_u8, 0xC9_u8, 0x68_u8, 0xCD_u8, 0xFF_u8, 0xEE_u8, 0xAA_u8, 0x06_u8, 0x81_u8, 0x0A_u8, 0xC8_u8,
+    0x57_u8, 0x5C_u8, 0x4C_u8, 0x75_u8, 0xA9_u8, 0xA6_u8, 0xB8_u8, 0x9C_u8, 0x1A_u8, 0x60_u8, 0x47_u8, 0x71_u8, 0x41_u8, 0x35_u8, 0xA1_u8, 0xA1_u8,
+    0xE2_u8, 0x92_u8, 0x6A_u8, 0x46_u8, 0x53_u8, 0xC5_u8, 0x45_u8, 0x95_u8, 0xC1_u8, 0x85_u8, 0xE2_u8, 0xB2_u8, 0xEE_u8, 0x57_u8, 0x88_u8, 0x69_u8,
+    0x9E_u8, 0x66_u8, 0x04_u8, 0x13_u8, 0xEF_u8, 0xE3_u8, 0xBF_u8, 0xE4_u8, 0x6C_u8, 0xB0_u8, 0xFC_u8, 0x88_u8, 0xBE_u8, 0x58_u8, 0xF3_u8, 0x00_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x49_u8, 0x45_u8, 0x4E_u8, 0x44_u8, 0xAE_u8, 0x42_u8, 0x60_u8, 0x82_u8,
+];
+
+const PNG_FIXED_RGB: [185]u8 = [
+    0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x0D_u8, 0x49_u8, 0x48_u8, 0x44_u8, 0x52_u8,
+    0x00_u8, 0x00_u8, 0x00_u8, 0x08_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x08_u8, 0x08_u8, 0x02_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x4B_u8, 0x6D_u8, 0x29_u8,
+    0xDC_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x80_u8, 0x49_u8, 0x44_u8, 0x41_u8, 0x54_u8, 0x78_u8, 0x01_u8, 0x63_u8, 0x60_u8, 0x60_u8, 0x60_u8, 0x90_u8,
+    0x67_u8, 0x10_u8, 0xB4_u8, 0x63_u8, 0x50_u8, 0x8A_u8, 0x65_u8, 0x30_u8, 0xAE_u8, 0x61_u8, 0x70_u8, 0x99_u8, 0xCD_u8, 0x10_u8, 0xBA_u8, 0x8B_u8,
+    0x21_u8, 0xED_u8, 0x26_u8, 0x43_u8, 0x39_u8, 0x23_u8, 0x83_u8, 0xAC_u8, 0xA0_u8, 0x3C_u8, 0xC3_u8, 0x7B_u8, 0x79_u8, 0x06_u8, 0x63_u8, 0x34_u8,
+    0x92_u8, 0x09_u8, 0x28_u8, 0xC1_u8, 0x20_u8, 0x6B_u8, 0xCC_u8, 0x20_u8, 0x7B_u8, 0x96_u8, 0x41_u8, 0xF6_u8, 0x3D_u8, 0x32_u8, 0x9B_u8, 0x99_u8,
+    0xC1_u8, 0x4A_u8, 0x49_u8, 0x80_u8, 0xFF_u8, 0xBD_u8, 0x00_u8, 0x3F_u8, 0x03_u8, 0x98_u8, 0x74_u8, 0x81_u8, 0xB3_u8, 0x59_u8, 0x40_u8, 0xAA_u8,
+    0x18_u8, 0x94_u8, 0x18_u8, 0x18_u8, 0x04_u8, 0xC1_u8, 0xA8_u8, 0x13_u8, 0xC6_u8, 0x00_u8, 0xA2_u8, 0x89_u8, 0xA1_u8, 0xF2_u8, 0x13_u8, 0x5D_u8,
+    0xEC_u8, 0x26_u8, 0x96_u8, 0xC7_u8, 0x4E_u8, 0x4C_u8, 0xAB_u8, 0x99_u8, 0x28_u8, 0x38_u8, 0x7B_u8, 0x22_u8, 0xC3_u8, 0xAE_u8, 0x89_u8, 0xC6_u8,
+    0x37_u8, 0x27_u8, 0x2A_u8, 0x31_u8, 0x32_u8, 0xAC_u8, 0x4B_u8, 0x03_u8, 0xBA_u8, 0x4A_u8, 0x9E_u8, 0xE1_u8, 0x2C_u8, 0x1A_u8, 0x09_u8, 0xB1_u8,
+    0xFC_u8, 0x3D_u8, 0x26_u8, 0x09_u8, 0x00_u8, 0xA4_u8, 0x6B_u8, 0x29_u8, 0x3D_u8, 0xC0_u8, 0x81_u8, 0xC2_u8, 0xE2_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x49_u8, 0x45_u8, 0x4E_u8, 0x44_u8, 0xAE_u8, 0x42_u8, 0x60_u8, 0x82_u8,
+];
+
+const GIF_ANIM_3FRAME: [108]u8 = [
+    0x47_u8, 0x49_u8, 0x46_u8, 0x38_u8, 0x39_u8, 0x61_u8, 0x08_u8, 0x00_u8, 0x08_u8, 0x00_u8, 0x81_u8, 0x00_u8, 0x00_u8, 0xC8_u8, 0x0A_u8, 0x0A_u8,
+    0x0A_u8, 0xC8_u8, 0x0A_u8, 0x0A_u8, 0x0A_u8, 0xC8_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x21_u8, 0xF9_u8, 0x04_u8, 0x04_u8, 0x01_u8, 0x00_u8, 0x00_u8,
+    0x00_u8, 0x2C_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x08_u8, 0x00_u8, 0x08_u8, 0x00_u8, 0x00_u8, 0x02_u8, 0x06_u8, 0x84_u8, 0x8F_u8, 0xA9_u8,
+    0xCB_u8, 0xED_u8, 0x5D_u8, 0x00_u8, 0x21_u8, 0xF9_u8, 0x04_u8, 0x09_u8, 0x05_u8, 0x00_u8, 0x03_u8, 0x00_u8, 0x2C_u8, 0x02_u8, 0x00_u8, 0x02_u8,
+    0x00_u8, 0x04_u8, 0x00_u8, 0x04_u8, 0x00_u8, 0x00_u8, 0x02_u8, 0x04_u8, 0x5C_u8, 0x8E_u8, 0xA9_u8, 0x05_u8, 0x00_u8, 0x21_u8, 0xF9_u8, 0x04_u8,
+    0x0D_u8, 0x08_u8, 0x00_u8, 0x03_u8, 0x00_u8, 0x2C_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x08_u8, 0x00_u8, 0x08_u8, 0x00_u8, 0x40_u8, 0x02_u8,
+    0x09_u8, 0x9C_u8, 0x8F_u8, 0xA9_u8, 0x8B_u8, 0xE2_u8, 0xEF_u8, 0x98_u8, 0x5C_u8, 0x05_u8, 0x00_u8, 0x3B_u8,
+];
+

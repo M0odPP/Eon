@@ -1,0 +1,298 @@
+module eon_archive.gzip;
+
+import core.col;
+import core.hash;
+import eon_archive.security as sec;
+import eon_archive.inflate as inf;
+import eon_archive.deflate as def;
+
+// ============================================================================
+// Pure-Eon RFC 1952 Multi-Member Gzip Reader & Writer
+// Concatenated member streams, FHCRC/FEXTRA/FNAME/FCOMMENT, CRC32 + ISIZE + RatioMonitor.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// ============================================================================
+
+const GZ_ID1: u8 = 0x1F_u8;
+const GZ_ID2: u8 = 0x8B_u8;
+const GZ_CM_DEFLATE: u8 = 8_u8;
+
+const FLG_FTEXT: u8    = 0x01_u8;
+const FLG_FHCRC: u8    = 0x02_u8;
+const FLG_FEXTRA: u8   = 0x04_u8;
+const FLG_FNAME: u8    = 0x08_u8;
+const FLG_FCOMMENT: u8 = 0x10_u8;
+const FLG_RESERVED: u8 = 0xE0_u8;
+
+pub struct GzipHeader {
+    pub mtime: u32;
+    pub xfl: u8;
+    pub os: u8;
+    pub has_fname: bool;
+    pub fname_off: usize;
+    pub fname_len: usize;
+    pub payload_off: usize;
+}
+
+@inline
+fn read_le16(buf: *[u8], off: usize) -> u16 @noalloc {
+    if buf.len >= 2_usize && off <= buf.len - 2_usize {
+        return buf[off].widen.[u16]() | (buf[off + 1_usize].widen.[u16]() <<% 8_u16);
+    }
+    return 0_u16;
+}
+
+@inline
+fn read_le32(buf: *[u8], off: usize) -> u32 @noalloc {
+    if buf.len >= 4_usize && off <= buf.len - 4_usize {
+        return buf[off].widen.[u32]()
+            | (buf[off + 1_usize].widen.[u32]() <<% 8_u32)
+            | (buf[off + 2_usize].widen.[u32]() <<% 16_u32)
+            | (buf[off + 3_usize].widen.[u32]() <<% 24_u32);
+    }
+    return 0_u32;
+}
+
+fn push_le32(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u32) -> !sec.ArchiveError {
+    out.push(alloc, (v & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 8_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 16_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 24_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    return;
+}
+
+/// Parses a single RFC 1952 Gzip member header starting at `gz_bytes[start_pos..]`.
+pub fn parse_gzip_header_at(gz_bytes: *[u8], start_pos: usize) -> GzipHeader ! sec.ArchiveError @noalloc {
+    if gz_bytes.len < 18_usize || start_pos > gz_bytes.len - 18_usize {
+        return .Truncated;
+    }
+    if gz_bytes[start_pos] != GZ_ID1 || gz_bytes[start_pos +% 1_usize] != GZ_ID2 {
+        return .CorruptHeader;
+    }
+    if gz_bytes[start_pos +% 2_usize] != GZ_CM_DEFLATE {
+        return .UnsupportedFormat;
+    }
+    let flg = gz_bytes[start_pos +% 3_usize];
+    if (flg & FLG_RESERVED) != 0_u8 {
+        return .CorruptHeader;
+    }
+
+    let mtime = read_le32(gz_bytes, start_pos +% 4_usize);
+    let xfl = gz_bytes[start_pos +% 8_usize];
+    let os = gz_bytes[start_pos +% 9_usize];
+    var pos = start_pos +% 10_usize;
+
+    if (flg & FLG_FEXTRA) != 0_u8 {
+        if gz_bytes.len < 2_usize || pos > gz_bytes.len - 2_usize {
+            return .Truncated;
+        }
+        let xlen = read_le16(gz_bytes, pos).widen.[usize]();
+        pos = pos +% 2_usize;
+        if pos > gz_bytes.len || xlen > gz_bytes.len - pos {
+            return .Truncated;
+        }
+        pos = pos +% xlen;
+    }
+
+    var has_fname = false;
+    var fname_off: usize = 0_usize;
+    var fname_len: usize = 0_usize;
+    if (flg & FLG_FNAME) != 0_u8 {
+        let name_start = pos;
+        var found_nul = false;
+        while pos < gz_bytes.len {
+            if gz_bytes[pos] == 0_u8 {
+                found_nul = true;
+                break;
+            }
+            pos = pos +% 1_usize;
+        }
+        if !found_nul {
+            return .Truncated;
+        }
+        has_fname = true;
+        fname_off = name_start;
+        fname_len = pos - name_start;
+        pos = pos +% 1_usize;
+    }
+
+    if (flg & FLG_FCOMMENT) != 0_u8 {
+        var found_nul = false;
+        while pos < gz_bytes.len {
+            if gz_bytes[pos] == 0_u8 {
+                found_nul = true;
+                break;
+            }
+            pos = pos +% 1_usize;
+        }
+        if !found_nul {
+            return .Truncated;
+        }
+        pos = pos +% 1_usize;
+    }
+
+    if (flg & FLG_FHCRC) != 0_u8 {
+        if gz_bytes.len < 2_usize || pos > gz_bytes.len - 2_usize {
+            return .Truncated;
+        }
+        let hdr_slice = gz_bytes.sub(start_pos, pos) catch { return .CorruptHeader; };
+        let expected_crc16 = (hash.crc32_ieee(hdr_slice) & 0xFFFF_u32).trunc.[u16]();
+        let stored_crc16 = read_le16(gz_bytes, pos);
+        if stored_crc16 != expected_crc16 {
+            return .ChecksumMismatch;
+        }
+        pos = pos +% 2_usize;
+    }
+
+    if pos > gz_bytes.len || gz_bytes.len - pos < 8_usize {
+        return .Truncated;
+    }
+
+    return GzipHeader.{
+        mtime: mtime,
+        xfl: xfl,
+        os: os,
+        has_fname: has_fname,
+        fname_off: fname_off,
+        fname_len: fname_len,
+        payload_off: pos,
+    };
+}
+
+/// Parses the leading RFC 1952 Gzip header of `gz_bytes`.
+pub fn parse_gzip_header(gz_bytes: *[u8]) -> GzipHeader ! sec.ArchiveError @noalloc {
+    return try parse_gzip_header_at(gz_bytes, 0_usize);
+}
+
+/// Decompresses one or more concatenated RFC 1952 Gzip members into `out`,
+/// enforcing `limits` (max total uncompressed + cumulative `RatioMonitor`), CRC32, and ISIZE.
+pub fn gzip_decompress_multi(
+    alloc: *mut AllocCap,
+    gz_bytes: *[u8],
+    limits: sec.ArchiveLimits,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    if gz_bytes.len < 18_usize {
+        return .Truncated;
+    }
+
+    var pos: usize = 0_usize;
+    var total_in: u64 = 0_u64;
+    var total_out: u64 = 0_u64;
+    var members: u32 = 0_u32;
+
+    while pos < gz_bytes.len {
+        if members >= limits.max_entries {
+            return .EntryLimitExceeded;
+        }
+        let hdr = try parse_gzip_header_at(gz_bytes, pos);
+        let member_out_start = out.len();
+
+        let hdr_overhead = if hdr.payload_off >= pos { (hdr.payload_off - pos).widen.[u64]() } else { 0_u64 };
+        let prior_in = sec.checked_add_u64(total_in, hdr_overhead) orelse 0xFFFFFFFFFFFFFFFF_u64;
+
+        let res = try inf.inflate_into_tracked(
+            alloc,
+            gz_bytes,
+            hdr.payload_off,
+            &limits,
+            prior_in,
+            total_out,
+            out,
+        );
+
+        let trailer_pos = sec.checked_add_usize(hdr.payload_off, res.bytes_consumed) orelse {
+            return .Truncated;
+        };
+        if gz_bytes.len < 8_usize || trailer_pos > gz_bytes.len - 8_usize {
+            return .Truncated;
+        }
+
+        let expected_crc = read_le32(gz_bytes, trailer_pos);
+        let expected_isize = read_le32(gz_bytes, trailer_pos +% 4_usize);
+
+        let out_slice = out.as_slice();
+        let member_bytes = out_slice.sub(member_out_start, out_slice.len) catch {
+            return .CorruptData;
+        };
+        let actual_crc = hash.crc32_ieee(member_bytes);
+        if actual_crc != expected_crc {
+            return .ChecksumMismatch;
+        }
+        let actual_isize = (res.bytes_written.widen.[u64]() & 0xFFFFFFFF_u64).trunc.[u32]();
+        if actual_isize != expected_isize {
+            return .ChecksumMismatch;
+        }
+
+        total_out = try sec.checked_add_u64_limit(
+            total_out,
+            res.bytes_written.widen.[u64](),
+            limits.max_total_uncompressed,
+        );
+        let next_pos = trailer_pos +% 8_usize;
+        total_in = next_pos.widen.[u64]();
+        pos = next_pos;
+        members = members +% 1_u32;
+    }
+
+    if members == 0_u32 {
+        return .Truncated;
+    }
+    return;
+}
+
+/// Compresses `data` into a standard RFC 1952 Gzip stream with optional `fname` & `mtime`,
+/// appending to `out`.
+pub fn gzip_compress_with_meta(
+    alloc: *mut AllocCap,
+    data: *[u8],
+    fname: *[u8],
+    mtime: u32,
+    level: u8,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    var has_name = fname.len > 0_usize;
+    if has_name {
+        var i: usize = 0_usize;
+        while i < fname.len {
+            if fname[i] == 0_u8 {
+                has_name = false;
+                break;
+            }
+            i = i +% 1_usize;
+        }
+    }
+
+    let flg: u8 = if has_name { FLG_FNAME } else { 0_u8 };
+    let xfl: u8 = if level >= 9_u8 { 2_u8 } else if level == 1_u8 { 4_u8 } else { 0_u8 };
+
+    out.push(alloc, GZ_ID1) catch { return .OutOfMemory; };
+    out.push(alloc, GZ_ID2) catch { return .OutOfMemory; };
+    out.push(alloc, GZ_CM_DEFLATE) catch { return .OutOfMemory; };
+    out.push(alloc, flg) catch { return .OutOfMemory; };
+    try push_le32(alloc, out, mtime);
+    out.push(alloc, xfl) catch { return .OutOfMemory; };
+    out.push(alloc, 3_u8) catch { return .OutOfMemory; }; // OS = Unix
+
+    if has_name {
+        out.push_slice(alloc, fname) catch { return .OutOfMemory; };
+        out.push(alloc, 0_u8) catch { return .OutOfMemory; };
+    }
+
+    try def.deflate_compress(alloc, data, level, out);
+
+    let crc = hash.crc32_ieee(data);
+    let isize = (data.len.widen.[u64]() & 0xFFFFFFFF_u64).trunc.[u32]();
+    try push_le32(alloc, out, crc);
+    try push_le32(alloc, out, isize);
+    return;
+}
+
+/// Compresses `data` into a standard RFC 1952 Gzip stream (level 0/1/6/9), appending to `out`.
+pub fn gzip_compress(
+    alloc: *mut AllocCap,
+    data: *[u8],
+    level: u8,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    return try gzip_compress_with_meta(alloc, data, "".as_bytes(), 0_u32, level, out);
+}

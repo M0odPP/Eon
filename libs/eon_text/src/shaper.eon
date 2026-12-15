@@ -8,8 +8,11 @@ import eon_text.raster;
 import eon_text.atlas;
 
 // ============================================================================
-// UTF-8 Text Shaper, Measurement, Word-Wrap, Ellipsis & Cursor Hit-Testing
+// UTF-8 Text Shaper, Measurement, Word-Wrap, Smart Elision & Cursor Hit-Testing
 // (`libs/eon_text/src/shaper.eon`) — 100% safe `core/`-only (`nostd`-ready!).
+// Supports per-codepoint fallback fonts, HiDPI `scale_factor` physical raster,
+// 4-phase horizontal subpixel positioning, gamma LUT profiles, and UTF-8 safe
+// trailing ellipsis / smart filename middle-elision.
 // ============================================================================
 
 pub struct Utf8Decode {
@@ -17,8 +20,12 @@ pub struct Utf8Decode {
     pub next_idx: usize;
 }
 
-/// Decode one UTF-8 codepoint starting at `bytes[idx]`.
-pub fn next_codepoint(bytes: *[u8], idx: usize) -> Utf8Decode {
+const EMPTY_BYTES_DATA: [1]u8 = [0_u8];
+
+/// Decode one strictly validated RFC 3629 UTF-8 codepoint starting at `bytes[idx]`.
+/// Rejects invalid continuation bytes, overlong encodings, UTF-16 surrogates, and > U+10FFFF,
+/// returning `U+FFFD` and advancing by `1_usize` on any malformed byte.
+pub fn next_codepoint(bytes: *[u8], idx: usize) -> Utf8Decode @noalloc {
     if idx >= bytes.len {
         return Utf8Decode.{ cp: 0_u32, next_idx: idx };
     }
@@ -26,25 +33,74 @@ pub fn next_codepoint(bytes: *[u8], idx: usize) -> Utf8Decode {
     if b0 < 0x80_u8 {
         return Utf8Decode.{ cp: b0.widen.[u32](), next_idx: idx +% 1_usize };
     }
-    if (b0 & 0xE0_u8) == 0xC0_u8 && idx +% 1_usize < bytes.len {
-        let cp = ((b0 & 0x1F_u8).widen.[u32]() << 6_u32)
-            | (bytes[idx +% 1_usize] & 0x3F_u8).widen.[u32]();
-        return Utf8Decode.{ cp: cp, next_idx: idx +% 2_usize };
+    if b0 >= 0xC2_u8 && b0 <= 0xDF_u8 && idx +% 1_usize < bytes.len {
+        let b1 = bytes[idx +% 1_usize];
+        if (b1 & 0xC0_u8) == 0x80_u8 {
+            let cp = ((b0 & 0x1F_u8).widen.[u32]() << 6_u32)
+                | (b1 & 0x3F_u8).widen.[u32]();
+            return Utf8Decode.{ cp: cp, next_idx: idx +% 2_usize };
+        }
+        return Utf8Decode.{ cp: 0xFFFD_u32, next_idx: idx +% 1_usize };
     }
-    if (b0 & 0xF0_u8) == 0xE0_u8 && idx +% 2_usize < bytes.len {
-        let cp = ((b0 & 0x0F_u8).widen.[u32]() << 12_u32)
-            | ((bytes[idx +% 1_usize] & 0x3F_u8).widen.[u32]() << 6_u32)
-            | (bytes[idx +% 2_usize] & 0x3F_u8).widen.[u32]();
-        return Utf8Decode.{ cp: cp, next_idx: idx +% 3_usize };
+    if b0 >= 0xE0_u8 && b0 <= 0xEF_u8 && idx +% 2_usize < bytes.len {
+        let b1 = bytes[idx +% 1_usize];
+        let b2 = bytes[idx +% 2_usize];
+        if (b1 & 0xC0_u8) == 0x80_u8 && (b2 & 0xC0_u8) == 0x80_u8 {
+            let cp = ((b0 & 0x0F_u8).widen.[u32]() << 12_u32)
+                | ((b1 & 0x3F_u8).widen.[u32]() << 6_u32)
+                | (b2 & 0x3F_u8).widen.[u32]();
+            if cp >= 0x800_u32 && (cp < 0xD800_u32 || cp > 0xDFFF_u32) {
+                return Utf8Decode.{ cp: cp, next_idx: idx +% 3_usize };
+            }
+        }
+        return Utf8Decode.{ cp: 0xFFFD_u32, next_idx: idx +% 1_usize };
     }
-    if (b0 & 0xF8_u8) == 0xF0_u8 && idx +% 3_usize < bytes.len {
-        let cp = ((b0 & 0x07_u8).widen.[u32]() << 18_u32)
-            | ((bytes[idx +% 1_usize] & 0x3F_u8).widen.[u32]() << 12_u32)
-            | ((bytes[idx +% 2_usize] & 0x3F_u8).widen.[u32]() << 6_u32)
-            | (bytes[idx +% 3_usize] & 0x3F_u8).widen.[u32]();
-        return Utf8Decode.{ cp: cp, next_idx: idx +% 4_usize };
+    if b0 >= 0xF0_u8 && b0 <= 0xF4_u8 && idx +% 3_usize < bytes.len {
+        let b1 = bytes[idx +% 1_usize];
+        let b2 = bytes[idx +% 2_usize];
+        let b3 = bytes[idx +% 3_usize];
+        if (b1 & 0xC0_u8) == 0x80_u8 && (b2 & 0xC0_u8) == 0x80_u8 && (b3 & 0xC0_u8) == 0x80_u8 {
+            let cp = ((b0 & 0x07_u8).widen.[u32]() << 18_u32)
+                | ((b1 & 0x3F_u8).widen.[u32]() << 12_u32)
+                | ((b2 & 0x3F_u8).widen.[u32]() << 6_u32)
+                | (b3 & 0x3F_u8).widen.[u32]();
+            if cp >= 0x10000_u32 && cp <= 0x10FFFF_u32 {
+                return Utf8Decode.{ cp: cp, next_idx: idx +% 4_usize };
+            }
+        }
+        return Utf8Decode.{ cp: 0xFFFD_u32, next_idx: idx +% 1_usize };
     }
     return Utf8Decode.{ cp: 0xFFFD_u32, next_idx: idx +% 1_usize };
+}
+
+/// Step backward one UTF-8 codepoint boundary from `pos` inside `bytes`.
+@inline
+pub fn prev_utf8_boundary(bytes: *[u8], pos: usize) -> usize @noalloc {
+    if pos == 0_usize { return 0_usize; }
+    var p = pos - 1_usize;
+    var steps: usize = 0_usize;
+    while p > 0_usize && steps < 3_usize && p < bytes.len && (bytes[p] & 0xC0_u8) == 0x80_u8 {
+        p = p - 1_usize;
+        steps = steps +% 1_usize;
+    }
+    return p;
+}
+
+@inline
+fn lower_ascii(b: u8) -> u8 @noalloc {
+    if b >= 65_u8 && b <= 90_u8 {
+        return b +% 32_u8;
+    }
+    return b;
+}
+
+@inline
+fn floor_i32_shaper(x: f32) -> i32 @noalloc {
+    let i = x.trunc_to_int.[i32]();
+    if i.to_float.[f32]() > x {
+        return i -| 1_i32;
+    }
+    return i;
 }
 
 pub struct TextMetrics {
@@ -62,6 +118,19 @@ pub struct WrappedLine {
     pub width: f32;
 }
 
+/// Result of trailing or middle truncation (`truncate_end`, `truncate_middle_ext`).
+pub struct TruncatedRun {
+    pub len: usize;
+    pub width: f32;
+    pub truncated: bool;
+}
+
+/// Horizontal pixel highlight span `[x0, x1]` for a byte range inside a single line of text.
+pub struct SelectionSpan {
+    pub x0: f32;
+    pub x1: f32;
+}
+
 @inline
 pub fn quantize_px_tenths(px_size: f32) -> u16 {
     let clamped = math_vec.clamp_f32(px_size, 4.0_f32, 160.0_f32);
@@ -72,12 +141,62 @@ pub fn quantize_px_tenths(px_size: f32) -> u16 {
 }
 
 /// Measure single-line UTF-8 text width & vertical line metrics with kerning.
-pub fn measure_line(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f32) -> TextMetrics {
+pub fn measure_line(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f32) -> TextMetrics @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return measure_line_with_fallback_ex(font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], text, px_size, false);
+}
+
+/// Measure single-line UTF-8 text with optional OpenType `'tnum'` tabular numerals.
+pub fn measure_line_tnum(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    tabular_nums: bool,
+) -> TextMetrics @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return measure_line_with_fallback_ex(font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], text, px_size, tabular_nums);
+}
+
+/// Measure single-line UTF-8 text with OpenType `'tnum'` tabular numerals enabled.
+pub fn measure_text_tnum(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+) -> TextMetrics @noalloc {
+    return measure_line_tnum(font, font_data, text, px_size, true);
+}
+
+/// Measure single-line UTF-8 text width & vertical line metrics with kerning and optional fallback font.
+pub fn measure_line_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+) -> TextMetrics @noalloc {
+    return measure_line_with_fallback_ex(font, font_data, fallback, fallback_data, text, px_size, false);
+}
+
+/// Measure single-line UTF-8 text with kerning, fallback font, and optional OpenType `'tnum'` tabular numerals.
+pub fn measure_line_with_fallback_ex(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    tabular_nums: bool,
+) -> TextMetrics @noalloc {
     let lm = font.line_metrics(px_size);
-    let sc = font.scale_for_px(px_size);
+    let sc_p = font.scale_for_px(px_size);
+    let sc_fb = if fallback.valid { fallback.scale_for_px(px_size) } else { sc_p };
     var pen_x: f32 = 0.0_f32;
     var prev_gid: u16 = 0_u16;
     var has_prev = false;
+    var prev_fb = false;
     var idx: usize = 0_usize;
     while idx < text.len {
         let dec = next_codepoint(text, idx);
@@ -85,15 +204,37 @@ pub fn measure_line(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: 
         if dec.cp == 10_u32 || dec.cp == 13_u32 {
             break;
         }
-        let gid = font.glyph_index(font_data, dec.cp);
-        if has_prev {
-            let kern = font.kern_advance(font_data, prev_gid, gid);
-            pen_x = pen_x + ttf.sign_i16_i32(kern).to_float.[f32]() * sc;
+        var gid = font.glyph_index(font_data, dec.cp);
+        var use_fb = false;
+        if gid == 0_u16 && dec.cp != 0_u32 && fallback.valid {
+            let fgid = fallback.glyph_index(fallback_data, dec.cp);
+            if fgid != 0_u16 {
+                gid = fgid;
+                use_fb = true;
+            }
         }
-        let hm = font.hmetrics(font_data, gid);
-        pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * sc;
+        if tabular_nums {
+            gid = if use_fb {
+                fallback.subst_tnum(fallback_data, gid)
+            } else {
+                font.subst_tnum(font_data, gid)
+            };
+        }
+        if has_prev && prev_fb == use_fb {
+            let kern = if use_fb {
+                fallback.kern_advance(fallback_data, prev_gid, gid)
+            } else {
+                font.kern_advance(font_data, prev_gid, gid)
+            };
+            let sc_k = if use_fb { sc_fb } else { sc_p };
+            pen_x = pen_x + kern.to_float.[f32]() * sc_k;
+        }
+        let hm = if use_fb { fallback.hmetrics(fallback_data, gid) } else { font.hmetrics(font_data, gid) };
+        let sc_a = if use_fb { sc_fb } else { sc_p };
+        pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * sc_a;
         prev_gid = gid;
         has_prev = true;
+        prev_fb = use_fb;
     }
     return TextMetrics.{
         width: pen_x,
@@ -106,14 +247,30 @@ pub fn measure_line(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: 
 }
 
 /// Return the nearest UTF-8 byte index in `text` for a horizontal click/cursor offset `target_x`.
-pub fn hit_test_x(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f32, target_x: f32) -> usize {
+pub fn hit_test_x(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f32, target_x: f32) -> usize @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return hit_test_x_with_fallback(font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], text, px_size, target_x);
+}
+
+/// Fallback-aware horizontal hit-test returning the nearest UTF-8 byte index.
+pub fn hit_test_x_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    target_x: f32,
+) -> usize @noalloc {
     if target_x <= 0.0_f32 || text.len == 0_usize {
         return 0_usize;
     }
-    let sc = font.scale_for_px(px_size);
+    let sc_p = font.scale_for_px(px_size);
+    let sc_fb = if fallback.valid { fallback.scale_for_px(px_size) } else { sc_p };
     var pen_x: f32 = 0.0_f32;
     var prev_gid: u16 = 0_u16;
     var has_prev = false;
+    var prev_fb = false;
     var idx: usize = 0_usize;
     while idx < text.len {
         let start_b = idx;
@@ -122,12 +279,25 @@ pub fn hit_test_x(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f3
         if dec.cp == 10_u32 {
             return start_b;
         }
-        let gid = font.glyph_index(font_data, dec.cp);
-        if has_prev {
-            let kern = font.kern_advance(font_data, prev_gid, gid);
-            pen_x = pen_x + ttf.sign_i16_i32(kern).to_float.[f32]() * sc;
+        var gid = font.glyph_index(font_data, dec.cp);
+        var use_fb = false;
+        if gid == 0_u16 && dec.cp != 0_u32 && fallback.valid {
+            let fgid = fallback.glyph_index(fallback_data, dec.cp);
+            if fgid != 0_u16 {
+                gid = fgid;
+                use_fb = true;
+            }
         }
-        let hm = font.hmetrics(font_data, gid);
+        let sc = if use_fb { sc_fb } else { sc_p };
+        if has_prev && prev_fb == use_fb {
+            let kern = if use_fb {
+                fallback.kern_advance(fallback_data, prev_gid, gid)
+            } else {
+                font.kern_advance(font_data, prev_gid, gid)
+            };
+            pen_x = pen_x + kern.to_float.[f32]() * sc;
+        }
+        let hm = if use_fb { fallback.hmetrics(fallback_data, gid) } else { font.hmetrics(font_data, gid) };
         let adv = hm.advance_width.widen.[u32]().to_float.[f32]() * sc;
         let mid = pen_x + adv * 0.5_f32;
         if target_x < mid {
@@ -136,33 +306,145 @@ pub fn hit_test_x(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f3
         pen_x = pen_x + adv;
         prev_gid = gid;
         has_prev = true;
+        prev_fb = use_fb;
     }
     return text.len;
 }
 
 /// Compute horizontal cursor X position at `byte_offset` inside single-line `text`.
-pub fn cursor_x_for_byte(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f32, byte_offset: usize) -> f32 {
+pub fn cursor_x_for_byte(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f32, byte_offset: usize) -> f32 @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return cursor_x_for_byte_with_fallback(font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], text, px_size, byte_offset);
+}
+
+/// Fallback-aware horizontal cursor X position at `byte_offset`.
+pub fn cursor_x_for_byte_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    byte_offset: usize,
+) -> f32 @noalloc {
     let lim = if byte_offset > text.len { text.len } else { byte_offset };
-    let sc = font.scale_for_px(px_size);
+    let sc_p = font.scale_for_px(px_size);
+    let sc_fb = if fallback.valid { fallback.scale_for_px(px_size) } else { sc_p };
     var pen_x: f32 = 0.0_f32;
     var prev_gid: u16 = 0_u16;
     var has_prev = false;
+    var prev_fb = false;
     var idx: usize = 0_usize;
     while idx < lim {
         let dec = next_codepoint(text, idx);
         idx = dec.next_idx;
         if dec.cp == 10_u32 { break; }
-        let gid = font.glyph_index(font_data, dec.cp);
-        if has_prev {
-            let kern = font.kern_advance(font_data, prev_gid, gid);
-            pen_x = pen_x + ttf.sign_i16_i32(kern).to_float.[f32]() * sc;
+        var gid = font.glyph_index(font_data, dec.cp);
+        var use_fb = false;
+        if gid == 0_u16 && dec.cp != 0_u32 && fallback.valid {
+            let fgid = fallback.glyph_index(fallback_data, dec.cp);
+            if fgid != 0_u16 {
+                gid = fgid;
+                use_fb = true;
+            }
         }
-        let hm = font.hmetrics(font_data, gid);
+        let sc = if use_fb { sc_fb } else { sc_p };
+        if has_prev && prev_fb == use_fb {
+            let kern = if use_fb {
+                fallback.kern_advance(fallback_data, prev_gid, gid)
+            } else {
+                font.kern_advance(font_data, prev_gid, gid)
+            };
+            pen_x = pen_x + kern.to_float.[f32]() * sc;
+        }
+        let hm = if use_fb { fallback.hmetrics(fallback_data, gid) } else { font.hmetrics(font_data, gid) };
         pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * sc;
         prev_gid = gid;
         has_prev = true;
+        prev_fb = use_fb;
     }
     return pen_x;
+}
+
+/// Compute exact pixel horizontal highlight span `[x0, x1]` for `[start_byte, end_byte]` inside `text`.
+/// Normalizes reversed ranges (`start_byte > end_byte`) and clamps out-of-range offsets safely.
+pub fn selection_x_range(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    start_byte: usize,
+    end_byte: usize,
+) -> SelectionSpan @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return selection_x_range_with_fallback(
+        font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], text, px_size, start_byte, end_byte,
+    );
+}
+
+/// Fallback-aware single-pass horizontal selection highlight span `[x0, x1]`.
+pub fn selection_x_range_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    start_byte: usize,
+    end_byte: usize,
+) -> SelectionSpan @noalloc {
+    let lo_raw = if start_byte <= end_byte { start_byte } else { end_byte };
+    let hi_raw = if start_byte <= end_byte { end_byte } else { start_byte };
+    let c0 = if lo_raw > text.len { text.len } else { lo_raw };
+    let c1 = if hi_raw > text.len { text.len } else { hi_raw };
+    let sc_p = font.scale_for_px(px_size);
+    let sc_fb = if fallback.valid { fallback.scale_for_px(px_size) } else { sc_p };
+    var pen_x: f32 = 0.0_f32;
+    var x0: f32 = 0.0_f32;
+    var found_x0 = false;
+    var prev_gid: u16 = 0_u16;
+    var has_prev = false;
+    var prev_fb = false;
+    var idx: usize = 0_usize;
+    while idx < c1 {
+        if !found_x0 && idx >= c0 {
+            x0 = pen_x;
+            found_x0 = true;
+        }
+        let dec = next_codepoint(text, idx);
+        idx = dec.next_idx;
+        if dec.cp == 10_u32 {
+            break;
+        }
+        var gid = font.glyph_index(font_data, dec.cp);
+        var use_fb = false;
+        if gid == 0_u16 && dec.cp != 0_u32 && fallback.valid {
+            let fgid = fallback.glyph_index(fallback_data, dec.cp);
+            if fgid != 0_u16 {
+                gid = fgid;
+                use_fb = true;
+            }
+        }
+        let sc = if use_fb { sc_fb } else { sc_p };
+        if has_prev && prev_fb == use_fb {
+            let kern = if use_fb {
+                fallback.kern_advance(fallback_data, prev_gid, gid)
+            } else {
+                font.kern_advance(font_data, prev_gid, gid)
+            };
+            pen_x = pen_x + kern.to_float.[f32]() * sc;
+        }
+        let hm = if use_fb { fallback.hmetrics(fallback_data, gid) } else { font.hmetrics(font_data, gid) };
+        pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * sc;
+        prev_gid = gid;
+        has_prev = true;
+        prev_fb = use_fb;
+    }
+    if !found_x0 {
+        x0 = pen_x;
+    }
+    let x1 = if pen_x >= x0 { pen_x } else { x0 };
+    return SelectionSpan.{ x0: x0, x1: x1 };
 }
 
 /// Word-wrap `text` into `out_lines` given `max_width` (respects explicit `\n` breaks).
@@ -174,18 +456,35 @@ pub fn wrap_lines(
     px_size: f32,
     max_width: f32,
     out_lines: *mut [WrappedLine],
-) -> usize {
+) -> usize @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return wrap_lines_with_fallback(font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], text, px_size, max_width, out_lines);
+}
+
+/// Fallback-aware word wrapper writing line byte ranges into `out_lines`.
+pub fn wrap_lines_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    max_width: f32,
+    out_lines: *mut [WrappedLine],
+) -> usize @noalloc {
     if out_lines.len == 0_usize { return 0_usize; }
     if text.len == 0_usize {
         out_lines[0_usize] = WrappedLine.{ start_byte: 0_usize, end_byte: 0_usize, width: 0.0_f32 };
         return 1_usize;
     }
-    let sc = font.scale_for_px(px_size);
+    let sc_p = font.scale_for_px(px_size);
+    let sc_fb = if fallback.valid { fallback.scale_for_px(px_size) } else { sc_p };
     var n_lines: usize = 0_usize;
     var line_start: usize = 0_usize;
     var pen_x: f32 = 0.0_f32;
     var prev_gid: u16 = 0_u16;
     var has_prev = false;
+    var prev_fb = false;
     var last_space_end: usize = 0_usize;
     var last_space_next: usize = 0_usize;
     var width_at_space: f32 = 0.0_f32;
@@ -202,12 +501,32 @@ pub fn wrap_lines(
             line_start = idx;
             pen_x = 0.0_f32;
             has_prev = false;
+            prev_fb = false;
             has_space = false;
             continue;
         }
-        let gid = font.glyph_index(font_data, dec.cp);
-        let k_adv: f32 = if has_prev { ttf.sign_i16_i32(font.kern_advance(font_data, prev_gid, gid)).to_float.[f32]() * sc } else { 0.0_f32 };
-        let g_adv = font.hmetrics(font_data, gid).advance_width.widen.[u32]().to_float.[f32]() * sc;
+        var gid = font.glyph_index(font_data, dec.cp);
+        var use_fb = false;
+        if gid == 0_u16 && dec.cp != 0_u32 && fallback.valid {
+            let fgid = fallback.glyph_index(fallback_data, dec.cp);
+            if fgid != 0_u16 {
+                gid = fgid;
+                use_fb = true;
+            }
+        }
+        let sc = if use_fb { sc_fb } else { sc_p };
+        let k_adv: f32 = if has_prev && prev_fb == use_fb {
+            let k = if use_fb {
+                fallback.kern_advance(fallback_data, prev_gid, gid)
+            } else {
+                font.kern_advance(font_data, prev_gid, gid)
+            };
+            k.to_float.[f32]() * sc
+        } else {
+            0.0_f32
+        };
+        let hm = if use_fb { fallback.hmetrics(fallback_data, gid) } else { font.hmetrics(font_data, gid) };
+        let g_adv = hm.advance_width.widen.[u32]().to_float.[f32]() * sc;
         let next_x = pen_x + k_adv + g_adv;
 
         if max_width > 0.0_f32 && next_x > max_width && cur_b > line_start {
@@ -223,6 +542,7 @@ pub fn wrap_lines(
             }
             pen_x = 0.0_f32;
             has_prev = false;
+            prev_fb = false;
             has_space = false;
             continue;
         }
@@ -236,6 +556,7 @@ pub fn wrap_lines(
         pen_x = next_x;
         prev_gid = gid;
         has_prev = true;
+        prev_fb = use_fb;
         idx = dec.next_idx;
     }
 
@@ -246,20 +567,472 @@ pub fn wrap_lines(
     return n_lines;
 }
 
-/// Ensure `(font_id, gid, px_tenths)` is cached in `atlas_core` + `atlas_pixels` + `atlas_entries`,
-/// rasterizing on demand if missing.
-pub fn fetch_or_rasterize_glyph(
+// ============================================================================
+// Truncation & Smart Filename Middle-Elision (`01-design-system-and-theme §7.4`)
+// ============================================================================
+
+@inline
+fn byte_at(bytes: *[u8], idx: usize) -> u8 @noalloc {
+    if idx < bytes.len {
+        return bytes[idx];
+    }
+    return 0_u8;
+}
+
+/// Identify compound extensions (`.tar.*`, `.d.ts`, `.d.mts`, `.d.cts`) or single `.ext` (<= 12 bytes).
+/// Leading dots on dotfiles (e.g. `.gitignore` -> `name.len`, `.config.toml` -> index of `.toml`) are ignored.
+/// Returns the byte index of the extension's leading `.`, or `name.len` if none.
+pub fn extension_split_index(name: *[u8]) -> usize @noalloc {
+    if name.len <= 2_usize { return name.len; }
+    var last_dot: usize = name.len;
+    var prev_dot: usize = name.len;
+    var i: usize = name.len;
+    while i > 1_usize {
+        i = i - 1_usize;
+        if name[i] == 46_u8 { // '.'
+            if last_dot == name.len {
+                last_dot = i;
+            } else {
+                prev_dot = i;
+                break;
+            }
+        }
+    }
+    if last_dot == name.len || last_dot +% 1_usize >= name.len || (name.len - last_dot) > 12_usize {
+        return name.len;
+    }
+    // Check known compound extensions (`.tar.*`, `.d.ts`, `.d.mts`, `.d.cts`) when total suffix <= 12 bytes
+    if prev_dot < last_dot && (name.len - prev_dot) <= 12_usize {
+        let mid_len = last_dot - prev_dot;
+        if mid_len == 4_usize
+            && lower_ascii(byte_at(name, prev_dot +% 1_usize)) == 116_u8 // 't'
+            && lower_ascii(byte_at(name, prev_dot +% 2_usize)) == 97_u8  // 'a'
+            && lower_ascii(byte_at(name, prev_dot +% 3_usize)) == 114_u8 // 'r'
+        {
+            return prev_dot;
+        }
+        if mid_len == 2_usize && lower_ascii(byte_at(name, prev_dot +% 1_usize)) == 100_u8 { // 'd'
+            let tail_len = name.len - last_dot;
+            let is_d_ts = tail_len == 3_usize
+                && lower_ascii(byte_at(name, last_dot +% 1_usize)) == 116_u8 // 't'
+                && lower_ascii(byte_at(name, last_dot +% 2_usize)) == 115_u8; // 's'
+            let is_d_mcts = tail_len == 4_usize
+                && (lower_ascii(byte_at(name, last_dot +% 1_usize)) == 109_u8 || lower_ascii(byte_at(name, last_dot +% 1_usize)) == 99_u8) // 'm' or 'c'
+                && lower_ascii(byte_at(name, last_dot +% 2_usize)) == 116_u8 // 't'
+                && lower_ascii(byte_at(name, last_dot +% 3_usize)) == 115_u8; // 's'
+            if is_d_ts || is_d_mcts {
+                return prev_dot;
+            }
+        }
+    }
+    return last_dot;
+}
+
+fn copy_bytes(dst: *mut [u8], dst_off: usize, src: *[u8], src_start: usize, src_len: usize) @noalloc {
+    var i: usize = 0_usize;
+    while i < src_len {
+        let di = dst_off +% i;
+        let si = src_start +% i;
+        if di < dst.len && si < src.len {
+            dst[di] = src[si];
+        }
+        i = i +% 1_usize;
+    }
+}
+
+fn write_ellipsis(dst: *mut [u8], off: usize) @noalloc {
+    if off < dst.len { dst[off] = 0xE2_u8; }
+    let o1 = off +% 1_usize;
+    if o1 < dst.len { dst[o1] = 0x80_u8; }
+    let o2 = off +% 2_usize;
+    if o2 < dst.len { dst[o2] = 0xA6_u8; }
+}
+
+/// Truncate `text` from the right by appending UTF-8 `"…"` (`E2 80 A6`) at a valid UTF-8
+/// codepoint boundary whenever width exceeds `max_w` (or length exceeds `out_buf.len`).
+pub fn truncate_end(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    max_w: f32,
+    out_buf: *mut [u8],
+) -> TruncatedRun @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return truncate_end_with_fallback(
+        font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], text, px_size, max_w, out_buf,
+    );
+}
+
+/// Fallback-aware trailing ellipsis truncation returning exact `TruncatedRun` (`@noalloc`).
+pub fn truncate_end_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    max_w: f32,
+    out_buf: *mut [u8],
+) -> TruncatedRun @noalloc {
+    if text.len == 0_usize || out_buf.len == 0_usize || max_w <= 0.0_f32 {
+        return TruncatedRun.{ len: 0_usize, width: 0.0_f32, truncated: text.len > 0_usize };
+    }
+    let full_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, text, px_size).width;
+    if full_w <= max_w && text.len <= out_buf.len {
+        copy_bytes(out_buf, 0_usize, text, 0_usize, text.len);
+        return TruncatedRun.{ len: text.len, width: full_w, truncated: false };
+    }
+    if out_buf.len < 3_usize {
+        return TruncatedRun.{ len: 0_usize, width: 0.0_f32, truncated: true };
+    }
+    let ell: [3]u8 = [0xE2_u8, 0x80_u8, 0xA6_u8];
+    let ell_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, &ell, px_size).width;
+    if ell_w > max_w {
+        return TruncatedRun.{ len: 0_usize, width: 0.0_f32, truncated: true };
+    }
+
+    let sc_p = font.scale_for_px(px_size);
+    let sc_fb = if fallback.valid { fallback.scale_for_px(px_size) } else { sc_p };
+    var ell_gid = font.glyph_index(font_data, 0x2026_u32);
+    var ell_fb = false;
+    if ell_gid == 0_u16 && fallback.valid {
+        let fg = fallback.glyph_index(fallback_data, 0x2026_u32);
+        if fg != 0_u16 {
+            ell_gid = fg;
+            ell_fb = true;
+        }
+    }
+
+    let max_pre = out_buf.len - 3_usize;
+    var best_cut: usize = 0_usize;
+    var pen_x: f32 = 0.0_f32;
+    var prev_gid: u16 = 0_u16;
+    var has_prev = false;
+    var prev_fb = false;
+    var idx: usize = 0_usize;
+    while idx < text.len {
+        let dec = next_codepoint(text, idx);
+        if dec.cp == 10_u32 || dec.cp == 13_u32 { break; }
+        if dec.next_idx > max_pre { break; }
+        var gid = font.glyph_index(font_data, dec.cp);
+        var use_fb = false;
+        if gid == 0_u16 && dec.cp != 0_u32 && fallback.valid {
+            let fgid = fallback.glyph_index(fallback_data, dec.cp);
+            if fgid != 0_u16 {
+                gid = fgid;
+                use_fb = true;
+            }
+        }
+        let sc = if use_fb { sc_fb } else { sc_p };
+        if has_prev && prev_fb == use_fb {
+            let k = if use_fb {
+                fallback.kern_advance(fallback_data, prev_gid, gid)
+            } else {
+                font.kern_advance(font_data, prev_gid, gid)
+            };
+            pen_x = pen_x + k.to_float.[f32]() * sc;
+        }
+        let hm = if use_fb { fallback.hmetrics(fallback_data, gid) } else { font.hmetrics(font_data, gid) };
+        pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * sc;
+        var k_ell: f32 = 0.0_f32;
+        if use_fb == ell_fb {
+            let ke = if use_fb {
+                fallback.kern_advance(fallback_data, gid, ell_gid)
+            } else {
+                font.kern_advance(font_data, gid, ell_gid)
+            };
+            k_ell = ke.to_float.[f32]() * sc;
+        }
+        if pen_x + k_ell + ell_w <= max_w {
+            best_cut = dec.next_idx;
+            prev_gid = gid;
+            has_prev = true;
+            prev_fb = use_fb;
+            idx = dec.next_idx;
+        } else {
+            break;
+        }
+    }
+
+    copy_bytes(out_buf, 0_usize, text, 0_usize, best_cut);
+    write_ellipsis(out_buf, best_cut);
+    var out_len = best_cut +% 3_usize;
+    var final_w = ell_w;
+    loop {
+        let cl = if out_len <= out_buf.len { out_len } else { out_buf.len };
+        let cur = out_buf[0_usize..cl];
+        final_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, cur, px_size).width;
+        if final_w <= max_w || best_cut == 0_usize {
+            break;
+        }
+        best_cut = prev_utf8_boundary(text, best_cut);
+        write_ellipsis(out_buf, best_cut);
+        out_len = best_cut +% 3_usize;
+    }
+    return TruncatedRun.{ len: out_len, width: final_w, truncated: true };
+}
+
+/// Elide `text` from the right by appending UTF-8 `"…"` (`E2 80 A6`) at a clean UTF-8
+/// codepoint boundary so the output width is `<= max_w`. Returns bytes written into `out_buf`.
+pub fn elide_trailing(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    max_w: f32,
+    out_buf: *mut [u8],
+) -> usize @noalloc {
+    return truncate_end(font, font_data, text, px_size, max_w, out_buf).len;
+}
+
+/// Fallback-aware trailing ellipsis elision guaranteeing UTF-8 safety and `width <= max_w`.
+pub fn elide_trailing_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    text: *[u8],
+    px_size: f32,
+    max_w: f32,
+    out_buf: *mut [u8],
+) -> usize @noalloc {
+    return truncate_end_with_fallback(font, font_data, fallback, fallback_data, text, px_size, max_w, out_buf).len;
+}
+
+/// Smart middle-elision for filenames returning `TruncatedRun` (`@noalloc`).
+pub fn truncate_middle_ext(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    name: *[u8],
+    px_size: f32,
+    max_w: f32,
+    out_buf: *mut [u8],
+) -> TruncatedRun @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return truncate_middle_ext_with_fallback(
+        font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], name, px_size, max_w, out_buf,
+    );
+}
+
+/// Fallback-aware smart middle-elision for filenames returning `TruncatedRun` (`@noalloc`).
+pub fn truncate_middle_ext_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    name: *[u8],
+    px_size: f32,
+    max_w: f32,
+    out_buf: *mut [u8],
+) -> TruncatedRun @noalloc {
+    if name.len == 0_usize || out_buf.len == 0_usize || max_w <= 0.0_f32 {
+        return TruncatedRun.{ len: 0_usize, width: 0.0_f32, truncated: name.len > 0_usize };
+    }
+    let full_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, name, px_size).width;
+    if full_w <= max_w && name.len <= out_buf.len {
+        copy_bytes(out_buf, 0_usize, name, 0_usize, name.len);
+        return TruncatedRun.{ len: name.len, width: full_w, truncated: false };
+    }
+    let n = elide_middle_filename_with_fallback(font, font_data, fallback, fallback_data, name, px_size, max_w, out_buf);
+    let cl = if n <= out_buf.len { n } else { out_buf.len };
+    let final_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, out_buf[0_usize..cl], px_size).width;
+    return TruncatedRun.{ len: n, width: final_w, truncated: true };
+}
+
+/// Smart middle-elision for filenames: preserves stem prefix + UTF-8 `"…"` + trailing
+/// stem context + full extension (up to 12 bytes, including compound `.tar.*`/`.d.ts`).
+/// Guaranteed UTF-8 codepoint-boundary safe and output width `<= max_w`.
+pub fn elide_middle_filename(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    name: *[u8],
+    px_size: f32,
+    max_w: f32,
+    out_buf: *mut [u8],
+) -> usize @noalloc {
+    let empty_fb = ttf.TtfFont.empty();
+    return elide_middle_filename_with_fallback(
+        font, font_data, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], name, px_size, max_w, out_buf,
+    );
+}
+
+/// Fallback-aware smart filename middle-elision guaranteeing UTF-8 safety and `width <= max_w`.
+pub fn elide_middle_filename_with_fallback(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    name: *[u8],
+    px_size: f32,
+    max_w: f32,
+    out_buf: *mut [u8],
+) -> usize @noalloc {
+    if name.len == 0_usize || out_buf.len == 0_usize || max_w <= 0.0_f32 {
+        return 0_usize;
+    }
+    let full_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, name, px_size).width;
+    if full_w <= max_w && name.len <= out_buf.len {
+        copy_bytes(out_buf, 0_usize, name, 0_usize, name.len);
+        return name.len;
+    }
+    if out_buf.len < 3_usize {
+        return 0_usize;
+    }
+
+    let ell: [3]u8 = [0xE2_u8, 0x80_u8, 0xA6_u8];
+    let ell_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, &ell, px_size).width;
+    if ell_w > max_w {
+        return 0_usize;
+    }
+
+    let split_raw = extension_split_index(name);
+    let split = if split_raw <= name.len { split_raw } else { name.len };
+    let ext = name[split..name.len];
+    let ext_w = if ext.len > 0_usize {
+        measure_line_with_fallback(font, font_data, fallback, fallback_data, ext, px_size).width
+    } else {
+        0.0_f32
+    };
+
+    // If even "…" + extension doesn't fit, fall back cleanly to trailing elision.
+    if ext.len +% 3_usize > out_buf.len || ell_w + ext_w > max_w {
+        return elide_trailing_with_fallback(font, font_data, fallback, fallback_data, name, px_size, max_w, out_buf);
+    }
+
+    let rem_w = max_w - ell_w - ext_w;
+    let tail_budget_w = rem_w * 0.40_f32;
+    let tail_max_cps: usize = if ext.len > 0_usize { 4_usize } else { 64_usize };
+
+    // Preserve up to 4 trailing stem codepoints (or 40% suffix budget when extensionless),
+    // always leaving at least 1 codepoint for the stem prefix when available.
+    var tail_start = split;
+    var tail_cps: usize = 0_usize;
+    while tail_start > 0_usize && tail_cps < tail_max_cps {
+        let cand = prev_utf8_boundary(name, tail_start);
+        if cand == 0_usize || cand >= name.len {
+            break;
+        }
+        let cand_suf_len = name.len - cand;
+        if cand_suf_len +% 3_usize > out_buf.len {
+            break;
+        }
+        let cand_suf = name[cand..name.len];
+        let cand_suf_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, cand_suf, px_size).width;
+        let cand_tail_w = cand_suf_w - ext_w;
+        if cand_tail_w <= tail_budget_w && ell_w + cand_suf_w <= max_w {
+            tail_start = cand;
+            tail_cps = tail_cps +% 1_usize;
+        } else {
+            break;
+        }
+    }
+
+    let suffix = name[tail_start..name.len];
+    let suffix_len = suffix.len;
+    let suffix_w = measure_line_with_fallback(font, font_data, fallback, fallback_data, suffix, px_size).width;
+    let max_pre_bytes = if out_buf.len > suffix_len +% 3_usize { out_buf.len - suffix_len - 3_usize } else { 0_usize };
+    let pre_budget_w = if max_w > ell_w + suffix_w { max_w - ell_w - suffix_w } else { 0.0_f32 };
+
+    // Fill stem prefix greedily within remaining width & byte budgets (strictly < tail_start).
+    let sc_p = font.scale_for_px(px_size);
+    let sc_fb = if fallback.valid { fallback.scale_for_px(px_size) } else { sc_p };
+    var best_pre_end: usize = 0_usize;
+    var pen_x: f32 = 0.0_f32;
+    var prev_gid: u16 = 0_u16;
+    var has_prev = false;
+    var prev_fb = false;
+    var idx: usize = 0_usize;
+    while idx < tail_start {
+        let dec = next_codepoint(name, idx);
+        if dec.cp == 10_u32 || dec.cp == 13_u32 { break; }
+        if dec.next_idx >= tail_start || dec.next_idx > max_pre_bytes { break; }
+        var gid = font.glyph_index(font_data, dec.cp);
+        var use_fb = false;
+        if gid == 0_u16 && dec.cp != 0_u32 && fallback.valid {
+            let fgid = fallback.glyph_index(fallback_data, dec.cp);
+            if fgid != 0_u16 {
+                gid = fgid;
+                use_fb = true;
+            }
+        }
+        let sc = if use_fb { sc_fb } else { sc_p };
+        if has_prev && prev_fb == use_fb {
+            let k = if use_fb {
+                fallback.kern_advance(fallback_data, prev_gid, gid)
+            } else {
+                font.kern_advance(font_data, prev_gid, gid)
+            };
+            pen_x = pen_x + k.to_float.[f32]() * sc;
+        }
+        let hm = if use_fb { fallback.hmetrics(fallback_data, gid) } else { font.hmetrics(font_data, gid) };
+        pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * sc;
+        if pen_x <= pre_budget_w {
+            best_pre_end = dec.next_idx;
+            prev_gid = gid;
+            has_prev = true;
+            prev_fb = use_fb;
+            idx = dec.next_idx;
+        } else {
+            break;
+        }
+    }
+
+    // Assemble prefix + "…" + suffix and enforce exact `width <= max_w` under kerning.
+    let init_rem = name.len -| tail_start;
+    copy_bytes(out_buf, 0_usize, name, 0_usize, best_pre_end);
+    write_ellipsis(out_buf, best_pre_end);
+    copy_bytes(out_buf, best_pre_end +% 3_usize, name, tail_start, init_rem);
+    var out_len = best_pre_end +% 3_usize +% init_rem;
+
+    loop {
+        let cl = if out_len <= out_buf.len { out_len } else { out_buf.len };
+        let cur = out_buf[0_usize..cl];
+        if measure_line_with_fallback(font, font_data, fallback, fallback_data, cur, px_size).width <= max_w {
+            return out_len;
+        }
+        if best_pre_end > 0_usize {
+            best_pre_end = prev_utf8_boundary(name, best_pre_end);
+            let rem = name.len -| tail_start;
+            write_ellipsis(out_buf, best_pre_end);
+            copy_bytes(out_buf, best_pre_end +% 3_usize, name, tail_start, rem);
+            out_len = best_pre_end +% 3_usize +% rem;
+        } else if tail_start < split {
+            let dec = next_codepoint(name, tail_start);
+            if dec.next_idx <= tail_start { break; }
+            tail_start = if dec.next_idx > split { split } else { dec.next_idx };
+            let rem = name.len -| tail_start;
+            write_ellipsis(out_buf, 0_usize);
+            copy_bytes(out_buf, 3_usize, name, tail_start, rem);
+            out_len = 3_usize +% rem;
+        } else {
+            return elide_trailing_with_fallback(font, font_data, fallback, fallback_data, name, px_size, max_w, out_buf);
+        }
+    }
+    return out_len;
+}
+
+// ============================================================================
+// Atlas Glyph Fetch & Scene Sprite Emission
+// ============================================================================
+
+/// Ensure `(font_id, gid, px_tenths, subpx_phase, gamma_mode)` is cached in the atlas,
+/// rasterizing on demand with exact quarter-pixel X shift and gamma LUT.
+pub fn fetch_or_rasterize_glyph_subpx(
     font: *ttf.TtfFont,
     font_data: *[u8],
     font_id: u16,
     gid: u16,
     px_size: f32,
+    subpx_phase: u8,
     atlas_core: *mut atlas.GlyphAtlasCore,
     atlas_pixels: *mut [u8],
     atlas_entries: *mut [atlas.GlyphEntry],
 ) -> atlas.GlyphEntry {
     let px_t = quantize_px_tenths(px_size);
-    let key = atlas.pack_glyph_key(font_id, gid, px_t);
+    let ph = subpx_phase & 3_u8;
+    let gmode = atlas_core.gamma_mode;
+    let key = atlas.pack_glyph_key_ex(font_id, gid, px_t, ph, gmode);
     if let hit = atlas_core.get(atlas_entries, key) {
         return hit;
     }
@@ -267,9 +1040,10 @@ pub fn fetch_or_rasterize_glyph(
     let sc = font.scale_for_px(qpx);
     let hm = font.hmetrics(font_data, gid);
     let adv = hm.advance_width.widen.[u32]().to_float.[f32]() * sc;
+    let subpx_x = ph.widen.[u32]().to_float.[f32]() * 0.25_f32;
 
     var scratch: [16384]u8 = [0_u8; 16384];
-    let rr = raster.rasterize_glyph(font, font_data, gid, qpx, &mut scratch);
+    let rr = raster.rasterize_glyph_ex(font, font_data, gid, qpx, subpx_x, gmode, &mut scratch);
     if !rr.ok {
         return atlas.GlyphEntry.empty();
     }
@@ -283,6 +1057,23 @@ pub fn fetch_or_rasterize_glyph(
         rr.bearing_y,
         adv,
         &scratch,
+    );
+}
+
+/// Ensure `(font_id, gid, px_tenths)` is cached in `atlas_core` + `atlas_pixels` + `atlas_entries`,
+/// rasterizing on demand if missing (honors `atlas_core.gamma_mode`, phase 0).
+pub fn fetch_or_rasterize_glyph(
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    font_id: u16,
+    gid: u16,
+    px_size: f32,
+    atlas_core: *mut atlas.GlyphAtlasCore,
+    atlas_pixels: *mut [u8],
+    atlas_entries: *mut [atlas.GlyphEntry],
+) -> atlas.GlyphEntry {
+    return fetch_or_rasterize_glyph_subpx(
+        font, font_data, font_id, gid, px_size, 0_u8, atlas_core, atlas_pixels, atlas_entries,
     );
 }
 
@@ -304,35 +1095,165 @@ pub fn push_line_to_scene(
     px_size: f32,
     col_rgba: color.Rgba,
 ) -> f32 ! OutOfMemory {
+    let empty_fb = ttf.TtfFont.empty();
+    return try push_line_to_scene_scaled_ex(
+        alloc, sc, font, font_data, font_id, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], font_id,
+        atlas_core, atlas_pixels, atlas_entries, text, x, y, px_size, 1.0_f32, false, col_rgba,
+    );
+}
+
+/// Shape single-line UTF-8 text with OpenType `'tnum'` tabular numerals enabled.
+pub fn shape_text_tnum(
+    alloc: *mut AllocCap,
+    sc: *mut scene.Scene,
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    font_id: u16,
+    atlas_core: *mut atlas.GlyphAtlasCore,
+    atlas_pixels: *mut [u8],
+    atlas_entries: *mut [atlas.GlyphEntry],
+    text: *[u8],
+    x: f32,
+    y: f32,
+    px_size: f32,
+    col_rgba: color.Rgba,
+) -> f32 ! OutOfMemory {
+    let empty_fb = ttf.TtfFont.empty();
+    return try push_line_to_scene_scaled_ex(
+        alloc, sc, font, font_data, font_id, &empty_fb, EMPTY_BYTES_DATA[0_usize..0_usize], font_id,
+        atlas_core, atlas_pixels, atlas_entries, text, x, y, px_size, 1.0_f32, true, col_rgba,
+    );
+}
+
+/// HiDPI & fallback-aware single-line shaper accepting logical `(x, y, px_size)` and emitting
+/// physical-pixel `MonoSprite` bounds (`px_size * scale_factor`) into `Scene` with 4-phase
+/// horizontal subpixel rasterization and active atlas gamma LUT. Returns logical horizontal advance.
+pub fn push_line_to_scene_scaled(
+    alloc: *mut AllocCap,
+    sc: *mut scene.Scene,
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    font_id: u16,
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    fallback_id: u16,
+    atlas_core: *mut atlas.GlyphAtlasCore,
+    atlas_pixels: *mut [u8],
+    atlas_entries: *mut [atlas.GlyphEntry],
+    text: *[u8],
+    x: f32,
+    y: f32,
+    px_size: f32,
+    scale_factor: f32,
+    col_rgba: color.Rgba,
+) -> f32 ! OutOfMemory {
+    return try push_line_to_scene_scaled_ex(
+        alloc, sc, font, font_data, font_id, fallback, fallback_data, fallback_id,
+        atlas_core, atlas_pixels, atlas_entries, text, x, y, px_size, scale_factor, false, col_rgba,
+    );
+}
+
+/// HiDPI, fallback & `'tnum'`-aware single-line shaper emitting physical-pixel `MonoSprite` instances.
+pub fn push_line_to_scene_scaled_ex(
+    alloc: *mut AllocCap,
+    sc: *mut scene.Scene,
+    font: *ttf.TtfFont,
+    font_data: *[u8],
+    font_id: u16,
+    fallback: *ttf.TtfFont,
+    fallback_data: *[u8],
+    fallback_id: u16,
+    atlas_core: *mut atlas.GlyphAtlasCore,
+    atlas_pixels: *mut [u8],
+    atlas_entries: *mut [atlas.GlyphEntry],
+    text: *[u8],
+    x: f32,
+    y: f32,
+    px_size: f32,
+    scale_factor: f32,
+    tabular_nums: bool,
+    col_rgba: color.Rgba,
+) -> f32 ! OutOfMemory {
+    let sf = if scale_factor > 0.25_f32 { scale_factor } else { 1.0_f32 };
+    let phys_px = px_size * sf;
     let lm = font.line_metrics(px_size);
-    let scale = font.scale_for_px(px_size);
-    let baseline_y = y + lm.ascent;
+    let scale_p = font.scale_for_px(px_size);
+    let scale_fb = if fallback.valid { fallback.scale_for_px(px_size) } else { scale_p };
+    let baseline_phys = math_vec.round_f32((y + lm.ascent) * sf);
     var pen_x = x;
     var prev_gid: u16 = 0_u16;
     var has_prev = false;
+    var prev_fb = false;
     var idx: usize = 0_usize;
 
     while idx < text.len {
         let dec = next_codepoint(text, idx);
         idx = dec.next_idx;
         if dec.cp == 10_u32 || dec.cp == 13_u32 { break; }
-        let gid = font.glyph_index(font_data, dec.cp);
-        if has_prev {
-            let kern = font.kern_advance(font_data, prev_gid, gid);
-            pen_x = pen_x + ttf.sign_i16_i32(kern).to_float.[f32]() * scale;
+        var gid = font.glyph_index(font_data, dec.cp);
+        var use_fb = false;
+        if gid == 0_u16 && dec.cp != 0_u32 && fallback.valid {
+            let fgid = fallback.glyph_index(fallback_data, dec.cp);
+            if fgid != 0_u16 {
+                gid = fgid;
+                use_fb = true;
+            }
         }
-        let ent = fetch_or_rasterize_glyph(font, font_data, font_id, gid, px_size, atlas_core, atlas_pixels, atlas_entries);
+        if tabular_nums {
+            gid = if use_fb {
+                fallback.subst_tnum(fallback_data, gid)
+            } else {
+                font.subst_tnum(font_data, gid)
+            };
+        }
+        let act_scale = if use_fb { scale_fb } else { scale_p };
+        if has_prev && prev_fb == use_fb {
+            let kern = if use_fb {
+                fallback.kern_advance(fallback_data, prev_gid, gid)
+            } else {
+                font.kern_advance(font_data, prev_gid, gid)
+            };
+            pen_x = pen_x + kern.to_float.[f32]() * act_scale;
+        }
+
+        let phys_x = pen_x * sf;
+        var base_ix: i32 = 0_i32;
+        var subpx_phase: u8 = 0_u8;
+        if phys_px <= 28.0_f32 {
+            let q4 = floor_i32_shaper(phys_x * 4.0_f32 + 0.5_f32);
+            let ph = q4 & 3_i32;
+            base_ix = (q4 -% ph) / 4_i32;
+            subpx_phase = ph.trunc.[u8]();
+        } else {
+            base_ix = floor_i32_shaper(phys_x + 0.5_f32);
+            subpx_phase = 0_u8;
+        }
+
+        let ent = if use_fb {
+            fetch_or_rasterize_glyph_subpx(
+                fallback, fallback_data, fallback_id, gid, phys_px, subpx_phase,
+                atlas_core, atlas_pixels, atlas_entries,
+            )
+        } else {
+            fetch_or_rasterize_glyph_subpx(
+                font, font_data, font_id, gid, phys_px, subpx_phase,
+                atlas_core, atlas_pixels, atlas_entries,
+            )
+        };
+
         if ent.width > 0_u16 && ent.height > 0_u16 {
-            let gx = pen_x + ttf.sign_i16_i32(ent.bearing_x).to_float.[f32]();
-            let gy = baseline_y - ttf.sign_i16_i32(ent.bearing_y).to_float.[f32]();
+            let gx = (base_ix +% ttf.sign_i16_i32(ent.bearing_x)).to_float.[f32]();
+            let gy = baseline_phys - ttf.sign_i16_i32(ent.bearing_y).to_float.[f32]();
             let gw = ent.width.widen.[u32]().to_float.[f32]();
             let gh = ent.height.widen.[u32]().to_float.[f32]();
             let uv = ent.uv_bounds(atlas_core.width, atlas_core.height);
             try sc.push_mono_sprite(alloc, math_vec.Bounds.from_xywh(gx, gy, gw, gh), uv, col_rgba);
         }
-        pen_x = pen_x + ent.advance;
+        let hm = if use_fb { fallback.hmetrics(fallback_data, gid) } else { font.hmetrics(font_data, gid) };
+        pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * act_scale;
         prev_gid = gid;
         has_prev = true;
+        prev_fb = use_fb;
     }
     return pen_x - x;
 }
@@ -358,7 +1279,7 @@ pub fn push_line_to_slice(
 ) -> f32 {
     let lm = font.line_metrics(px_size);
     let scale = font.scale_for_px(px_size);
-    let baseline_y = y + lm.ascent;
+    let baseline_y = math_vec.round_f32(y + lm.ascent);
     let col4 = col_rgba.to_f32x4();
     var pen_x = x;
     var prev_gid: u16 = 0_u16;
@@ -372,14 +1293,27 @@ pub fn push_line_to_slice(
         let gid = font.glyph_index(font_data, dec.cp);
         if has_prev {
             let kern = font.kern_advance(font_data, prev_gid, gid);
-            pen_x = pen_x + kern.widen.[i32]().to_float.[f32]() * scale;
+            pen_x = pen_x + kern.to_float.[f32]() * scale;
         }
-        let ent = fetch_or_rasterize_glyph(font, font_data, font_id, gid, px_size, atlas_core, atlas_pixels, atlas_entries);
+        var base_ix: i32 = 0_i32;
+        var subpx_phase: u8 = 0_u8;
+        if px_size <= 28.0_f32 {
+            let q4 = floor_i32_shaper(pen_x * 4.0_f32 + 0.5_f32);
+            let ph = q4 & 3_i32;
+            base_ix = (q4 -% ph) / 4_i32;
+            subpx_phase = ph.trunc.[u8]();
+        } else {
+            base_ix = floor_i32_shaper(pen_x + 0.5_f32);
+            subpx_phase = 0_u8;
+        }
+        let ent = fetch_or_rasterize_glyph_subpx(
+            font, font_data, font_id, gid, px_size, subpx_phase, atlas_core, atlas_pixels, atlas_entries,
+        );
         if ent.width > 0_u16 && ent.height > 0_u16 {
             let sidx = sprite_count.*;
             if sidx < out_sprites.len {
-                let gx = pen_x + ent.bearing_x.widen.[i32]().to_float.[f32]();
-                let gy = baseline_y - ent.bearing_y.widen.[i32]().to_float.[f32]();
+                let gx = (base_ix +% ttf.sign_i16_i32(ent.bearing_x)).to_float.[f32]();
+                let gy = baseline_y - ttf.sign_i16_i32(ent.bearing_y).to_float.[f32]();
                 let gw = ent.width.widen.[u32]().to_float.[f32]();
                 let gh = ent.height.widen.[u32]().to_float.[f32]();
                 let ord = next_order.*;
@@ -397,7 +1331,8 @@ pub fn push_line_to_slice(
                 sprite_count.* = sidx +% 1_usize;
             }
         }
-        pen_x = pen_x + ent.advance;
+        let hm = font.hmetrics(font_data, gid);
+        pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * scale;
         prev_gid = gid;
         has_prev = true;
     }

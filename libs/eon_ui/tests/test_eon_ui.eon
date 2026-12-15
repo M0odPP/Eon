@@ -1,0 +1,876 @@
+module eon_ui_tests.main;
+
+import core.math;
+import core.math_vec;
+import std.rt;
+import eon_win.events;
+import eon_ui.input;
+import eon_ui.keymap;
+import eon_ui.lib as ui_lib;
+import eon_ui.components.scroll_bar;
+import eon_ui.components.split_divider;
+import eon_ui.components.popover_anchor;
+import eon_ui.components.modal_backdrop;
+
+fn fail(msg: *str) -> i32 {
+    rt.eprint_str("FAIL [eon_ui]: ");
+    rt.eprint_str(msg);
+    rt.eprint_nl();
+    return 1_i32;
+}
+
+@inline
+fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    return math.abs_f32(a - b) <= eps;
+}
+
+@inline
+fn is_finite_f32(x: f32) -> bool {
+    return (x.bitcast.[u32]() & 0x7F800000_u32) != 0x7F800000_u32;
+}
+
+fn bytes_eq(a: *[u8], b: *[u8]) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+// ============================================================================
+// 1. Generic TypedKeymap[A], Barrier Halting, Physical Key Fallback & ActionSink[A]
+// ============================================================================
+
+pub union TestAction {
+    Quit,
+    Copy,
+    Paste,
+    DeleteItem,
+    SelectRow: struct { idx: u32; },
+    CloseModal,
+    ConfirmModal,
+}
+
+struct DispatchAccum {
+    pub count: u32;
+    pub last_row: u32;
+    pub copies: u32;
+    pub closes: u32;
+}
+
+fn handle_test_action(acc: *mut DispatchAccum, act: TestAction) {
+    acc.count = acc.count +% 1_u32;
+    match act {
+        .Copy => { acc.copies = acc.copies +% 1_u32; }
+        .CloseModal => { acc.closes = acc.closes +% 1_u32; }
+        .SelectRow(r) => { acc.last_row = r.idx; }
+        _ => {}
+    }
+}
+
+fn test_typed_keymap_and_barriers() -> bool {
+    let CTX_PANE: u16 = 1_u16;
+    let CTX_LIST: u16 = 2_u16;
+    let CTX_MODAL: u16 = 3_u16;
+    let CTX_MODAL_INPUT: u16 = 4_u16;
+    let CTX_CYCLE_A: u16 = 10_u16;
+    let CTX_CYCLE_B: u16 = 11_u16;
+
+    var km = keymap.TypedKeymap.[TestAction].new();
+    km.set_context_parent(CTX_PANE, keymap.CTX_GLOBAL, false);
+    km.set_context_parent(CTX_LIST, CTX_PANE, false);
+    km.set_context_parent(CTX_MODAL, CTX_PANE, true); // Barrier!
+    km.set_context_parent(CTX_MODAL_INPUT, CTX_MODAL, false);
+    km.set_context_parent(CTX_CYCLE_A, CTX_CYCLE_B, false);
+    km.set_context_parent(CTX_CYCLE_B, CTX_CYCLE_A, false);
+
+    let all_mods = events.MOD_SHIFT | events.MOD_CTRL | events.MOD_ALT | events.MOD_META;
+    if !km.bind_in_context(keymap.CTX_GLOBAL, .Q, events.MOD_CTRL, all_mods, .Quit) { return false; }
+    if !km.bind_in_context(CTX_PANE, .C, events.MOD_CTRL, all_mods, .Copy) { return false; }
+    if !km.bind_in_context(CTX_PANE, .Delete, 0_u8, all_mods, .DeleteItem) { return false; }
+    if !km.bind_in_context(CTX_LIST, .Enter, 0_u8, all_mods, .SelectRow(.{ idx: 7_u32 })) { return false; }
+    if !km.bind_in_context(CTX_MODAL, .Escape, 0_u8, all_mods, .CloseModal) { return false; }
+    if !km.bind_in_context(CTX_MODAL_INPUT, .Enter, 0_u8, all_mods, .ConfirmModal) { return false; }
+
+    // Collision detection
+    if !km.has_collision(CTX_PANE, .C, events.MOD_CTRL) { return false; }
+    if km.has_collision(CTX_PANE, .C, events.MOD_CTRL | events.MOD_SHIFT) { return false; }
+    if km.has_collision(CTX_LIST, .C, events.MOD_CTRL) { return false; }
+    if km.bind_checked(keymap.TypedBinding.[TestAction].in_context(.C, events.MOD_CTRL, all_mods, CTX_PANE, .Paste)) {
+        return false;
+    }
+
+    // Hierarchical inheritance: CTX_LIST -> CTX_PANE -> CTX_GLOBAL
+    let ctrl = events.Modifiers.from_bits(events.MOD_CTRL);
+    let none = events.Modifiers.none();
+    let act_list_enter = km.dispatch_key(.Enter, .Enter, none, CTX_LIST) orelse return false;
+    match act_list_enter {
+        .SelectRow(r) => { if r.idx != 7_u32 { return false; } }
+        _ => { return false; }
+    }
+    let act_list_copy = km.dispatch_key(.C, .C, ctrl, CTX_LIST) orelse return false;
+    match act_list_copy {
+        .Copy => {}
+        _ => { return false; }
+    }
+    let act_list_quit = km.dispatch_key(.Q, .Q, ctrl, CTX_LIST) orelse return false;
+    match act_list_quit {
+        .Quit => {}
+        _ => { return false; }
+    }
+
+    // Layout-independent physical_key fallback (e.g. Cyrillic layout where logical key is Unknown)
+    let act_phys_copy = km.dispatch_key(.Unknown, .C, ctrl, CTX_LIST) orelse return false;
+    match act_phys_copy {
+        .Copy => {}
+        _ => { return false; }
+    }
+    let ke_cyr = events.KeyEvent.make(.Unknown, .Q, 16_u32, false, ctrl, 10_u32, false);
+    let act_ev_quit = km.dispatch_event(ke_cyr, CTX_LIST) orelse return false;
+    match act_ev_quit {
+        .Quit => {}
+        _ => { return false; }
+    }
+
+    // Barrier halting on CTX_MODAL: own binding Escape works, but Ctrl+C / Delete / Ctrl+Q MUST NOT leak!
+    let act_modal_esc = km.dispatch_key(.Escape, .Escape, none, CTX_MODAL) orelse return false;
+    match act_modal_esc {
+        .CloseModal => {}
+        _ => { return false; }
+    }
+    if let _ = km.dispatch_key(.C, .C, ctrl, CTX_MODAL) { return false; }
+    if let _ = km.dispatch_key(.Unknown, .C, ctrl, CTX_MODAL) { return false; }
+    if let _ = km.dispatch_key(.Delete, .Delete, none, CTX_MODAL) { return false; }
+    if let _ = km.dispatch_key(.Q, .Q, ctrl, CTX_MODAL) { return false; }
+
+    // Child of barrier: CTX_MODAL_INPUT -> CTX_MODAL (finds Escape), then HALTS before CTX_PANE!
+    let act_mi_enter = km.dispatch_key(.Enter, .Enter, none, CTX_MODAL_INPUT) orelse return false;
+    match act_mi_enter {
+        .ConfirmModal => {}
+        _ => { return false; }
+    }
+    let act_mi_esc = km.dispatch_key(.Escape, .Escape, none, CTX_MODAL_INPUT) orelse return false;
+    match act_mi_esc {
+        .CloseModal => {}
+        _ => { return false; }
+    }
+    if let _ = km.dispatch_key(.Delete, .Delete, none, CTX_MODAL_INPUT) { return false; }
+
+    // Cycle safety: must terminate cleanly returning null
+    if let _ = km.dispatch_key(.Q, .Q, ctrl, CTX_CYCLE_A) { return false; }
+
+    // Also exercise bind_key, bind_primary, bind_shift and TypedBinding.simple / with_mods
+    if !km.bind_key(.Menu, .ConfirmModal) { return false; }
+    if !km.bind_primary(.V, .Paste) { return false; }
+    if !km.bind_shift(.Delete, .DeleteItem) { return false; }
+    let tb_s = keymap.TypedBinding.[TestAction].simple(.F1, .Copy);
+    let tb_m = keymap.TypedBinding.[TestAction].with_mods(.F2, events.MOD_ALT, all_mods, .Paste);
+    if !km.bind(tb_s) || !km.bind(tb_m) { return false; }
+    let act_menu = km.dispatch_key(.Menu, .Menu, none, keymap.CTX_GLOBAL) orelse return false;
+    match act_menu {
+        .ConfirmModal => {}
+        _ => { return false; }
+    }
+    let act_paste = km.dispatch_key(.V, .V, ctrl, keymap.CTX_GLOBAL) orelse return false;
+    match act_paste {
+        .Paste => {}
+        _ => { return false; }
+    }
+
+    // Legacy untyped Keymap still works cleanly
+    var legacy = keymap.Keymap.new();
+    if !legacy.bind_key(.Menu, 42_u32) { return false; }
+    if legacy.dispatch_key(.Menu, none, keymap.CTX_GLOBAL) != 42_u32 { return false; }
+
+    return true;
+}
+
+fn test_action_sink_fifo() -> bool {
+    var sink = keymap.ActionSink.[TestAction].new();
+    if !sink.is_empty() || sink.len() != 0_usize { return false; }
+
+    // Fill all 64 slots
+    var i: u32 = 0_u32;
+    while i < 64_u32 {
+        if !sink.push(.SelectRow(.{ idx: i })) { return false; }
+        i = i +% 1_u32;
+    }
+    if !sink.is_full() || sink.len() != 64_usize { return false; }
+    // 65th push drops cleanly without overwriting or panicking
+    if sink.push(.Quit) { return false; }
+    if sink.dropped != 1_u32 { return false; }
+
+    // Pop first 10 and verify FIFO order 0..9
+    var k: u32 = 0_u32;
+    while k < 10_u32 {
+        let a = sink.pop() orelse return false;
+        match a {
+            .SelectRow(r) => { if r.idx != k { return false; } }
+            _ => { return false; }
+        }
+        k = k +% 1_u32;
+    }
+    if sink.len() != 54_usize { return false; }
+
+    // Push wrap-around entries and drain via typed dispatch_actions
+    if !sink.push(.Copy) { return false; }
+    if !sink.push(.CloseModal) { return false; }
+    var acc = DispatchAccum.{ count: 0_u32, last_row: 0_u32, copies: 0_u32, closes: 0_u32 };
+    let n = keymap.dispatch_actions.[DispatchAccum, TestAction](&mut acc, &mut sink, handle_test_action);
+    if n != 56_usize || acc.count != 56_u32 || acc.copies != 1_u32 || acc.closes != 1_u32 || acc.last_row != 63_u32 {
+        return false;
+    }
+    return sink.is_empty();
+}
+
+// ============================================================================
+// 2. UiHost Idle-Zero Blocking Verification & Popup Event Forwarding
+// ============================================================================
+
+fn test_ui_host_idle_zero(alloc: *mut AllocCap) -> bool {
+    let cfg = ui_lib.AppConfig.headless_test("IdleTest", 640_u32, 400_u32);
+    var host = ui_lib.UiHost.init(alloc, &cfg) catch { return false; };
+    defer host.destroy(alloc);
+    if !host.open_window(&cfg) { return false; }
+
+    // Initially dirty & RedrawRequested queued -> timeout must be 0
+    if host.compute_wait_timeout_ms(-1_i32) != 0_i32 { return false; }
+
+    // Drain events and clear dirty -> fully idle, must return -1 (blocking epoll_pwait!)
+    _ = host.poll_events();
+    host.app.core.clear_dirty(0_u32);
+    if host.needs_redraw() { return false; }
+    if host.app.core.anim.has_active() { return false; }
+    if !host.win.queue.is_empty() { return false; }
+    if host.compute_wait_timeout_ms(-1_i32) != -1_i32 { return false; }
+    // Bounded extra timer respected when idle
+    if host.compute_wait_timeout_ms(250_i32) != 250_i32 { return false; }
+
+    // Active animation spring -> bounded 8ms cadence (or shorter extra timer)
+    _ = host.app.core.anim.set_spring_target(1_u64, 0.0_f32, 1.0_f32, 420.0_f32, 34.0_f32);
+    if !host.app.core.anim.has_active() { return false; }
+    if host.compute_wait_timeout_ms(-1_i32) != 8_i32 { return false; }
+    if host.compute_wait_timeout_ms(4_i32) != 4_i32 { return false; }
+
+    // Tick until spring settles -> returns to -1 (0.0% idle CPU!)
+    var ticks: u32 = 0_u32;
+    while ticks < 200_u32 && host.app.core.anim.has_active() {
+        _ = host.app.core.tick_animations(0.016_f32);
+        ticks = ticks +% 1_u32;
+    }
+    host.app.core.clear_dirty(0_u32);
+    if host.app.core.anim.has_active() { return false; }
+    if host.compute_wait_timeout_ms(-1_i32) != -1_i32 { return false; }
+
+    // PopupConfigured & PopupDismissed forwarded cleanly to host.system_events()
+    host.win.inject_event(.PopupConfigured(events.PopupConfiguredEvent.{ popup_id: 5_u32, x: 10_i32, y: 20_i32, w: 180_u32, h: 90_u32 }));
+    host.win.inject_event(.PopupDismissed(events.PopupDismissedEvent.{ popup_id: 5_u32 }));
+    _ = host.poll_events();
+    let sysevs = host.system_events();
+    if sysevs.len != 2_usize { return false; }
+    match sysevs[0_usize] {
+        .PopupConfigured(pc) => { if pc.popup_id != 5_u32 || pc.w != 180_u32 { return false; } }
+        _ => { return false; }
+    }
+    match sysevs[1_usize] {
+        .PopupDismissed(pd) => { if pd.popup_id != 5_u32 { return false; } }
+        _ => { return false; }
+    }
+
+    // wait_next_event on headless returns cleanly without hanging
+    host.app.core.clear_dirty(0_u32);
+    if host.wait_next_event(-1_i32) { return false; }
+    return true;
+}
+
+// ============================================================================
+// 3. ScrollBar Component
+// ============================================================================
+
+fn test_scroll_bar() -> bool {
+    // Hidden when content fits inside viewport
+    let h0 = scroll_bar.compute_metrics(400.0_f32, 500.0_f32, 0.0_f32, 500.0_f32, 24.0_f32, .Standard, false);
+    if h0.visible { return false; }
+
+    // Proportional metrics: 2000px content, 500px viewport, 500px track -> thumb_h = 125px, max_scroll = 1500
+    let m_mid = scroll_bar.compute_metrics(2000.0_f32, 500.0_f32, 750.0_f32, 500.0_f32, 24.0_f32, .Standard, false);
+    if !m_mid.visible { return false; }
+    if !approx_f32(m_mid.thumb_h, 125.0_f32, 0.01_f32) { return false; }
+    if !approx_f32(m_mid.travel, 375.0_f32, 0.01_f32) { return false; }
+    if !approx_f32(m_mid.thumb_y, 187.5_f32, 0.01_f32) { return false; }
+
+    // Min thumb floor on 100k-row list (content = 3,200,000px)
+    let m_huge = scroll_bar.compute_metrics(3200000.0_f32, 500.0_f32, 1600000.0_f32, 500.0_f32, 28.0_f32, .Compact, false);
+    if !m_huge.visible || m_huge.thumb_h < 28.0_f32 { return false; }
+    if m_huge.thickness >= m_mid.thickness { return false; } // Compact < Standard
+
+    // Drag-offset solver: +37.5px (10% of 375 travel) -> +150px scroll (750 -> 900)
+    let dragged = scroll_bar.drag_offset_to_scroll(&m_mid, 750.0_f32, 37.5_f32);
+    if !approx_f32(dragged, 900.0_f32, 0.05_f32) { return false; }
+    // Clamp at bounds
+    if !approx_f32(scroll_bar.drag_offset_to_scroll(&m_mid, 750.0_f32, -9999.0_f32), 0.0_f32, 0.01_f32) { return false; }
+    if !approx_f32(scroll_bar.drag_offset_to_scroll(&m_mid, 750.0_f32, 9999.0_f32), 1500.0_f32, 0.01_f32) { return false; }
+
+    // Track click hit-testing & page-up / page-down (0.9 * 500 = 450px)
+    if scroll_bar.hit_test_track(&m_mid, 50.0_f32) != .TrackBefore { return false; }
+    if scroll_bar.hit_test_track(&m_mid, 220.0_f32) != .Thumb { return false; }
+    if scroll_bar.hit_test_track(&m_mid, 400.0_f32) != .TrackAfter { return false; }
+    let pg_up = scroll_bar.track_click_scroll(&m_mid, 750.0_f32, 500.0_f32, 50.0_f32);
+    let pg_dn = scroll_bar.track_click_scroll(&m_mid, 750.0_f32, 500.0_f32, 400.0_f32);
+    if !approx_f32(pg_up, 300.0_f32, 0.05_f32) { return false; }
+    if !approx_f32(pg_dn, 1200.0_f32, 0.05_f32) { return false; }
+
+    // Auto-fade spring helper
+    var sb = scroll_bar.ScrollBarState.new(.Compact);
+    sb.notify_scroll();
+    var step: u32 = 0_u32;
+    while step < 30_u32 {
+        _ = sb.step_fade(0.016_f32);
+        step = step +% 1_u32;
+    }
+    if sb.opacity() < 0.85_f32 { return false; }
+    // Advance past auto_hide_delay_sec (1.0s) + fade out
+    var fade_steps: u32 = 0_u32;
+    while fade_steps < 180_u32 {
+        _ = sb.step_fade(0.016_f32);
+        fade_steps = fade_steps +% 1_u32;
+    }
+    if sb.opacity() > 0.01_f32 || sb.is_animating() { return false; }
+    return true;
+}
+
+// ============================================================================
+// 4. SplitDivider Component
+// ============================================================================
+
+fn test_split_divider() -> bool {
+    if split_divider.cursor_for_axis(.Horizontal) != .ResizeEW { return false; }
+    if split_divider.cursor_for_axis(.Vertical) != .ResizeNS { return false; }
+
+    // Clamping honoring min_a=200, min_b=300, total=1000
+    let s_lo = split_divider.solve_drag(350.0_f32, -500.0_f32, 200.0_f32, 300.0_f32, 1000.0_f32);
+    if !approx_f32(s_lo.primary_px, 200.0_f32, 0.01_f32) || !approx_f32(s_lo.secondary_px, 800.0_f32, 0.01_f32) { return false; }
+    if !approx_f32(s_lo.split_ratio, 0.2_f32, 0.001_f32) { return false; }
+
+    let s_hi = split_divider.solve_drag(350.0_f32, 900.0_f32, 200.0_f32, 300.0_f32, 1000.0_f32);
+    if !approx_f32(s_hi.primary_px, 700.0_f32, 0.01_f32) || !approx_f32(s_hi.secondary_px, 300.0_f32, 0.01_f32) { return false; }
+    if !approx_f32(s_hi.split_ratio, 0.7_f32, 0.001_f32) { return false; }
+
+    // Over-constrained narrow container (min_a + min_b > total): proportional with 0 negative size
+    let s_narrow = split_divider.solve_split(300.0_f32, 300.0_f32, 300.0_f32, 400.0_f32);
+    if !approx_f32(s_narrow.primary_px, 200.0_f32, 0.01_f32) || !approx_f32(s_narrow.secondary_px, 200.0_f32, 0.01_f32) {
+        return false;
+    }
+
+    // 5px hit band centered around 1px hairline at offset 300 (hit x in [298, 303))
+    let container = math_vec.Bounds.from_xywh(100.0_f32, 50.0_f32, 1000.0_f32, 600.0_f32);
+    let hb = split_divider.hit_bounds(.Horizontal, container, 300.0_f32);
+    let hl = split_divider.hairline_bounds(.Horizontal, container, 300.0_f32);
+    if !approx_f32(hb.size.width, 5.0_f32, 0.01_f32) || !approx_f32(hl.size.width, 1.0_f32, 0.01_f32) { return false; }
+    if !split_divider.hit_test(.Horizontal, container, 300.0_f32, math_vec.Point.new(398.5_f32, 200.0_f32)) { return false; }
+    if !split_divider.hit_test(.Horizontal, container, 300.0_f32, math_vec.Point.new(402.5_f32, 200.0_f32)) { return false; }
+    if split_divider.hit_test(.Horizontal, container, 300.0_f32, math_vec.Point.new(397.5_f32, 200.0_f32)) { return false; }
+    if split_divider.hit_test(.Horizontal, container, 300.0_f32, math_vec.Point.new(403.5_f32, 200.0_f32)) { return false; }
+
+    // Vertical split state lifecycle
+    var st = split_divider.SplitDividerState.new(.Vertical, 260.0_f32, 120.0_f32, 140.0_f32);
+    st.begin_drag(260.0_f32);
+    let moved = st.update_drag(340.0_f32, 600.0_f32);
+    st.end_drag();
+    if !approx_f32(moved.primary_px, 340.0_f32, 0.01_f32) || st.dragging { return false; }
+    return true;
+}
+
+// ============================================================================
+// 5. PopoverAnchor Component (Corner Flip, Submenu Left-Flip & Tall-Scroll Clamp)
+// ============================================================================
+
+fn test_popover_anchor() -> bool {
+    // A) Center context menu: no flip, no scroll
+    let sp_center = popover_anchor.AnchorSpec.at_point(400.0_f32, 200.0_f32, 220.0_f32, 180.0_f32, 1280.0_f32, 720.0_f32);
+    let p_center = popover_anchor.solve_popover(&sp_center);
+    if p_center.flipped_x || p_center.flipped_y || p_center.scrollable || p_center.child_on_left { return false; }
+    if !approx_f32(p_center.x, 400.0_f32, 0.01_f32) || !approx_f32(p_center.y, 200.0_f32, 0.01_f32) { return false; }
+
+    // B) Bottom-right corner root context menu -> MUST flip both X and Y and set child_on_left
+    let sp_corner = popover_anchor.AnchorSpec.at_point(1240.0_f32, 690.0_f32, 220.0_f32, 200.0_f32, 1280.0_f32, 720.0_f32);
+    let p_corner = popover_anchor.solve_popover(&sp_corner);
+    if !p_corner.flipped_x || !p_corner.flipped_y || !p_corner.child_on_left { return false; }
+    if p_corner.x < 8.0_f32 || p_corner.x + p_corner.w > 1272.0_f32 { return false; }
+    if p_corner.y < 8.0_f32 || p_corner.y + p_corner.h > 712.0_f32 { return false; }
+    if !approx_f32(p_corner.x, 1020.0_f32, 0.01_f32) || !approx_f32(p_corner.y, 490.0_f32, 0.01_f32) { return false; }
+
+    // C) Child submenu near right edge -> flips LEFT of parent item!
+    let sp_sub = popover_anchor.AnchorSpec.submenu(
+        960.0_f32, 150.0_f32, 200.0_f32, 28.0_f32,
+        200.0_f32, 160.0_f32,
+        1280.0_f32, 720.0_f32,
+        false,
+    );
+    let p_sub = popover_anchor.solve_popover(&sp_sub);
+    if !p_sub.flipped_x || !p_sub.child_on_left { return false; }
+    if p_sub.x + p_sub.w > 965.0_f32 || p_sub.x < 8.0_f32 { return false; }
+
+    // D) Chained grandchild submenu inheriting `prefer_left = true`, near left edge -> flips back right!
+    let sp_sub_left_clip = popover_anchor.AnchorSpec.submenu(
+        40.0_f32, 150.0_f32, 200.0_f32, 28.0_f32,
+        200.0_f32, 140.0_f32,
+        1280.0_f32, 720.0_f32,
+        true,
+    );
+    let p_sub_rc = popover_anchor.solve_popover(&sp_sub_left_clip);
+    if !p_sub_rc.flipped_x || p_sub_rc.child_on_left { return false; }
+    if p_sub_rc.x < 230.0_f32 { return false; }
+
+    // E) Tall menu exceeding viewport_h - 32px -> scrollable == true & height capped at viewport_h - 32px!
+    let sp_tall = popover_anchor.AnchorSpec.dropdown(100.0_f32, 60.0_f32, 160.0_f32, 32.0_f32, 240.0_f32, 950.0_f32, 1280.0_f32, 600.0_f32);
+    let p_tall = popover_anchor.solve_popover(&sp_tall);
+    if !p_tall.scrollable { return false; }
+    if !approx_f32(p_tall.h, 568.0_f32, 0.01_f32) || !approx_f32(p_tall.max_content_h, 568.0_f32, 0.01_f32) {
+        return false;
+    }
+    if p_tall.y < 8.0_f32 || p_tall.y + p_tall.h > 592.0_f32 { return false; }
+
+    // F) Bridge to eon_win PopupSpec
+    let win_spec = sp_sub.to_win_popup_spec(0_u32, 2_u32, 777_u32, false);
+    if win_spec.parent_popup_id != 2_u32 || win_spec.grab_serial != 777_u32 || win_spec.anchor_edge != events.POPUP_EDGE_TOP_RIGHT {
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// 6. ModalBackdrop Component (LIFO Stack, Focus Trap, Escape & Scrim Blocking)
+// ============================================================================
+
+fn test_modal_backdrop() -> bool {
+    var focus = input.FocusTree.new();
+    focus.focus(10_u32); // Background pane handle
+
+    var stack = modal_backdrop.ModalStack.new();
+    if stack.is_open() || stack.blocks_behind() { return false; }
+    if stack.hit_test_backdrop(math_vec.Point.new(50.0_f32, 50.0_f32)) != .PassThrough { return false; }
+
+    let dlg1 = math_vec.Bounds.from_xywh(300.0_f32, 200.0_f32, 400.0_f32, 260.0_f32);
+    if !stack.push(1_u32, .EscapeAndBackdrop, 501_u32, 10_u16, focus.focused_id, dlg1) { return false; }
+    if let top1 = stack.top_mut() {
+        _ = top1.trap.add_stop(101_u32);
+        _ = top1.trap.add_stop(102_u32);
+        _ = top1.trap.add_stop(103_u32);
+        top1.trap.apply_to_focus_tree(&mut focus);
+    } else { return false; }
+    if focus.focused_id != 101_u32 { return false; }
+
+    // Tab cycles strictly inside modal trap: 101 -> 102 -> 103 -> 101, Shift+Tab -> 103
+    let ke_tab = events.KeyEvent.make(.Tab, .Tab, 15_u32, false, events.Modifiers.none(), 1_u32, false);
+    let ke_stab = events.KeyEvent.make(.Tab, .Tab, 15_u32, false, events.Modifiers.from_bits(events.MOD_SHIFT), 2_u32, false);
+    let r1 = stack.handle_key(ke_tab, &mut focus);
+    if r1.outcome != .FocusMoved || r1.focus_id != 102_u32 { return false; }
+    let r2 = stack.handle_key(ke_tab, &mut focus);
+    if r2.outcome != .FocusMoved || r2.focus_id != 103_u32 { return false; }
+    let r3 = stack.handle_key(ke_tab, &mut focus);
+    if r3.outcome != .FocusMoved || r3.focus_id != 101_u32 { return false; }
+    let r4 = stack.handle_key(ke_stab, &mut focus);
+    if r4.outcome != .FocusMoved || r4.focus_id != 103_u32 { return false; }
+
+    // Backdrop scrim hit-blocking on modal 1 (.EscapeAndBackdrop)
+    if stack.hit_test_backdrop(math_vec.Point.new(350.0_f32, 250.0_f32)) != .InsideModal { return false; }
+    if stack.hit_test_backdrop(math_vec.Point.new(20.0_f32, 20.0_f32)) != .ScrimDismiss { return false; }
+
+    // Push nested modals up to MAX_MODAL_DEPTH = 4 (5th must fail)
+    let dlg2 = math_vec.Bounds.from_xywh(350.0_f32, 220.0_f32, 300.0_f32, 180.0_f32);
+    if !stack.push(2_u32, .EscapeOnly, 502_u32, 11_u16, focus.focused_id, dlg2) { return false; }
+    if !stack.push(3_u32, .BackdropOnly, 503_u32, 12_u16, focus.focused_id, dlg2) { return false; }
+    if !stack.push(4_u32, .ExplicitOnly, 504_u32, 13_u16, focus.focused_id, dlg2) { return false; }
+    if !stack.is_full() { return false; }
+    if stack.push(5_u32, .EscapeAndBackdrop, 505_u32, 14_u16, focus.focused_id, dlg2) { return false; }
+
+    // Modal 4 (.ExplicitOnly): blocks BOTH Escape and scrim click!
+    let ke_esc = events.KeyEvent.make(.Escape, .Escape, 1_u32, false, events.Modifiers.none(), 3_u32, false);
+    let r_blk = stack.handle_key(ke_esc, &mut focus);
+    if r_blk.outcome != .Blocked || stack.depth != 4_usize { return false; }
+    if stack.hit_test_backdrop(math_vec.Point.new(10.0_f32, 10.0_f32)) != .ScrimBlocked { return false; }
+
+    // Explicitly pop modal 4 -> modal 3 (.BackdropOnly): blocks Escape, allows ScrimDismiss
+    if (stack.pop_and_restore(&mut focus) orelse 0_u32) != 4_u32 { return false; }
+    if stack.handle_key(ke_esc, &mut focus).outcome != .Blocked { return false; }
+    if stack.hit_test_backdrop(math_vec.Point.new(10.0_f32, 10.0_f32)) != .ScrimDismiss { return false; }
+
+    // Pop modal 3 -> modal 2 (.EscapeOnly): ScrimBlocked on scrim, Dismissed on Escape!
+    if (stack.pop_and_restore(&mut focus) orelse 0_u32) != 3_u32 { return false; }
+    if stack.hit_test_backdrop(math_vec.Point.new(10.0_f32, 10.0_f32)) != .ScrimBlocked { return false; }
+    let r_d2 = stack.handle_key(ke_esc, &mut focus);
+    if r_d2.outcome != .Dismissed || r_d2.modal_id != 2_u32 || r_d2.action_id != 502_u32 { return false; }
+
+    // Now back at modal 1 with trapped focus restored to 103! Dismiss modal 1 via Escape -> restores background focus 10!
+    if focus.focused_id != 103_u32 { return false; }
+    let r_d1 = stack.handle_key(ke_esc, &mut focus);
+    if r_d1.outcome != .Dismissed || r_d1.modal_id != 1_u32 || r_d1.action_id != 501_u32 { return false; }
+    if stack.is_open() || focus.focused_id != 10_u32 { return false; }
+
+    return true;
+}
+
+// ============================================================================
+// 7. NaN / +Inf / -Inf Robustness & Safe trunc_to_int Across Components
+// ============================================================================
+
+fn test_components_non_finite_guards() -> bool {
+    let f_nan: f32 = 0x7FC00000_u32.bitcast.[f32]();
+    let f_pos_inf: f32 = 0x7F800000_u32.bitcast.[f32]();
+    let f_neg_inf: f32 = 0xFF800000_u32.bitcast.[f32]();
+    let bad_vals: [3]f32 = [f_nan, f_pos_inf, f_neg_inf];
+
+    let valid_sb = scroll_bar.compute_metrics(2000.0_f32, 500.0_f32, 500.0_f32, 500.0_f32, 24.0_f32, .Standard, false);
+    if !valid_sb.visible { return false; }
+
+    var bi: usize = 0_usize;
+    while bi < 3_usize {
+        let bv = bad_vals[bi];
+
+        // 1) scroll_bar: compute_metrics, hit_test_track, drag_offset_to_scroll, thumb_pos_to_scroll, track_click_scroll, step_fade
+        let m1 = scroll_bar.compute_metrics(bv, 500.0_f32, 0.0_f32, 500.0_f32, 24.0_f32, .Standard, false);
+        let m2 = scroll_bar.compute_metrics(2000.0_f32, bv, 0.0_f32, 500.0_f32, 24.0_f32, .Standard, false);
+        let m3 = scroll_bar.compute_metrics(2000.0_f32, 500.0_f32, bv, 500.0_f32, bv, .Compact, true);
+        let m4 = scroll_bar.compute_metrics(2000.0_f32, 500.0_f32, 100.0_f32, bv, 24.0_f32, .Standard, false);
+        if m1.visible || m2.visible || m4.visible { return false; }
+        if !is_finite_f32(m1.thumb_y) || !is_finite_f32(m1.thumb_h) || !is_finite_f32(m1.track_h) || !is_finite_f32(m1.max_scroll) || !is_finite_f32(m1.travel) { return false; }
+        if !is_finite_f32(m3.thumb_y) || !is_finite_f32(m3.thumb_h) || !is_finite_f32(m3.travel) || !is_finite_f32(m3.max_scroll) { return false; }
+        if !m3.visible || m3.thumb_y < 0.0_f32 || m3.thumb_h < 4.0_f32 { return false; }
+        if !is_finite_f32(m4.track_h) || m4.track_h != 0.0_f32 { return false; }
+
+        if scroll_bar.hit_test_track(&valid_sb, bv) != .None { return false; }
+
+        let d1 = scroll_bar.drag_offset_to_scroll(&valid_sb, bv, 20.0_f32);
+        let d2 = scroll_bar.drag_offset_to_scroll(&valid_sb, 500.0_f32, bv);
+        let d3 = scroll_bar.drag_offset_to_scroll(&valid_sb, bv, bv);
+        if !is_finite_f32(d1) || !is_finite_f32(d2) || !is_finite_f32(d3) { return false; }
+        if d1 < 0.0_f32 || d1 > valid_sb.max_scroll || d2 < 0.0_f32 || d2 > valid_sb.max_scroll || d3 < 0.0_f32 || d3 > valid_sb.max_scroll { return false; }
+
+        let tp = scroll_bar.thumb_pos_to_scroll(&valid_sb, bv);
+        if !is_finite_f32(tp) || tp < 0.0_f32 || tp > valid_sb.max_scroll { return false; }
+
+        let tc1 = scroll_bar.track_click_scroll(&valid_sb, bv, 500.0_f32, 10.0_f32);
+        let tc2 = scroll_bar.track_click_scroll(&valid_sb, 500.0_f32, bv, 10.0_f32);
+        let tc3 = scroll_bar.track_click_scroll(&valid_sb, 500.0_f32, 500.0_f32, bv);
+        if !is_finite_f32(tc1) || !is_finite_f32(tc2) || !is_finite_f32(tc3) { return false; }
+
+        var sb_st = scroll_bar.ScrollBarState.new(.Standard);
+        sb_st.notify_scroll();
+        let op = sb_st.step_fade(bv);
+        if !is_finite_f32(op) || op < 0.0_f32 || op > 1.0_f32 { return false; }
+        if !is_finite_f32(sb_st.idle_timer_sec) || !is_finite_f32(sb_st.opacity()) { return false; }
+
+        // 2) split_divider: solve_split, solve_drag, solve_from_ratio, hit_bounds, hairline_bounds, hit_test
+        let sp1 = split_divider.solve_split(bv, 100.0_f32, 100.0_f32, 800.0_f32);
+        let sp2 = split_divider.solve_split(300.0_f32, bv, bv, 800.0_f32);
+        let sp3 = split_divider.solve_split(300.0_f32, 100.0_f32, 100.0_f32, bv);
+        let sp4 = split_divider.solve_drag(bv, bv, 100.0_f32, 100.0_f32, 800.0_f32);
+        let sp5 = split_divider.solve_from_ratio(bv, 100.0_f32, 100.0_f32, 800.0_f32);
+        let sp6 = split_divider.solve_from_ratio(0.5_f32, 100.0_f32, 100.0_f32, bv);
+        if !is_finite_f32(sp1.primary_px) || !is_finite_f32(sp1.secondary_px) || !is_finite_f32(sp1.split_ratio) || !is_finite_f32(sp1.hit_start) { return false; }
+        if !is_finite_f32(sp2.primary_px) || !is_finite_f32(sp2.secondary_px) || !is_finite_f32(sp2.split_ratio) { return false; }
+        if !is_finite_f32(sp3.primary_px) || sp3.primary_px != 0.0_f32 || !is_finite_f32(sp3.secondary_px) || sp3.secondary_px != 0.0_f32 { return false; }
+        if !is_finite_f32(sp4.primary_px) || !is_finite_f32(sp4.secondary_px) || !is_finite_f32(sp4.split_ratio) { return false; }
+        if !is_finite_f32(sp5.primary_px) || !is_finite_f32(sp5.secondary_px) || !is_finite_f32(sp5.split_ratio) { return false; }
+        if !is_finite_f32(sp6.primary_px) || !is_finite_f32(sp6.secondary_px) || !is_finite_f32(sp6.split_ratio) { return false; }
+
+        let bad_c = math_vec.Bounds.from_xywh(bv, bv, bv, bv);
+        let hb_h = split_divider.hit_bounds(.Horizontal, bad_c, bv);
+        let hb_v = split_divider.hit_bounds(.Vertical, bad_c, bv);
+        let hl_h = split_divider.hairline_bounds(.Horizontal, bad_c, bv);
+        let hl_v = split_divider.hairline_bounds(.Vertical, bad_c, bv);
+        if !is_finite_f32(hb_h.origin.x) || !is_finite_f32(hb_h.origin.y) || !is_finite_f32(hb_h.size.width) || !is_finite_f32(hb_h.size.height) { return false; }
+        if !is_finite_f32(hb_v.origin.x) || !is_finite_f32(hb_v.origin.y) || !is_finite_f32(hb_v.size.width) || !is_finite_f32(hb_v.size.height) { return false; }
+        if !is_finite_f32(hl_h.origin.x) || !is_finite_f32(hl_h.origin.y) || !is_finite_f32(hl_h.size.width) || !is_finite_f32(hl_h.size.height) { return false; }
+        if !is_finite_f32(hl_v.origin.x) || !is_finite_f32(hl_v.origin.y) || !is_finite_f32(hl_v.size.width) || !is_finite_f32(hl_v.size.height) { return false; }
+        let ok_c = math_vec.Bounds.from_xywh(0.0_f32, 0.0_f32, 800.0_f32, 600.0_f32);
+        if split_divider.hit_test(.Horizontal, ok_c, bv, math_vec.Point.new(0.0_f32, 100.0_f32)) { return false; }
+        if split_divider.hit_test(.Horizontal, ok_c, 200.0_f32, math_vec.Point.new(bv, 100.0_f32)) { return false; }
+        if split_divider.hit_test(.Vertical, bad_c, 200.0_f32, math_vec.Point.new(10.0_f32, 200.0_f32)) { return false; }
+
+        // 3) popover_anchor: solve_popover (root + submenu) & to_win_popup_spec (zero traps on NaN/+Inf/-Inf!)
+        var bad_root = popover_anchor.AnchorSpec.at_point(bv, bv, bv, bv, bv, bv);
+        bad_root.offset_x = bv;
+        bad_root.offset_y = bv;
+        bad_root.margin = bv;
+        let pr = popover_anchor.solve_popover(&bad_root);
+        if !is_finite_f32(pr.x) || !is_finite_f32(pr.y) || !is_finite_f32(pr.w) || !is_finite_f32(pr.h) || !is_finite_f32(pr.max_content_h) {
+            return false;
+        }
+        var bad_sub = popover_anchor.AnchorSpec.submenu(bv, bv, bv, bv, bv, bv, 1280.0_f32, 720.0_f32, false);
+        bad_sub.offset_x = bv;
+        bad_sub.offset_y = bv;
+        bad_sub.submenu_overlap_x = bv;
+        let ps = popover_anchor.solve_popover(&bad_sub);
+        if !is_finite_f32(ps.x) || !is_finite_f32(ps.y) || !is_finite_f32(ps.w) || !is_finite_f32(ps.h) || !is_finite_f32(ps.max_content_h) {
+            return false;
+        }
+
+        let ws = bad_root.to_win_popup_spec(0_u32, 0_u32, 42_u32, false);
+        if ws.anchor_x != 0_i32 || ws.anchor_y != 0_i32 || ws.offset_x != 0_i32 || ws.offset_y != 0_i32 { return false; }
+        if ws.anchor_w < 1_i32 || ws.anchor_h < 1_i32 || ws.width < 1_u32 || ws.height < 1_u32 { return false; }
+
+        bi = bi +% 1_usize;
+    }
+
+    // Clamping verification for extreme finite floats in to_win_popup_spec (`[-1000000, 1000000]`)
+    var huge_spec = popover_anchor.AnchorSpec.dropdown(1.0e20_f32, -1.0e20_f32, 5.0e12_f32, -50.0_f32, 2.0e10_f32, 3.0e10_f32, 1280.0_f32, 720.0_f32);
+    huge_spec.offset_x = -9.0e15_f32;
+    huge_spec.offset_y = 9.0e15_f32;
+    let ws_huge = huge_spec.to_win_popup_spec(0_u32, 0_u32, 99_u32, false);
+    if ws_huge.anchor_x != 1000000_i32 || ws_huge.anchor_y != -1000000_i32 { return false; }
+    if ws_huge.anchor_w != 1000000_i32 || ws_huge.anchor_h != 1_i32 { return false; }
+    if ws_huge.width != 1000000_u32 || ws_huge.height != 1000000_u32 { return false; }
+    if ws_huge.offset_x != -1000000_i32 || ws_huge.offset_y != 1000000_i32 { return false; }
+
+    return true;
+}
+
+// ============================================================================
+// 8. Phase 3 System Event Forwarding (IME, DnD, Clipboard, ActivationToken)
+// ============================================================================
+
+fn test_ui_host_phase3_system_events(alloc: *mut AllocCap) -> bool {
+    let cfg = ui_lib.AppConfig.headless_test("Phase3SysEvTest", 640_u32, 400_u32);
+    var host = ui_lib.UiHost.init(alloc, &cfg) catch { return false; };
+    defer host.destroy(alloc);
+    if !host.open_window(&cfg) { return false; }
+
+    // Drain initial RedrawRequested and clear dirty state
+    _ = host.poll_events();
+    host.app.core.clear_dirty(0_u32);
+    if host.system_events().len != 0_usize { return false; }
+
+    // Inject all 13 Phase 3 platform events in a single poll tick
+    host.win.inject_event(.ImePreedit(events.ImePreeditEvent.from_bytes("nihon".as_bytes(), 0_i32, 5_i32)));
+    host.win.inject_event(.ImeCommit(events.ImeCommitEvent.from_bytes("hello".as_bytes())));
+    host.win.inject_event(.DragOfferEnter(events.DragOfferEnterEvent.{
+        x: 120.0_f32,
+        y: 240.0_f32,
+        serial: 42_u32,
+        actions_mask: 3_u8,
+        mime_mask: events.MIME_URI_LIST | events.MIME_RIX_ITEMS,
+    }));
+    host.win.inject_event(.DragOfferMotion(events.DragOfferMotionEvent.{ x: 155.5_f32, y: 260.25_f32 }));
+    host.win.inject_event(.DragOfferLeave);
+    host.win.inject_event(.DragOfferDrop(events.DragOfferDropEvent.{
+        x: 180.0_f32,
+        y: 300.0_f32,
+        chosen_action: .Move,
+    }));
+    host.win.inject_event(.DragSourceAction(events.DragSourceActionEvent.{ action: .Copy }));
+    host.win.inject_event(.DragSourceFinished);
+    host.win.inject_event(.DragSourceCancelled);
+    host.win.inject_event(.ClipboardOfferChanged(events.ClipboardOfferChangedEvent.{
+        is_primary: true,
+        mime_mask: events.MIME_TEXT_PLAIN | events.MIME_GNOME_COPIED,
+    }));
+    host.win.inject_event(.ClipboardReadReady(events.ClipboardReadReadyEvent.{
+        request_id: 9_u32,
+        is_primary: false,
+        is_dnd: true,
+        ok: true,
+        mime_bit: events.MIME_URI_LIST,
+        byte_len: 128_usize,
+    }));
+    host.win.inject_event(.ClipboardSourceCancelled(events.ClipboardSourceCancelledEvent.{ is_primary: false }));
+    host.win.inject_event(.ActivationTokenReady(events.ActivationTokenReadyEvent.from_bytes("xdg-tok-123".as_bytes())));
+
+    if !host.poll_events() { return false; }
+    if !host.needs_redraw() { return false; }
+
+    let sysevs = host.system_events();
+    if sysevs.len != 13_usize { return false; }
+
+    match sysevs[0_usize] {
+        .ImePreedit(ie) => {
+            if ie.cursor_begin != 0_i32 || ie.cursor_end != 5_i32 || !bytes_eq(ie.as_bytes(), "nihon".as_bytes()) {
+                return false;
+            }
+        }
+        _ => { return false; }
+    }
+    match sysevs[1_usize] {
+        .ImeCommit(ic) => {
+            if !bytes_eq(ic.as_bytes(), "hello".as_bytes()) { return false; }
+        }
+        _ => { return false; }
+    }
+    match sysevs[2_usize] {
+        .DragOfferEnter(de) => {
+            if !approx_f32(de.x, 120.0_f32, 0.01_f32) || !approx_f32(de.y, 240.0_f32, 0.01_f32) { return false; }
+            if de.serial != 42_u32 || de.actions_mask != 3_u8 { return false; }
+            if de.mime_mask != (events.MIME_URI_LIST | events.MIME_RIX_ITEMS) { return false; }
+        }
+        _ => { return false; }
+    }
+    match sysevs[3_usize] {
+        .DragOfferMotion(dm) => {
+            if !approx_f32(dm.x, 155.5_f32, 0.01_f32) || !approx_f32(dm.y, 260.25_f32, 0.01_f32) { return false; }
+        }
+        _ => { return false; }
+    }
+    match sysevs[4_usize] {
+        .DragOfferLeave => {}
+        _ => { return false; }
+    }
+    match sysevs[5_usize] {
+        .DragOfferDrop(dd) => {
+            if !approx_f32(dd.x, 180.0_f32, 0.01_f32) || !approx_f32(dd.y, 300.0_f32, 0.01_f32) || dd.chosen_action != .Move {
+                return false;
+            }
+        }
+        _ => { return false; }
+    }
+    match sysevs[6_usize] {
+        .DragSourceAction(da) => {
+            if da.action != .Copy { return false; }
+        }
+        _ => { return false; }
+    }
+    match sysevs[7_usize] {
+        .DragSourceFinished => {}
+        _ => { return false; }
+    }
+    match sysevs[8_usize] {
+        .DragSourceCancelled => {}
+        _ => { return false; }
+    }
+    match sysevs[9_usize] {
+        .ClipboardOfferChanged(co) => {
+            if !co.is_primary || co.mime_mask != (events.MIME_TEXT_PLAIN | events.MIME_GNOME_COPIED) {
+                return false;
+            }
+        }
+        _ => { return false; }
+    }
+    match sysevs[10_usize] {
+        .ClipboardReadReady(cr) => {
+            if cr.request_id != 9_u32 || cr.is_primary || !cr.is_dnd || !cr.ok { return false; }
+            if cr.mime_bit != events.MIME_URI_LIST || cr.byte_len != 128_usize { return false; }
+        }
+        _ => { return false; }
+    }
+    match sysevs[11_usize] {
+        .ClipboardSourceCancelled(cc) => {
+            if cc.is_primary { return false; }
+        }
+        _ => { return false; }
+    }
+    match sysevs[12_usize] {
+        .ActivationTokenReady(at) => {
+            if !bytes_eq(at.as_bytes(), "xdg-tok-123".as_bytes()) { return false; }
+        }
+        _ => { return false; }
+    }
+
+    // Burst test (>32 events): 40 DragOfferMotion + 4 ClipboardOfferChanged + 2 ImePreedit + 1 ImeCommit + 1 DragOfferDrop = 48
+    host.app.core.clear_dirty(0_u32);
+    var mi: u32 = 0_u32;
+    while mi < 40_u32 {
+        host.win.inject_event(.DragOfferMotion(events.DragOfferMotionEvent.{
+            x: mi.to_float.[f32](),
+            y: (mi *% 2_u32).to_float.[f32](),
+        }));
+        mi = mi +% 1_u32;
+    }
+    var ci: u32 = 0_u32;
+    while ci < 4_u32 {
+        host.win.inject_event(.ClipboardOfferChanged(events.ClipboardOfferChangedEvent.{
+            is_primary: false,
+            mime_mask: events.MIME_TEXT_PLAIN,
+        }));
+        ci = ci +% 1_u32;
+    }
+    host.win.inject_event(.ImePreedit(events.ImePreeditEvent.from_bytes("a".as_bytes(), 0_i32, 1_i32)));
+    host.win.inject_event(.ImePreedit(events.ImePreeditEvent.from_bytes("ab".as_bytes(), 0_i32, 2_i32)));
+    host.win.inject_event(.ImeCommit(events.ImeCommitEvent.from_bytes("abc".as_bytes())));
+    host.win.inject_event(.DragOfferDrop(events.DragOfferDropEvent.{
+        x: 39.0_f32,
+        y: 78.0_f32,
+        chosen_action: .Copy,
+    }));
+
+    if !host.poll_events() { return false; }
+    let burst = host.system_events();
+    if burst.len != 48_usize { return false; }
+    match burst[0_usize] {
+        .DragOfferMotion(dm) => { if !approx_f32(dm.x, 0.0_f32, 0.01_f32) { return false; } }
+        _ => { return false; }
+    }
+    match burst[47_usize] {
+        .DragOfferDrop(dd) => {
+            if !approx_f32(dd.x, 39.0_f32, 0.01_f32) || dd.chosen_action != .Copy { return false; }
+        }
+        _ => { return false; }
+    }
+
+    // Overflow cap safety: injecting SYS_EVENT_CAP + 8 events clamps cleanly to SYS_EVENT_CAP
+    var oi: usize = 0_usize;
+    while oi < ui_lib.SYS_EVENT_CAP +% 8_usize {
+        host.win.inject_event(.DragOfferMotion(events.DragOfferMotionEvent.{
+            x: oi.to_float.[f32](),
+            y: 1.0_f32,
+        }));
+        oi = oi +% 1_usize;
+    }
+    if !host.poll_events() { return false; }
+    let capped = host.system_events();
+    if capped.len != ui_lib.SYS_EVENT_CAP { return false; }
+
+    // Next empty poll resets system_events() cleanly
+    if host.poll_events() { return false; }
+    if host.system_events().len != 0_usize { return false; }
+
+    return true;
+}
+
+fn test_app_config_app_id() -> bool {
+    let def_cfg = ui_lib.AppConfig.desktop("Files", 1024_u32, 768_u32);
+    if def_cfg.app_id_len != 0_usize {
+        return false;
+    }
+    let def_wo = def_cfg.to_window_options();
+    if def_wo.app_id_bytes().len != 0_usize {
+        return false;
+    }
+
+    let cfg = ui_lib.AppConfig.desktop("Files", 1024_u32, 768_u32).with_app_id("org.rixde.Files");
+    let wo = cfg.to_window_options();
+    if !bytes_eq(wo.app_id_bytes(), "org.rixde.Files".as_bytes()) {
+        return false;
+    }
+    if !bytes_eq(wo.title_bytes(), "Files".as_bytes()) {
+        return false;
+    }
+
+    let h_cfg = ui_lib.AppConfig.headless_test("Files", 640_u32, 480_u32).with_app_id("org.rixde.Files");
+    let h_wo = h_cfg.to_window_options();
+    if !h_wo.headless || !bytes_eq(h_wo.app_id_bytes(), "org.rixde.Files".as_bytes()) {
+        return false;
+    }
+    return true;
+}
+
+pub fn main(env: *mut Env) -> i32 {
+    if !test_typed_keymap_and_barriers() { return fail("typed_keymap_and_barriers"); }
+    if !test_action_sink_fifo() { return fail("action_sink_fifo"); }
+    if !test_ui_host_idle_zero(&mut env.alloc) { return fail("ui_host_idle_zero"); }
+    if !test_scroll_bar() { return fail("scroll_bar"); }
+    if !test_split_divider() { return fail("split_divider"); }
+    if !test_popover_anchor() { return fail("popover_anchor"); }
+    if !test_modal_backdrop() { return fail("modal_backdrop"); }
+    if !test_components_non_finite_guards() { return fail("components_non_finite_guards"); }
+    if !test_ui_host_phase3_system_events(&mut env.alloc) { return fail("ui_host_phase3_system_events"); }
+    if !test_app_config_app_id() { return fail("app_config_app_id"); }
+    if env.alloc.live_allocs() != 0_usize { return fail("memory leak detected"); }
+    rt.print_str("PASS: eon_ui unit tests (10/10 groups, 0 leaks)\n");
+    return 0_i32;
+}

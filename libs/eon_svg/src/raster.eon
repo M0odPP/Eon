@@ -1,0 +1,1223 @@
+module eon_svg.raster;
+
+import core.col;
+import core.color;
+import core.math;
+import core.math_vec;
+import eon_svg.path;
+
+// ============================================================================
+// Pure-Eon Supersampled Analytical AA SVG Rasterizer (`libs/eon_svg/src/raster.eon`)
+// 100% freestanding `core/`-only, 0 `@hal`/`raw`, 0 per-row heap allocations.
+// - Fill: Continuous-X x 8/4-subrow analytical scanline integrator (NonZero & EvenOdd).
+// - Stroke (Round/Round): Exact 4x4 subpixel-analytical capsule-polyline SDF.
+// - Stroke (Butt/Square/Miter/Bevel): Positive-winding convex outline expander -> filler.
+// ============================================================================
+
+const MAX_DIM: u32 = 8192_u32;
+const MAX_SCAN_EDGES: usize = 524288_usize;
+
+struct ScanEdge {
+    x0: f32;
+    y0: f32;
+    x1: f32;
+    y1: f32;
+    dir: i8;
+}
+
+struct Crossing {
+    x: f32;
+    dir: i8;
+}
+
+struct SdfSeg {
+    ax: f32;
+    ay: f32;
+    dx: f32;
+    dy: f32;
+    inv_len_sq: f32;
+    min_x: f32;
+    max_x: f32;
+    min_y: f32;
+    max_y: f32;
+}
+
+struct PaintTarget {
+    is_rgba: bool;
+    w: usize;
+    h: usize;
+    r: f32;
+    g: f32;
+    b: f32;
+    a: f32;
+}
+
+linear struct RasterScratch {
+    pts: col.DynBuf[path.PolyPoint];
+    spans: col.DynBuf[path.SubpathSpan];
+    edges: col.DynBuf[ScanEdge];
+    crossings: col.DynBuf[Crossing];
+    row_cov: col.DynBuf[f32];
+    segs: col.DynBuf[SdfSeg];
+    row_seg_idx: col.DynBuf[u32];
+    px_seg_idx: col.DynBuf[u32];
+}
+
+impl RasterScratch {
+    fn init(alloc: *mut AllocCap, w: usize) -> RasterScratch ! OutOfMemory {
+        let pts = try col.DynBuf.[path.PolyPoint].init(alloc, 128_usize);
+        errdefer pts.destroy(alloc);
+        let spans = try col.DynBuf.[path.SubpathSpan].init(alloc, 16_usize);
+        errdefer spans.destroy(alloc);
+        let edges = try col.DynBuf.[ScanEdge].init(alloc, 256_usize);
+        errdefer edges.destroy(alloc);
+        let crossings = try col.DynBuf.[Crossing].init(alloc, 64_usize);
+        errdefer crossings.destroy(alloc);
+        var row_cov = try col.DynBuf.[f32].init(alloc, w +% 1_usize);
+        errdefer row_cov.destroy(alloc);
+        var i: usize = 0_usize;
+        while i < w {
+            try row_cov.push(alloc, 0.0_f32);
+            i = i +% 1_usize;
+        }
+        let segs = try col.DynBuf.[SdfSeg].init(alloc, 128_usize);
+        errdefer segs.destroy(alloc);
+        let row_seg_idx = try col.DynBuf.[u32].init(alloc, 64_usize);
+        errdefer row_seg_idx.destroy(alloc);
+        let px_seg_idx = try col.DynBuf.[u32].init(alloc, 32_usize);
+        errdefer px_seg_idx.destroy(alloc);
+        return RasterScratch.{
+            pts: pts,
+            spans: spans,
+            edges: edges,
+            crossings: crossings,
+            row_cov: row_cov,
+            segs: segs,
+            row_seg_idx: row_seg_idx,
+            px_seg_idx: px_seg_idx,
+        };
+    }
+
+    fn destroy(self: RasterScratch, alloc: *mut AllocCap) {
+        let RasterScratch.{ pts, spans, edges, crossings, row_cov, segs, row_seg_idx, px_seg_idx } = self;
+        pts.destroy(alloc);
+        spans.destroy(alloc);
+        edges.destroy(alloc);
+        crossings.destroy(alloc);
+        row_cov.destroy(alloc);
+        segs.destroy(alloc);
+        row_seg_idx.destroy(alloc);
+        px_seg_idx.destroy(alloc);
+    }
+}
+
+@inline
+fn floor_i32(x: f32) -> i32 @noalloc {
+    if !path.is_finite_f32(x) { return 0_i32; }
+    if x <= -2147483520.0_f32 { return -2147483520_i32; }
+    if x >= 2147483520.0_f32 { return 2147483520_i32; }
+    let i = x.trunc_to_int.[i32]();
+    if i.to_float.[f32]() > x {
+        return i -% 1_i32;
+    }
+    return i;
+}
+
+@inline
+fn ceil_i32(x: f32) -> i32 @noalloc {
+    if !path.is_finite_f32(x) { return 0_i32; }
+    if x <= -2147483520.0_f32 { return -2147483520_i32; }
+    if x >= 2147483520.0_f32 { return 2147483520_i32; }
+    let i = x.trunc_to_int.[i32]();
+    if i.to_float.[f32]() < x {
+        return i +% 1_i32;
+    }
+    return i;
+}
+
+@inline
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 @noalloc {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+@inline
+fn f32_to_u8(v: f32) -> u8 {
+    let c = math_vec.clamp_f32(v, 0.0_f32, 1.0_f32);
+    let q = (c * 255.0_f32 + 0.5_f32).trunc_to_int.[i32]();
+    if q <= 0_i32 { return 0_u8; }
+    if q >= 255_i32 { return 255_u8; }
+    return q.trunc.[u8]();
+}
+
+@inline
+fn blend_pixel(acc: *mut [f32], target: PaintTarget, px: usize, py: usize, cov: f32) @noalloc {
+    let sa = target.a * cov;
+    if sa <= 1.0e-5_f32 {
+        return;
+    }
+    let inv = 1.0_f32 - sa;
+    let pix = py *% target.w +% px;
+    if !target.is_rgba {
+        if pix < acc.len {
+            acc[pix] = sa + acc[pix] * inv;
+        }
+    } else {
+        let off = pix *% 4_usize;
+        if acc.len >= 4_usize && off <= acc.len - 4_usize {
+            acc[off] = target.r * sa + acc[off] * inv;
+            acc[off + 1_usize] = target.g * sa + acc[off + 1_usize] * inv;
+            acc[off + 2_usize] = target.b * sa + acc[off + 2_usize] * inv;
+            acc[off + 3_usize] = sa + acc[off + 3_usize] * inv;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanline Edge Helpers & Continuous-X Supersampled Fill Rasterizer
+// ---------------------------------------------------------------------------
+
+fn push_scan_edge(
+    alloc: *mut AllocCap,
+    edges: *mut col.DynBuf[ScanEdge],
+    ax: f32, ay: f32,
+    bx: f32, by: f32,
+) -> !OutOfMemory {
+    if edges.len() >= MAX_SCAN_EDGES {
+        return;
+    }
+    if !path.is_finite_f32(ax) || !path.is_finite_f32(ay)
+        || !path.is_finite_f32(bx) || !path.is_finite_f32(by) {
+        return;
+    }
+    // Skip ONLY exact horizontal edges (preserves shallow near-horizontal edges without tearing)
+    if ay == by {
+        return;
+    }
+    if by > ay {
+        try edges.push(alloc, ScanEdge.{ x0: ax, y0: ay, x1: bx, y1: by, dir: 1_i8 });
+    } else {
+        try edges.push(alloc, ScanEdge.{ x0: bx, y0: by, x1: ax, y1: ay, dir: -1_i8 });
+    }
+    return;
+}
+
+fn build_fill_edges(
+    alloc: *mut AllocCap,
+    pts: *[path.PolyPoint],
+    spans: *[path.SubpathSpan],
+    edges: *mut col.DynBuf[ScanEdge],
+) -> !OutOfMemory {
+    edges.clear();
+    var si: usize = 0_usize;
+    while si < spans.len {
+        let sp = spans[si];
+        let start = sp.start.widen.[usize]();
+        let slen = sp.len.widen.[usize]();
+        if slen >= 2_usize && start <= pts.len && slen <= pts.len - start {
+            let end = start + slen;
+            var idx = start;
+            while idx + 1_usize < end {
+                let p0 = pts[idx];
+                let p1 = pts[idx + 1_usize];
+                try push_scan_edge(alloc, edges, p0.x, p0.y, p1.x, p1.y);
+                idx = idx +% 1_usize;
+            }
+            // SVG fills always implicitly close open subpaths
+            let last = pts[end - 1_usize];
+            let first = pts[start];
+            try push_scan_edge(alloc, edges, last.x, last.y, first.x, first.y);
+        }
+        si = si +% 1_usize;
+    }
+    return;
+}
+
+/// Zero-alloc Shellsort (`O(n log n)` for large crossing counts, insertion sort for `n <= 24`).
+fn sort_crossings(cr: *mut [Crossing]) @noalloc {
+    let n = cr.len;
+    if n <= 1_usize {
+        return;
+    }
+    var gap: usize = 1_usize;
+    if n > 24_usize {
+        while gap < n / 3_usize {
+            gap = gap *% 3_usize +% 1_usize;
+        }
+    }
+    while gap >= 1_usize {
+        var i = gap;
+        while i < n {
+            let key = cr[i];
+            var j = i;
+            while j >= gap && cr[j - gap].x > key.x {
+                cr[j] = cr[j - gap];
+                j = j - gap;
+            }
+            cr[j] = key;
+            i = i +% 1_usize;
+        }
+        gap = gap / 3_usize;
+    }
+}
+
+fn raster_edges_scanline(
+    alloc: *mut AllocCap,
+    scratch: *mut RasterScratch,
+    fill_rule: u8,
+    target: PaintTarget,
+    acc: *mut [f32],
+) -> !OutOfMemory {
+    let edges = scratch.edges.as_slice();
+    if edges.len == 0_usize {
+        return;
+    }
+
+    // Tight vertical bounding box clamped in float before i32 conversion (prevents wraparound)
+    var min_yf = edges[0_usize].y0;
+    var max_yf = edges[0_usize].y1;
+    var ei: usize = 1_usize;
+    while ei < edges.len {
+        if edges[ei].y0 < min_yf { min_yf = edges[ei].y0; }
+        if edges[ei].y1 > max_yf { max_yf = edges[ei].y1; }
+        ei = ei +% 1_usize;
+    }
+    if !path.is_finite_f32(min_yf) || !path.is_finite_f32(max_yf) {
+        return;
+    }
+
+    let wf = target.w.widen.[u64]().to_float.[f32]();
+    let hf = target.h.widen.[u64]().to_float.[f32]();
+    if max_yf <= 0.0_f32 || min_yf >= hf {
+        return;
+    }
+    let clamped_y0 = math_vec.clamp_f32(min_yf, 0.0_f32, hf);
+    let clamped_y1 = math_vec.clamp_f32(max_yf, 0.0_f32, hf);
+    let h_i32 = target.h.trunc.[u32]().bitcast.[i32]();
+    let w_i32 = target.w.trunc.[u32]().bitcast.[i32]();
+    let y0 = clamp_i32(floor_i32(clamped_y0), 0_i32, h_i32);
+    let y1 = clamp_i32(ceil_i32(clamped_y1), 0_i32, h_i32);
+    if y0 >= y1 {
+        return;
+    }
+
+    // 8 sub-scanlines for icons (<=128px), 4 for larger previews; exact continuous X coverage
+    let sub_y: u32 = if target.w <= 128_usize && target.h <= 128_usize { 8_u32 } else { 4_u32 };
+    let sub_step = 1.0_f32 / sub_y.to_float.[f32]();
+
+    var y = y0;
+    while y < y1 {
+        let row_cov = scratch.row_cov.as_mut_slice();
+        var ci_clr: usize = 0_usize;
+        while ci_clr < row_cov.len {
+            row_cov[ci_clr] = 0.0_f32;
+            ci_clr = ci_clr +% 1_usize;
+        }
+
+        let yf = y.to_float.[f32]();
+        var s: u32 = 0_u32;
+        while s < sub_y {
+            let sy = yf + (s.to_float.[f32]() + 0.5_f32) * sub_step;
+            let sy64 = sy.widen.[f64]();
+            scratch.crossings.clear();
+
+            var k: usize = 0_usize;
+            while k < edges.len {
+                let e = edges[k];
+                if sy >= e.y0 && sy < e.y1 {
+                    let dy64 = e.y1.widen.[f64]() - e.y0.widen.[f64]();
+                    if dy64 > 0.0_f64 {
+                        let t = (sy64 - e.y0.widen.[f64]()) / dy64;
+                        let cx64 = e.x0.widen.[f64]() + (e.x1.widen.[f64]() - e.x0.widen.[f64]()) * t;
+                        let cx = cx64.trunc.[f32]();
+                        if path.is_finite_f32(cx) {
+                            try scratch.crossings.push(alloc, Crossing.{ x: cx, dir: e.dir });
+                        }
+                    }
+                }
+                k = k +% 1_usize;
+            }
+
+            let cr = scratch.crossings.as_mut_slice();
+            if cr.len >= 2_usize {
+                sort_crossings(cr);
+                var winding: i32 = 0_i32;
+                var ci: usize = 0_usize;
+                while ci + 1_usize < cr.len {
+                    winding = winding +% cr[ci].dir.widen.[i32]();
+                    let inside = if fill_rule == path.FILL_RULE_EVENODD {
+                        (winding & 1_i32) != 0_i32
+                    } else {
+                        winding != 0_i32
+                    };
+                    if inside {
+                        var xa = cr[ci].x;
+                        var xb = cr[ci + 1_usize].x;
+                        if xb > 0.0_f32 && xa < wf {
+                            if xa < 0.0_f32 { xa = 0.0_f32; }
+                            if xb > wf { xb = wf; }
+                            if xb > xa {
+                                let c0 = floor_i32(xa);
+                                var c1 = floor_i32(xb);
+                                if c1 >= w_i32 { c1 = w_i32 -% 1_i32; }
+                                if c0 >= 0_i32 && c0 <= c1 {
+                                    let u0 = c0.bitcast.[u32]().widen.[usize]();
+                                    let u1 = c1.bitcast.[u32]().widen.[usize]();
+                                    if u0 == u1 {
+                                        if u0 < row_cov.len {
+                                            row_cov[u0] = row_cov[u0] + (xb - xa) * sub_step;
+                                        }
+                                    } else {
+                                        if u0 < row_cov.len {
+                                            let left_l = (c0 +% 1_i32).to_float.[f32]() - xa;
+                                            row_cov[u0] = row_cov[u0] + left_l * sub_step;
+                                        }
+                                        var col = u0 +% 1_usize;
+                                        while col < u1 && col < row_cov.len {
+                                            row_cov[col] = row_cov[col] + sub_step;
+                                            col = col +% 1_usize;
+                                        }
+                                        if u1 < row_cov.len {
+                                            let right_l = xb - c1.to_float.[f32]();
+                                            if right_l > 0.0_f32 {
+                                                row_cov[u1] = row_cov[u1] + right_l * sub_step;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ci = ci +% 1_usize;
+                }
+            }
+            s = s +% 1_u32;
+        }
+
+        let py = y.bitcast.[u32]().widen.[usize]();
+        let cov_ro = scratch.row_cov.as_slice();
+        var px: usize = 0_usize;
+        while px < target.w && px < cov_ro.len {
+            let cov = cov_ro[px];
+            if cov > 1.0e-5_f32 {
+                blend_pixel(acc, target, px, py, math_vec.clamp_f32(cov, 0.0_f32, 1.0_f32));
+            }
+            px = px +% 1_usize;
+        }
+        y = y +% 1_i32;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Analytical 4x4 Subpixel Capsule-Polyline SDF Rasterizer (Round Cap + Join)
+// ---------------------------------------------------------------------------
+
+@inline
+fn dist_sq_to_seg(px: f32, py: f32, s: SdfSeg) -> f32 @noalloc {
+    let vx = px - s.ax;
+    let vy = py - s.ay;
+    var t = (vx * s.dx + vy * s.dy) * s.inv_len_sq;
+    if t < 0.0_f32 { t = 0.0_f32; }
+    else if t > 1.0_f32 { t = 1.0_f32; }
+    let cx = vx - s.dx * t;
+    let cy = vy - s.dy * t;
+    return cx * cx + cy * cy;
+}
+
+fn push_sdf_seg(
+    alloc: *mut AllocCap,
+    segs: *mut col.DynBuf[SdfSeg],
+    ax: f32, ay: f32,
+    bx: f32, by: f32,
+    pad: f32,
+) -> !OutOfMemory {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let lsq = dx * dx + dy * dy;
+    let inv = if lsq > 1.0e-12_f32 { 1.0_f32 / lsq } else { 0.0_f32 };
+    let lo_x = math_vec.min_f32(ax, bx) - pad;
+    let hi_x = math_vec.max_f32(ax, bx) + pad;
+    let lo_y = math_vec.min_f32(ay, by) - pad;
+    let hi_y = math_vec.max_f32(ay, by) + pad;
+    try segs.push(alloc, SdfSeg.{
+        ax: ax, ay: ay, dx: dx, dy: dy, inv_len_sq: inv,
+        min_x: lo_x, max_x: hi_x, min_y: lo_y, max_y: hi_y,
+    });
+    return;
+}
+
+fn raster_stroke_sdf_round(
+    alloc: *mut AllocCap,
+    scratch: *mut RasterScratch,
+    half_w: f32,
+    target: PaintTarget,
+    acc: *mut [f32],
+) -> !OutOfMemory {
+    let pts = scratch.pts.as_slice();
+    let spans = scratch.spans.as_slice();
+    scratch.segs.clear();
+
+    let pad = half_w + 1.0_f32;
+    var si: usize = 0_usize;
+    while si < spans.len {
+        let sp = spans[si];
+        let start = sp.start.widen.[usize]();
+        let slen = sp.len.widen.[usize]();
+        if slen >= 1_usize && start <= pts.len && slen <= pts.len - start {
+            let end = start + slen;
+            if slen == 1_usize {
+                if sp.closed {
+                    let p0 = pts[start];
+                    try push_sdf_seg(alloc, &mut scratch.segs, p0.x, p0.y, p0.x, p0.y, pad);
+                }
+            } else {
+                var idx = start;
+                while idx + 1_usize < end {
+                    let p0 = pts[idx];
+                    let p1 = pts[idx + 1_usize];
+                    try push_sdf_seg(alloc, &mut scratch.segs, p0.x, p0.y, p1.x, p1.y, pad);
+                    idx = idx +% 1_usize;
+                }
+                if sp.closed {
+                    let last = pts[end - 1_usize];
+                    let first = pts[start];
+                    try push_sdf_seg(alloc, &mut scratch.segs, last.x, last.y, first.x, first.y, pad);
+                }
+            }
+        }
+        si = si +% 1_usize;
+    }
+
+    let segs = scratch.segs.as_slice();
+    if segs.len == 0_usize {
+        return;
+    }
+
+    let wf = target.w.widen.[u64]().to_float.[f32]();
+    let hf = target.h.widen.[u64]().to_float.[f32]();
+    let diag = @sqrt(wf * wf + hf * hf) + 2.0_f32;
+
+    // Fast-fill if stroke radius completely engulfs the entire canvas
+    if half_w > diag {
+        let mid_x = wf * 0.5_f32;
+        let mid_y = hf * 0.5_f32;
+        let cover_r = half_w - diag * 0.5_f32 - 1.0_f32;
+        var full_cover = false;
+        if cover_r > 0.0_f32 {
+            var ci: usize = 0_usize;
+            while ci < segs.len {
+                let d = @sqrt(dist_sq_to_seg(mid_x, mid_y, segs[ci]));
+                if path.is_finite_f32(d) && d <= cover_r {
+                    full_cover = true;
+                    break;
+                }
+                ci = ci +% 1_usize;
+            }
+        }
+        if full_cover {
+            var fy_u: usize = 0_usize;
+            while fy_u < target.h {
+                var fx_u: usize = 0_usize;
+                while fx_u < target.w {
+                    blend_pixel(acc, target, fx_u, fy_u, 1.0_f32);
+                    fx_u = fx_u +% 1_usize;
+                }
+                fy_u = fy_u +% 1_usize;
+            }
+            return;
+        }
+        try raster_stroke_expanded(alloc, scratch, half_w, path.LINE_CAP_ROUND, path.LINE_JOIN_ROUND, 4.0_f32, target, acc);
+        return;
+    }
+
+    // Fall back to O(edges) scanline expander when many segments & thick stroke avoid SDF quadratic blowup
+    if segs.len > 512_usize && half_w > 8.0_f32 {
+        try raster_stroke_expanded(alloc, scratch, half_w, path.LINE_CAP_ROUND, path.LINE_JOIN_ROUND, 4.0_f32, target, acc);
+        return;
+    }
+
+    var min_xf = segs[0_usize].min_x;
+    var max_xf = segs[0_usize].max_x;
+    var min_yf = segs[0_usize].min_y;
+    var max_yf = segs[0_usize].max_y;
+    var k: usize = 1_usize;
+    while k < segs.len {
+        if segs[k].min_x < min_xf { min_xf = segs[k].min_x; }
+        if segs[k].max_x > max_xf { max_xf = segs[k].max_x; }
+        if segs[k].min_y < min_yf { min_yf = segs[k].min_y; }
+        if segs[k].max_y > max_yf { max_yf = segs[k].max_y; }
+        k = k +% 1_usize;
+    }
+    if !path.is_finite_f32(min_xf) || !path.is_finite_f32(max_xf)
+        || !path.is_finite_f32(min_yf) || !path.is_finite_f32(max_yf) {
+        return;
+    }
+    if max_xf <= 0.0_f32 || min_xf >= wf || max_yf <= 0.0_f32 || min_yf >= hf {
+        return;
+    }
+
+    let w_i32 = target.w.trunc.[u32]().bitcast.[i32]();
+    let h_i32 = target.h.trunc.[u32]().bitcast.[i32]();
+    let x0 = clamp_i32(floor_i32(math_vec.clamp_f32(min_xf, 0.0_f32, wf)), 0_i32, w_i32);
+    let x1 = clamp_i32(ceil_i32(math_vec.clamp_f32(max_xf, 0.0_f32, wf)), 0_i32, w_i32);
+    let y0 = clamp_i32(floor_i32(math_vec.clamp_f32(min_yf, 0.0_f32, hf)), 0_i32, h_i32);
+    let y1 = clamp_i32(ceil_i32(math_vec.clamp_f32(max_yf, 0.0_f32, hf)), 0_i32, h_i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let outer_lim = half_w + 0.75_f32;
+    let outer_lim_sq = outer_lim * outer_lim;
+
+    var y = y0;
+    while y < y1 {
+        let fy = y.to_float.[f32]();
+        let cy = fy + 0.5_f32;
+        let py_u = y.bitcast.[u32]().widen.[usize]();
+
+        // Row-level segment culling (O(segs) once per scanline)
+        scratch.row_seg_idx.clear();
+        var ri: usize = 0_usize;
+        while ri < segs.len {
+            if cy >= segs[ri].min_y && cy <= segs[ri].max_y {
+                try scratch.row_seg_idx.push(alloc, ri.trunc.[u32]());
+            }
+            ri = ri +% 1_usize;
+        }
+        let ridx = scratch.row_seg_idx.as_slice();
+        if ridx.len > 0_usize {
+            var x = x0;
+            while x < x1 {
+                let fx = x.to_float.[f32]();
+                let cx = fx + 0.5_f32;
+
+                // Gather segments overlapping this pixel + compute coarse center distance
+                scratch.px_seg_idx.clear();
+                var min_d2: f32 = 1.0e30_f32;
+                var j: usize = 0_usize;
+                while j < ridx.len {
+                    let idx = ridx[j].widen.[usize]();
+                    if idx < segs.len {
+                        let sg = segs[idx];
+                        if cx >= sg.min_x && cx <= sg.max_x {
+                            try scratch.px_seg_idx.push(alloc, idx.trunc.[u32]());
+                            let d2 = dist_sq_to_seg(cx, cy, sg);
+                            if d2 < min_d2 {
+                                min_d2 = d2;
+                            }
+                        }
+                    }
+                    j = j +% 1_usize;
+                }
+
+                if min_d2 < outer_lim_sq {
+                    let d_c = @sqrt(min_d2) - half_w;
+                    let px_u = x.bitcast.[u32]().widen.[usize]();
+                    if d_c <= -0.75_f32 {
+                        blend_pixel(acc, target, px_u, py_u, 1.0_f32);
+                    } else if d_c < 0.75_f32 {
+                        // Edge pixel: exact 4x4 subpixel-analytical capsule integration
+                        let pidx = scratch.px_seg_idx.as_slice();
+                        var cov_sum: f32 = 0.0_f32;
+                        var sy_i: u32 = 0_u32;
+                        while sy_i < 4_u32 {
+                            let sy = fy + (sy_i.to_float.[f32]() + 0.5_f32) * 0.25_f32;
+                            var sx_i: u32 = 0_u32;
+                            while sx_i < 4_u32 {
+                                let sx = fx + (sx_i.to_float.[f32]() + 0.5_f32) * 0.25_f32;
+                                var sd2: f32 = 1.0e30_f32;
+                                var m: usize = 0_usize;
+                                while m < pidx.len {
+                                    let idx = pidx[m].widen.[usize]();
+                                    if idx < segs.len {
+                                        let d2 = dist_sq_to_seg(sx, sy, segs[idx]);
+                                        if d2 < sd2 {
+                                            sd2 = d2;
+                                        }
+                                    }
+                                    m = m +% 1_usize;
+                                }
+                                let sd = @sqrt(sd2) - half_w;
+                                cov_sum = cov_sum + math_vec.clamp_f32(0.5_f32 - sd * 4.0_f32, 0.0_f32, 1.0_f32);
+                                sx_i = sx_i +% 1_u32;
+                            }
+                            sy_i = sy_i +% 1_u32;
+                        }
+                        let cov = cov_sum * 0.0625_f32;
+                        if cov > 1.0e-5_f32 {
+                            blend_pixel(acc, target, px_u, py_u, cov);
+                        }
+                    }
+                }
+                x = x +% 1_i32;
+            }
+        }
+        y = y +% 1_i32;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Positive-Winding Convex Stroke Expander (Butt/Square/Round Caps, Miter/Bevel/Round Joins)
+// ---------------------------------------------------------------------------
+
+fn emit_pos_tri(
+    alloc: *mut AllocCap,
+    edges: *mut col.DynBuf[ScanEdge],
+    ax: f32, ay: f32,
+    bx: f32, by: f32,
+    cx: f32, cy: f32,
+) -> !OutOfMemory {
+    let area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if math.abs_f32(area2) < 1.0e-7_f32 {
+        return;
+    }
+    if area2 > 0.0_f32 {
+        try push_scan_edge(alloc, edges, ax, ay, bx, by);
+        try push_scan_edge(alloc, edges, bx, by, cx, cy);
+        try push_scan_edge(alloc, edges, cx, cy, ax, ay);
+    } else {
+        try push_scan_edge(alloc, edges, ax, ay, cx, cy);
+        try push_scan_edge(alloc, edges, cx, cy, bx, by);
+        try push_scan_edge(alloc, edges, bx, by, ax, ay);
+    }
+    return;
+}
+
+fn emit_pos_quad(
+    alloc: *mut AllocCap,
+    edges: *mut col.DynBuf[ScanEdge],
+    x0: f32, y0: f32,
+    x1: f32, y1: f32,
+    x2: f32, y2: f32,
+    x3: f32, y3: f32,
+) -> !OutOfMemory {
+    let area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if area2 >= 0.0_f32 {
+        try push_scan_edge(alloc, edges, x0, y0, x1, y1);
+        try push_scan_edge(alloc, edges, x1, y1, x2, y2);
+        try push_scan_edge(alloc, edges, x2, y2, x3, y3);
+        try push_scan_edge(alloc, edges, x3, y3, x0, y0);
+    } else {
+        try push_scan_edge(alloc, edges, x0, y0, x3, y3);
+        try push_scan_edge(alloc, edges, x3, y3, x2, y2);
+        try push_scan_edge(alloc, edges, x2, y2, x1, y1);
+        try push_scan_edge(alloc, edges, x1, y1, x0, y0);
+    }
+    return;
+}
+
+fn emit_round_arc_fan(
+    alloc: *mut AllocCap,
+    edges: *mut col.DynBuf[ScanEdge],
+    cx: f32, cy: f32,
+    radius: f32,
+    a0: f64,
+    sweep: f64,
+) -> !OutOfMemory {
+    let abs_sw = math.abs_f64(sweep);
+    if abs_sw < 1.0e-5_f64 {
+        return;
+    }
+    // At least 1 step per ~15 degrees (0.26 rad), capped [2..24]
+    let steps_f = math.ceil_f64(abs_sw / 0.26_f64);
+    var steps: u32 = steps_f.trunc_to_int.[i32]().bitcast.[u32]();
+    if steps < 2_u32 { steps = 2_u32; }
+    if steps > 24_u32 { steps = 24_u32; }
+    let da = sweep / steps.to_float.[f64]();
+    var px = cx + (math.cos(a0).trunc.[f32]()) * radius;
+    var py = cy + (math.sin(a0).trunc.[f32]()) * radius;
+    var i: u32 = 1_u32;
+    while i <= steps {
+        let ang = a0 + da * i.to_float.[f64]();
+        let nx = cx + (math.cos(ang).trunc.[f32]()) * radius;
+        let ny = cy + (math.sin(ang).trunc.[f32]()) * radius;
+        try emit_pos_tri(alloc, edges, cx, cy, px, py, nx, ny);
+        px = nx;
+        py = ny;
+        i = i +% 1_u32;
+    }
+    return;
+}
+
+fn emit_join(
+    alloc: *mut AllocCap,
+    edges: *mut col.DynBuf[ScanEdge],
+    vx: f32, vy: f32,
+    t0x: f32, t0y: f32,
+    t1x: f32, t1y: f32,
+    hw: f32,
+    join_kind: u8,
+    miter_limit: f32,
+) -> !OutOfMemory {
+    let cross = t0x * t1y - t0y * t1x;
+    let dot = t0x * t1x + t0y * t1y;
+    if math.abs_f32(cross) < 1.0e-5_f32 && dot > 0.0_f32 {
+        return; // Collinear forward
+    }
+    if math.abs_f32(cross) < 1.0e-4_f32 && dot < -0.99_f32 {
+        if join_kind == path.LINE_JOIN_ROUND {
+            try emit_cap(alloc, edges, vx, vy, t0x, t0y, hw, path.LINE_CAP_ROUND);
+        }
+        return;
+    }
+    let n0x = -t0y;
+    let n0y = t0x;
+    let n1x = -t1y;
+    let n1y = t1x;
+
+    // Outer corner lies on side `-sign(cross)` of left normal N
+    let side: f32 = if cross < 0.0_f32 { 1.0_f32 } else { -1.0_f32 };
+    let on0x = n0x * side;
+    let on0y = n0y * side;
+    let on1x = n1x * side;
+    let on1y = n1y * side;
+    let ax = vx + on0x * hw;
+    let ay = vy + on0y * hw;
+    let bx = vx + on1x * hw;
+    let by = vy + on1y * hw;
+
+    if join_kind == path.LINE_JOIN_ROUND {
+        let a0 = math.atan2(on0y.widen.[f64](), on0x.widen.[f64]());
+        let a1 = math.atan2(on1y.widen.[f64](), on1x.widen.[f64]());
+        let two_pi = 6.2831853071795864769_f64;
+        var sw = a1 - a0;
+        // Enforce outer arc sweep sign directly from `cross` (never takes reflex arc near +/-pi)
+        if cross > 0.0_f32 {
+            if sw < 0.0_f64 { sw = sw + two_pi; }
+        } else {
+            if sw > 0.0_f64 { sw = sw - two_pi; }
+        }
+        try emit_round_arc_fan(alloc, edges, vx, vy, hw, a0, sw);
+        return;
+    }
+
+    if join_kind == path.LINE_JOIN_MITER {
+        // Miter intersection of ray (A + u*T0) and (B - w*T1):
+        // Midpoint normal direction is bisector = (on0 + on1), sin(theta/2) = |(on0 + on1)| / 2
+        let bisx = on0x + on1x;
+        let bisy = on0y + on1y;
+        let bis_len_sq = bisx * bisx + bisy * bisy;
+        if bis_len_sq > 1.0e-6_f32 {
+            let bis_len = @sqrt(bis_len_sq);
+            // Distance from vertex to miter tip = hw / (bis_len * 0.5) = 2 * hw / bis_len
+            let ratio = 2.0_f32 / bis_len;
+            if ratio <= miter_limit {
+                let scale = (hw * ratio) / bis_len;
+                let mx = vx + bisx * scale;
+                let my = vy + bisy * scale;
+                try emit_pos_quad(alloc, edges, vx, vy, ax, ay, mx, my, bx, by);
+                return;
+            }
+        }
+    }
+
+    // Bevel join (or miter fallback when miter_limit exceeded)
+    try emit_pos_tri(alloc, edges, vx, vy, ax, ay, bx, by);
+    return;
+}
+
+fn emit_cap(
+    alloc: *mut AllocCap,
+    edges: *mut col.DynBuf[ScanEdge],
+    px: f32, py: f32,
+    out_tx: f32, out_ty: f32,
+    hw: f32,
+    cap_kind: u8,
+) -> !OutOfMemory {
+    if cap_kind == path.LINE_CAP_BUTT {
+        return;
+    }
+    let nx = -out_ty;
+    let ny = out_tx;
+    if cap_kind == path.LINE_CAP_SQUARE {
+        let a0x = px + nx * hw;
+        let a0y = py + ny * hw;
+        let a1x = a0x + out_tx * hw;
+        let a1y = a0y + out_ty * hw;
+        let b1x = px - nx * hw + out_tx * hw;
+        let b1y = py - ny * hw + out_ty * hw;
+        let b0x = px - nx * hw;
+        let b0y = py - ny * hw;
+        try emit_pos_quad(alloc, edges, a0x, a0y, a1x, a1y, b1x, b1y, b0x, b0y);
+    } else if cap_kind == path.LINE_CAP_ROUND {
+        let a0 = math.atan2(ny.widen.[f64](), nx.widen.[f64]());
+        let pi = 3.14159265358979323846_f64;
+        // Sweep semicircle through `out_t` direction
+        try emit_round_arc_fan(alloc, edges, px, py, hw, a0, -pi);
+    }
+    return;
+}
+
+struct SegDir {
+    x0: f32; y0: f32;
+    x1: f32; y1: f32;
+    tx: f32; ty: f32;
+}
+
+fn raster_stroke_expanded(
+    alloc: *mut AllocCap,
+    scratch: *mut RasterScratch,
+    half_w: f32,
+    cap_kind: u8,
+    join_kind: u8,
+    miter_limit: f32,
+    target: PaintTarget,
+    acc: *mut [f32],
+) -> !OutOfMemory {
+    let pts = scratch.pts.as_slice();
+    let spans = scratch.spans.as_slice();
+    scratch.edges.clear();
+
+    var seg_dirs = try col.DynBuf.[SegDir].init(alloc, 32_usize);
+    errdefer seg_dirs.destroy(alloc);
+
+    var si: usize = 0_usize;
+    while si < spans.len {
+        let sp = spans[si];
+        let start = sp.start.widen.[usize]();
+        let slen = sp.len.widen.[usize]();
+        if slen >= 1_usize && start <= pts.len && slen <= pts.len - start {
+            let end = start + slen;
+            seg_dirs.clear();
+            var idx = start;
+            while idx + 1_usize < end {
+                let p0 = pts[idx];
+                let p1 = pts[idx + 1_usize];
+                let dx = p1.x - p0.x;
+                let dy = p1.y - p0.y;
+                let l = @sqrt(dx * dx + dy * dy);
+                if l > 1.0e-5_f32 {
+                    let inv = 1.0_f32 / l;
+                    try seg_dirs.push(alloc, SegDir.{ x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, tx: dx * inv, ty: dy * inv });
+                }
+                idx = idx +% 1_usize;
+            }
+            if sp.closed && slen >= 2_usize {
+                let last = pts[end - 1_usize];
+                let first = pts[start];
+                let dx = first.x - last.x;
+                let dy = first.y - last.y;
+                let l = @sqrt(dx * dx + dy * dy);
+                if l > 1.0e-5_f32 {
+                    let inv = 1.0_f32 / l;
+                    try seg_dirs.push(alloc, SegDir.{ x0: last.x, y0: last.y, x1: first.x, y1: first.y, tx: dx * inv, ty: dy * inv });
+                }
+            }
+
+            let sd = seg_dirs.as_slice();
+            if sd.len == 0_usize {
+                // Zero-length subpath (dot) with explicit endpoint or close
+                if slen >= 2_usize || sp.closed {
+                    let p0 = pts[start];
+                    if cap_kind == path.LINE_CAP_ROUND {
+                        try emit_round_arc_fan(alloc, &mut scratch.edges, p0.x, p0.y, half_w, 0.0_f64, 6.283185307179586_f64);
+                    } else if cap_kind == path.LINE_CAP_SQUARE {
+                        try emit_pos_quad(
+                            alloc, &mut scratch.edges,
+                            p0.x - half_w, p0.y - half_w,
+                            p0.x + half_w, p0.y - half_w,
+                            p0.x + half_w, p0.y + half_w,
+                            p0.x - half_w, p0.y + half_w,
+                        );
+                    }
+                }
+            } else {
+                // Emit oriented segment quads
+                var k: usize = 0_usize;
+                while k < sd.len {
+                    let s = sd[k];
+                    let nx = -s.ty * half_w;
+                    let ny = s.tx * half_w;
+                    try emit_pos_quad(
+                        alloc, &mut scratch.edges,
+                        s.x0 + nx, s.y0 + ny,
+                        s.x1 + nx, s.y1 + ny,
+                        s.x1 - nx, s.y1 - ny,
+                        s.x0 - nx, s.y0 - ny,
+                    );
+                    k = k +% 1_usize;
+                }
+
+                // Emit joins between consecutive segments
+                var j: usize = 0_usize;
+                while j + 1_usize < sd.len {
+                    let s0 = sd[j];
+                    let s1 = sd[j + 1_usize];
+                    try emit_join(alloc, &mut scratch.edges, s0.x1, s0.y1, s0.tx, s0.ty, s1.tx, s1.ty, half_w, join_kind, miter_limit);
+                    j = j +% 1_usize;
+                }
+
+                if sp.closed && sd.len >= 2_usize {
+                    let slast = sd[sd.len - 1_usize];
+                    let sfirst = sd[0_usize];
+                    try emit_join(alloc, &mut scratch.edges, slast.x1, slast.y1, slast.tx, slast.ty, sfirst.tx, sfirst.ty, half_w, join_kind, miter_limit);
+                } else if !sp.closed {
+                    let sfirst = sd[0_usize];
+                    let slast = sd[sd.len - 1_usize];
+                    try emit_cap(alloc, &mut scratch.edges, sfirst.x0, sfirst.y0, -sfirst.tx, -sfirst.ty, half_w, cap_kind);
+                    try emit_cap(alloc, &mut scratch.edges, slast.x1, slast.y1, slast.tx, slast.ty, half_w, cap_kind);
+                }
+            }
+        }
+        si = si +% 1_usize;
+    }
+
+    try raster_edges_scanline(alloc, scratch, path.FILL_RULE_NONZERO, target, acc);
+    seg_dirs.destroy(alloc);
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Shape Pipeline & Output Conversion (R8 & Straight RGBA8)
+// ---------------------------------------------------------------------------
+
+fn compute_vb_xform(vb_x: f32, vb_y: f32, vb_w: f32, vb_h: f32, w: u32, h: u32) -> path.Transform2D {
+    let bw = if path.is_finite_f32(vb_w) && vb_w > 1.0e-5_f32 { vb_w } else { 24.0_f32 };
+    let bh = if path.is_finite_f32(vb_h) && vb_h > 1.0e-5_f32 { vb_h } else { 24.0_f32 };
+    let bx = if path.is_finite_f32(vb_x) { vb_x } else { 0.0_f32 };
+    let by = if path.is_finite_f32(vb_y) { vb_y } else { 0.0_f32 };
+    let wf = w.to_float.[f32]();
+    let hf = h.to_float.[f32]();
+    let s = math_vec.min_f32(wf / bw, hf / bh);
+    let ox = (wf - bw * s) * 0.5_f32 - bx * s;
+    let oy = (hf - bh * s) * 0.5_f32 - by * s;
+    return path.Transform2D.{ a: s, b: 0.0_f32, c: 0.0_f32, d: s, e: ox, f: oy };
+}
+
+fn resolve_tint(
+    mode: u8,
+    literal: color.Rgba,
+    layer_op: f32,
+    shape_op: f32,
+    primary_tint: color.Rgba,
+    secondary_tint: color.Rgba,
+) -> color.Rgba {
+    let op = math_vec.clamp_f32(layer_op * shape_op, 0.0_f32, 1.0_f32);
+    if mode == path.TINT_PRIMARY {
+        return color.Rgba.new(primary_tint.r, primary_tint.g, primary_tint.b, primary_tint.a * op);
+    }
+    if mode == path.TINT_SECONDARY {
+        return color.Rgba.new(secondary_tint.r, secondary_tint.g, secondary_tint.b, secondary_tint.a * literal.a * op);
+    }
+    return color.Rgba.new(literal.r, literal.g, literal.b, literal.a * op);
+}
+
+fn raster_shapes_internal(
+    alloc: *mut AllocCap,
+    vb_x: f32, vb_y: f32, vb_w: f32, vb_h: f32,
+    shapes: *[path.ShapeRec],
+    cmds: *[path.PathCmd],
+    w: u32, h: u32,
+    stroke_scale_in: f32,
+    is_rgba: bool,
+    primary_tint: color.Rgba,
+    secondary_tint: color.Rgba,
+    acc: *mut [f32],
+) -> !OutOfMemory {
+    let wu = w.widen.[usize]();
+    let hu = h.widen.[usize]();
+    var scratch = try RasterScratch.init(alloc, wu);
+    errdefer scratch.destroy(alloc);
+
+    let vb_xform = compute_vb_xform(vb_x, vb_y, vb_w, vb_h, w, h);
+    let s_scale = if path.is_finite_f32(stroke_scale_in) && stroke_scale_in > 0.0_f32 { stroke_scale_in } else { 1.0_f32 };
+    let flat_tol: f32 = 0.12_f32;
+    let wf = w.to_float.[f32]();
+    let hf = h.to_float.[f32]();
+    let diag = @sqrt(wf * wf + hf * hf) + 4.0_f32;
+
+    var si: usize = 0_usize;
+    while si < shapes.len {
+        let sh = &shapes[si];
+        if sh.opacity > 1.0e-4_f32 && sh.cmd_len > 0_u32 {
+            let total_xform = vb_xform.mul(&sh.xform);
+            if total_xform.is_finite() {
+                let eff_w = if sh.has_stroke && path.is_finite_f32(sh.stroke_width) && sh.stroke_width > 1.0e-5_f32 {
+                    let ew = sh.stroke_width * total_xform.approx_scale() * s_scale;
+                    if path.is_finite_f32(ew) && ew > 1.0e-4_f32 { ew } else { 0.0_f32 }
+                } else {
+                    0.0_f32
+                };
+                let clip_pad = if eff_w > 0.0_f32 {
+                    math_vec.clamp_f32(eff_w * 0.5_f32 + 4.0_f32, 4.0_f32, diag)
+                } else {
+                    4.0_f32
+                };
+                try path.flatten_commands(
+                    alloc, cmds,
+                    sh.cmd_start.widen.[usize](),
+                    sh.cmd_len.widen.[usize](),
+                    &total_xform,
+                    flat_tol,
+                    -clip_pad, -clip_pad,
+                    wf + clip_pad, hf + clip_pad,
+                    &mut scratch.pts,
+                    &mut scratch.spans,
+                );
+
+                // 1. Fill pass
+                if sh.has_fill {
+                    let fc = if is_rgba {
+                        resolve_tint(sh.fill_tint_mode, sh.fill, sh.fill_opacity, sh.opacity, primary_tint, secondary_tint)
+                    } else {
+                        let fa = sh.fill.a * sh.fill_opacity * sh.opacity;
+                        color.Rgba.new(1.0_f32, 1.0_f32, 1.0_f32, math_vec.clamp_f32(fa, 0.0_f32, 1.0_f32))
+                    };
+                    if fc.a > 1.0e-4_f32 {
+                        try build_fill_edges(alloc, scratch.pts.as_slice(), scratch.spans.as_slice(), &mut scratch.edges);
+                        let tgt = PaintTarget.{ is_rgba: is_rgba, w: wu, h: hu, r: fc.r, g: fc.g, b: fc.b, a: fc.a };
+                        try raster_edges_scanline(alloc, &mut scratch, sh.fill_rule, tgt, acc);
+                    }
+                }
+
+                // 2. Stroke pass
+                if eff_w > 1.0e-4_f32 {
+                    let sc = if is_rgba {
+                        resolve_tint(sh.stroke_tint_mode, sh.stroke, sh.stroke_opacity, sh.opacity, primary_tint, secondary_tint)
+                    } else {
+                        let sa = sh.stroke.a * sh.stroke_opacity * sh.opacity;
+                        color.Rgba.new(1.0_f32, 1.0_f32, 1.0_f32, math_vec.clamp_f32(sa, 0.0_f32, 1.0_f32))
+                    };
+                    if sc.a > 1.0e-4_f32 {
+                        let half_w = eff_w * 0.5_f32;
+                        let tgt = PaintTarget.{ is_rgba: is_rgba, w: wu, h: hu, r: sc.r, g: sc.g, b: sc.b, a: sc.a };
+                        if sh.line_cap == path.LINE_CAP_ROUND && sh.line_join == path.LINE_JOIN_ROUND {
+                            try raster_stroke_sdf_round(alloc, &mut scratch, half_w, tgt, acc);
+                        } else {
+                            try raster_stroke_expanded(alloc, &mut scratch, half_w, sh.line_cap, sh.line_join, sh.miter_limit, tgt, acc);
+                        }
+                    }
+                }
+            }
+        }
+        si = si +% 1_usize;
+    }
+
+    scratch.destroy(alloc);
+    return;
+}
+
+/// Rasterize shapes into monochrome R8 coverage `[0..255]`.
+pub fn rasterize_r8(
+    alloc: *mut AllocCap,
+    vb_x: f32, vb_y: f32, vb_w: f32, vb_h: f32,
+    shapes: *[path.ShapeRec],
+    cmds: *[path.PathCmd],
+    out_r8: *mut [u8],
+    w: u32, h: u32,
+    stroke_scale: f32,
+) -> !OutOfMemory {
+    if w == 0_u32 || h == 0_u32 {
+        return;
+    }
+    if w > MAX_DIM || h > MAX_DIM {
+        return .OutOfMemory;
+    }
+    let total_px = w.widen.[usize]() *% h.widen.[usize]();
+    let clear_n = if total_px < out_r8.len { total_px } else { out_r8.len };
+    var zi: usize = 0_usize;
+    while zi < clear_n {
+        out_r8[zi] = 0_u8;
+        zi = zi +% 1_usize;
+    }
+    if out_r8.len < total_px || shapes.len == 0_usize {
+        return;
+    }
+
+    var acc = try col.DynBuf.[f32].init(alloc, total_px);
+    errdefer acc.destroy(alloc);
+    var ai: usize = 0_usize;
+    while ai < total_px {
+        try acc.push(alloc, 0.0_f32);
+        ai = ai +% 1_usize;
+    }
+
+    try raster_shapes_internal(
+        alloc, vb_x, vb_y, vb_w, vb_h, shapes, cmds, w, h, stroke_scale,
+        false, color.Rgba.white(), color.Rgba.white(),
+        acc.as_mut_slice(),
+    );
+
+    let acc_ro = acc.as_slice();
+    var oi: usize = 0_usize;
+    while oi < clear_n && oi < acc_ro.len {
+        out_r8[oi] = f32_to_u8(acc_ro[oi]);
+        oi = oi +% 1_usize;
+    }
+    acc.destroy(alloc);
+    return;
+}
+
+/// Rasterize shapes into straight RGBA8 (`w * h * 4` bytes) with primary/secondary tinting.
+pub fn rasterize_rgba8(
+    alloc: *mut AllocCap,
+    vb_x: f32, vb_y: f32, vb_w: f32, vb_h: f32,
+    shapes: *[path.ShapeRec],
+    cmds: *[path.PathCmd],
+    out_rgba8: *mut [u8],
+    w: u32, h: u32,
+    stroke_scale: f32,
+    primary_tint: color.Rgba,
+    secondary_tint: color.Rgba,
+) -> !OutOfMemory {
+    if w == 0_u32 || h == 0_u32 {
+        return;
+    }
+    if w > MAX_DIM || h > MAX_DIM {
+        return .OutOfMemory;
+    }
+    let total_px = w.widen.[usize]() *% h.widen.[usize]();
+    let total_bytes = total_px *% 4_usize;
+    let clear_n = if total_bytes < out_rgba8.len { total_bytes } else { out_rgba8.len };
+    var zi: usize = 0_usize;
+    while zi < clear_n {
+        out_rgba8[zi] = 0_u8;
+        zi = zi +% 1_usize;
+    }
+    if out_rgba8.len < total_bytes || shapes.len == 0_usize {
+        return;
+    }
+
+    var acc = try col.DynBuf.[f32].init(alloc, total_bytes);
+    errdefer acc.destroy(alloc);
+    var ai: usize = 0_usize;
+    while ai < total_bytes {
+        try acc.push(alloc, 0.0_f32);
+        ai = ai +% 1_usize;
+    }
+
+    try raster_shapes_internal(
+        alloc, vb_x, vb_y, vb_w, vb_h, shapes, cmds, w, h, stroke_scale,
+        true, primary_tint, secondary_tint,
+        acc.as_mut_slice(),
+    );
+
+    // Unpremultiply float RGBA -> straight RGBA8 output
+    let acc_ro = acc.as_slice();
+    var p: usize = 0_usize;
+    while p < total_px {
+        let off = p *% 4_usize;
+        if out_rgba8.len >= 4_usize && acc_ro.len >= 4_usize
+            && off <= out_rgba8.len - 4_usize && off <= acc_ro.len - 4_usize {
+            let pa = acc_ro[off + 3_usize];
+            if pa <= 1.0e-5_f32 {
+                out_rgba8[off] = 0_u8;
+                out_rgba8[off + 1_usize] = 0_u8;
+                out_rgba8[off + 2_usize] = 0_u8;
+                out_rgba8[off + 3_usize] = 0_u8;
+            } else {
+                let inv_a = 1.0_f32 / pa;
+                out_rgba8[off] = f32_to_u8(acc_ro[off] * inv_a);
+                out_rgba8[off + 1_usize] = f32_to_u8(acc_ro[off + 1_usize] * inv_a);
+                out_rgba8[off + 2_usize] = f32_to_u8(acc_ro[off + 2_usize] * inv_a);
+                out_rgba8[off + 3_usize] = f32_to_u8(pa);
+            }
+        }
+        p = p +% 1_usize;
+    }
+    acc.destroy(alloc);
+    return;
+}

@@ -1,0 +1,1520 @@
+module eon_text_tests.main;
+
+import core.col;
+import core.color;
+import core.math;
+import std.fs;
+import std.rt;
+import eon_gpu.scene;
+import eon_text.embedded_font;
+import eon_text.ttf;
+import eon_text.raster;
+import eon_text.atlas;
+import eon_text.shaper;
+import eon_text.specimen;
+import eon_text.lib as text_lib;
+
+fn fail(msg: *str) -> i32 {
+    rt.eprint_str("FAIL [eon_text]: ");
+    rt.eprint_str(msg);
+    rt.eprint_nl();
+    return 1_i32;
+}
+
+@inline
+fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    return math.abs_f32(a - b) <= eps;
+}
+
+fn bytes_eq(a: *[u8], b: *[u8]) -> bool {
+    if a.len != b.len { return false; }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] { return false; }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn bytes_eq_str(a: *[u8], s: *str) -> bool {
+    return bytes_eq(a, s.as_bytes());
+}
+
+fn is_valid_utf8(bytes: *[u8]) -> bool {
+    var idx: usize = 0_usize;
+    while idx < bytes.len {
+        let dec = shaper.next_codepoint(bytes, idx);
+        if dec.cp == 0xFFFD_u32 || dec.next_idx <= idx {
+            return false;
+        }
+        idx = dec.next_idx;
+    }
+    return true;
+}
+
+// ============================================================================
+// Binary Big-Endian SFNT Builder Helpers for Synthetic Font Tests
+// ============================================================================
+
+fn push_u8(buf: *mut col.DynBuf[u8], alloc: *mut AllocCap, v: u8) -> void ! OutOfMemory {
+    try buf.push(alloc, v);
+}
+
+fn push_u16(buf: *mut col.DynBuf[u8], alloc: *mut AllocCap, v: u16) -> void ! OutOfMemory {
+    try buf.push(alloc, (v >> 8_u16).trunc.[u8]());
+    try buf.push(alloc, (v & 0xFF_u16).trunc.[u8]());
+}
+
+fn push_i16(buf: *mut col.DynBuf[u8], alloc: *mut AllocCap, v: i16) -> void ! OutOfMemory {
+    try push_u16(buf, alloc, v.bitcast.[u16]());
+}
+
+fn push_u32(buf: *mut col.DynBuf[u8], alloc: *mut AllocCap, v: u32) -> void ! OutOfMemory {
+    try buf.push(alloc, (v >> 24_u32).trunc.[u8]());
+    try buf.push(alloc, ((v >> 16_u32) & 0xFF_u32).trunc.[u8]());
+    try buf.push(alloc, ((v >> 8_u32) & 0xFF_u32).trunc.[u8]());
+    try buf.push(alloc, (v & 0xFF_u32).trunc.[u8]());
+}
+
+fn push_zeros(buf: *mut col.DynBuf[u8], alloc: *mut AllocCap, n: usize) -> void ! OutOfMemory {
+    var i: usize = 0_usize;
+    while i < n {
+        try buf.push(alloc, 0_u8);
+        i = i +% 1_usize;
+    }
+}
+
+fn write_u32_at(buf: *mut col.DynBuf[u8], off: usize, v: u32) {
+    let sl = buf.as_mut_slice();
+    if sl.len >= 4_usize && off <= sl.len - 4_usize {
+        sl[off] = (v >> 24_u32).trunc.[u8]();
+        sl[off + 1_usize] = ((v >> 16_u32) & 0xFF_u32).trunc.[u8]();
+        sl[off + 2_usize] = ((v >> 8_u32) & 0xFF_u32).trunc.[u8]();
+        sl[off + 3_usize] = (v & 0xFF_u32).trunc.[u8]();
+    }
+}
+
+fn write_u16_at(buf: *mut col.DynBuf[u8], off: usize, v: u16) {
+    let sl = buf.as_mut_slice();
+    if sl.len >= 2_usize && off <= sl.len - 2_usize {
+        sl[off] = (v >> 8_u16).trunc.[u8]();
+        sl[off + 1_usize] = (v & 0xFF_u16).trunc.[u8]();
+    }
+}
+
+fn pad4(buf: *mut col.DynBuf[u8], alloc: *mut AllocCap) -> void ! OutOfMemory {
+    while (buf.len() & 3_usize) != 0_usize {
+        try buf.push(alloc, 0_u8);
+    }
+}
+
+struct TableRec {
+    tag: u32;
+    off: u32;
+    len: u32;
+}
+
+fn push_rec(recs: *mut [TableRec], cnt: *mut usize, tag: u32, off: usize, len: usize) {
+    let i = cnt.*;
+    if i < recs.len {
+        recs[i] = TableRec.{ tag: tag, off: off.trunc.[u32](), len: len.trunc.[u32]() };
+        cnt.* = i +% 1_usize;
+    }
+}
+
+/// Append minimal valid `head` (54 bytes), `hhea` (36 bytes), `maxp` (6 bytes),
+/// `cmap` (Format 4 mapping ASCII 32..126 -> gid 1..95), `hmtx` (`num_glyphs` entries),
+/// plus optional `loca`/`glyf` (for TrueType) into `buf` and fill `recs`.
+fn append_core_tables(
+    buf: *mut col.DynBuf[u8],
+    alloc: *mut AllocCap,
+    upm: u16,
+    num_glyphs: u16,
+    is_cff: bool,
+    recs: *mut [TableRec],
+    rec_cnt: *mut usize,
+) -> void ! OutOfMemory {
+    // 1. head (54 bytes)
+    try pad4(buf, alloc);
+    let head_off = buf.len();
+    try push_zeros(buf, alloc, 54_usize);
+    write_u16_at(buf, head_off +% 18_usize, upm);
+    write_u16_at(buf, head_off +% 50_usize, 0_u16); // short loca
+    let i0 = rec_cnt.*;
+    if i0 < recs.len {
+        recs[i0] = TableRec.{ tag: ttf.tag4(b'h', b'e', b'a', b'd'), off: head_off.trunc.[u32](), len: 54_u32 };
+        rec_cnt.* = i0 +% 1_usize;
+    }
+
+    // 2. hhea (36 bytes)
+    try pad4(buf, alloc);
+    let hhea_off = buf.len();
+    try push_zeros(buf, alloc, 36_usize);
+    write_u16_at(buf, hhea_off +% 4_usize, 800_i16.bitcast.[u16]());
+    write_u16_at(buf, hhea_off +% 6_usize, (-200_i16).bitcast.[u16]());
+    write_u16_at(buf, hhea_off +% 8_usize, 0_u16);
+    write_u16_at(buf, hhea_off +% 34_usize, num_glyphs);
+    let i1 = rec_cnt.*;
+    if i1 < recs.len {
+        recs[i1] = TableRec.{ tag: ttf.tag4(b'h', b'h', b'e', b'a'), off: hhea_off.trunc.[u32](), len: 36_u32 };
+        rec_cnt.* = i1 +% 1_usize;
+    }
+
+    // 3. maxp (6 bytes)
+    try pad4(buf, alloc);
+    let maxp_off = buf.len();
+    try push_u32(buf, alloc, 0x00005000_u32);
+    try push_u16(buf, alloc, num_glyphs);
+    let i2 = rec_cnt.*;
+    if i2 < recs.len {
+        recs[i2] = TableRec.{ tag: ttf.tag4(b'm', b'a', b'x', b'p'), off: maxp_off.trunc.[u32](), len: 6_u32 };
+        rec_cnt.* = i2 +% 1_usize;
+    }
+
+    // 4. cmap: Platform 3, Encoding 1, Format 4 with 2 segments:
+    //    seg 0: U+0020 (' ') .. U+007E ('~') -> delta = -31 (0xFFE1) so ' ' -> gid 1, '0' -> gid 17, 'A' -> gid 34
+    //    seg 1: 0xFFFF .. 0xFFFF -> delta = 1
+    try pad4(buf, alloc);
+    let cmap_off = buf.len();
+    try push_u16(buf, alloc, 0_u16); // version
+    try push_u16(buf, alloc, 1_u16); // numTables
+    try push_u16(buf, alloc, 3_u16); // platformID = Windows
+    try push_u16(buf, alloc, 1_u16); // encodingID = Unicode BMP
+    try push_u32(buf, alloc, 12_u32); // subtable offset
+    // Format 4 subtable (32 bytes)
+    try push_u16(buf, alloc, 4_u16);  // format
+    try push_u16(buf, alloc, 32_u16); // length
+    try push_u16(buf, alloc, 0_u16);  // language
+    try push_u16(buf, alloc, 4_u16);  // segCountX2 = 2 * 2
+    try push_u16(buf, alloc, 4_u16);  // searchRange
+    try push_u16(buf, alloc, 1_u16);  // entrySelector
+    try push_u16(buf, alloc, 0_u16);  // rangeShift
+    // endCode[2]
+    try push_u16(buf, alloc, 0x007E_u16);
+    try push_u16(buf, alloc, 0xFFFF_u16);
+    try push_u16(buf, alloc, 0_u16); // reservedPad
+    // startCode[2]
+    try push_u16(buf, alloc, 0x0020_u16);
+    try push_u16(buf, alloc, 0xFFFF_u16);
+    // idDelta[2]
+    try push_i16(buf, alloc, -31_i16);
+    try push_i16(buf, alloc, 1_i16);
+    // idRangeOffset[2]
+    try push_u16(buf, alloc, 0_u16);
+    try push_u16(buf, alloc, 0_u16);
+    let cmap_len = buf.len() -| cmap_off;
+    let i3 = rec_cnt.*;
+    if i3 < recs.len {
+        recs[i3] = TableRec.{ tag: ttf.tag4(b'c', b'm', b'a', b'p'), off: cmap_off.trunc.[u32](), len: cmap_len.trunc.[u32]() };
+        rec_cnt.* = i3 +% 1_usize;
+    }
+
+    // 5. hmtx: default advance 500 for every glyph (customizable afterwards by tests)
+    try pad4(buf, alloc);
+    let hmtx_off = buf.len();
+    var gi: u16 = 0_u16;
+    while gi < num_glyphs {
+        try push_u16(buf, alloc, 500_u16);
+        try push_i16(buf, alloc, 0_i16);
+        gi = gi +% 1_u16;
+    }
+    let hmtx_len = buf.len() -| hmtx_off;
+    let i4 = rec_cnt.*;
+    if i4 < recs.len {
+        recs[i4] = TableRec.{ tag: ttf.tag4(b'h', b'm', b't', b'x'), off: hmtx_off.trunc.[u32](), len: hmtx_len.trunc.[u32]() };
+        rec_cnt.* = i4 +% 1_usize;
+    }
+
+    if !is_cff {
+        // 6. loca (short: (num_glyphs + 1) * 2 bytes, all zero = empty glyphs)
+        try pad4(buf, alloc);
+        let loca_off = buf.len();
+        try push_zeros(buf, alloc, (num_glyphs.widen.[usize]() +% 1_usize) *% 2_usize);
+        let loca_len = buf.len() -| loca_off;
+        let i5 = rec_cnt.*;
+        if i5 < recs.len {
+            recs[i5] = TableRec.{ tag: ttf.tag4(b'l', b'o', b'c', b'a'), off: loca_off.trunc.[u32](), len: loca_len.trunc.[u32]() };
+            rec_cnt.* = i5 +% 1_usize;
+        }
+
+        // 7. glyf (4 zero bytes)
+        try pad4(buf, alloc);
+        let glyf_off = buf.len();
+        try push_zeros(buf, alloc, 4_usize);
+        let i6 = rec_cnt.*;
+        if i6 < recs.len {
+            recs[i6] = TableRec.{ tag: ttf.tag4(b'g', b'l', b'y', b'f'), off: glyf_off.trunc.[u32](), len: 4_u32 };
+            rec_cnt.* = i6 +% 1_usize;
+        }
+    }
+}
+
+fn write_sfnt_dir_at(buf: *mut col.DynBuf[u8], dir_off: usize, sfnt_tag: u32, recs: *[TableRec], n_recs: usize) {
+    write_u32_at(buf, dir_off, sfnt_tag);
+    write_u16_at(buf, dir_off +% 4_usize, n_recs.trunc.[u16]());
+    var i: usize = 0_usize;
+    while i < n_recs && i < recs.len {
+        let p = dir_off +% 12_usize +% i *% 16_usize;
+        write_u32_at(buf, p, recs[i].tag);
+        write_u32_at(buf, p +% 4_usize, 0_u32);
+        write_u32_at(buf, p +% 8_usize, recs[i].off);
+        write_u32_at(buf, p +% 12_usize, recs[i].len);
+        i = i +% 1_usize;
+    }
+}
+
+// ============================================================================
+// Test 1: Embedded Fonts (`name`, `OS/2`, `has_script_coverage`)
+// ============================================================================
+
+fn test_embedded_font_meta(alloc: *mut AllocCap) -> bool {
+    var sans_buf = col.DynBuf.[u8].init(alloc, embedded_font.FONT_UI_SANS_LEN) catch { return false; };
+    var i: usize = 0_usize;
+    while i < embedded_font.FONT_UI_SANS_LEN {
+        sans_buf.push(alloc, 0_u8) catch { sans_buf.destroy(alloc); return false; };
+        i = i +% 1_usize;
+    }
+    _ = embedded_font.decode_b64(embedded_font.FONT_UI_SANS_B64, sans_buf.as_mut_slice());
+
+    let f = ttf.TtfFont.parse(sans_buf.as_slice());
+    if !f.valid || f.is_cff_otf || f.units_per_em == 0_u16 || f.num_glyphs == 0_u16 {
+        sans_buf.destroy(alloc);
+        return false;
+    }
+    if ttf.ttc_face_count(sans_buf.as_slice()) != 1_u32 { sans_buf.destroy(alloc); return false; }
+
+    // Embedded minimal subset strips `name`/`OS/2` for compactness: verify graceful empty return
+    // if absent, or valid UTF-8 / Latin metadata if present.
+    let nm = f.read_name_meta(sans_buf.as_slice());
+    if f.off_name == 0_usize {
+        if !nm.family.is_empty() { sans_buf.destroy(alloc); return false; }
+    } else if nm.family.is_empty() || !is_valid_utf8(nm.family.as_bytes()) {
+        sans_buf.destroy(alloc);
+        return false;
+    }
+
+    let os2 = f.read_os2_meta(sans_buf.as_slice());
+    if f.off_os2 == 0_usize {
+        if os2.valid { sans_buf.destroy(alloc); return false; }
+    } else if !os2.valid || !os2.has_latin {
+        sans_buf.destroy(alloc);
+        return false;
+    }
+
+    // Verify real legacy `kern` Format 0 lookup & script coverage on embedded Liberation Sans
+    let g_a = f.glyph_index(sans_buf.as_slice(), 0x0041_u32); // 'A'
+    let g_v = f.glyph_index(sans_buf.as_slice(), 0x0056_u32); // 'V'
+    if g_a == 0_u16 || g_v == 0_u16 { sans_buf.destroy(alloc); return false; }
+    if f.kern_advance(sans_buf.as_slice(), g_a, g_v) >= 0_i32 { sans_buf.destroy(alloc); return false; }
+    if !f.has_script_coverage(sans_buf.as_slice(), 0x0041_u32) { sans_buf.destroy(alloc); return false; }
+    if f.has_script_coverage(sans_buf.as_slice(), 0x10FFFF_u32) { sans_buf.destroy(alloc); return false; }
+
+    sans_buf.destroy(alloc);
+    return true;
+}
+
+// ============================================================================
+// Test 2: Synthetic UTF-16BE + Surrogates + MacRoman `name` & `OS/2` + `'OTTO'`
+// ============================================================================
+
+fn test_synthetic_name_os2_and_otf(alloc: *mut AllocCap) -> bool {
+    var buf = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    var recs: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rec_cnt: usize = 0_usize;
+
+    // Reserve header space for up to 10 tables (12 + 160 = 172 bytes)
+    push_zeros(&mut buf, alloc, 172_usize) catch { buf.destroy(alloc); return false; };
+
+    // Build as OpenType CFF ('OTTO', no loca/glyf!)
+    append_core_tables(&mut buf, alloc, 1000_u16, 120_u16, true, &mut recs, &mut rec_cnt) catch {
+        buf.destroy(alloc);
+        return false;
+    };
+
+    // Append synthetic `name` table (Format 0, 7 records):
+    // - Rec 0: MacRoman (1/0) ID=1 "WrongMac" (must be overridden by Windows 3/1!)
+    // - Rec 1: Windows (3/1/0x0409) ID=1 "RixSans"
+    // - Rec 2: Windows (3/1/0x0409) ID=2 "SemiBold"
+    // - Rec 3: Windows (3/1/0x0409) ID=4 "Rix ДΩ " + U+1F600 surrogate pair (0xD83D 0xDE00)
+    // - Rec 4: Windows (3/1/0x0409) ID=5 "1.2" + unpaired high surrogate 0xD800 -> "1.2\uFFFD"
+    // - Rec 5: MacRoman (1/0/0) ID=13 "SIL \xA9\xD1OFL" -> "SIL ©—OFL" (fallback when Win absent)
+    // - Rec 6: Windows (3/1/0x0404 non-US) ID=2 "Other" (must NOT beat 0x0409!)
+    pad4(&mut buf, alloc) catch { buf.destroy(alloc); return false; };
+    let name_off = buf.len();
+    let n_name_recs: u16 = 7_u16;
+    let str_storage_rel: u16 = 6_u16 +% n_name_recs *% 12_u16; // 90
+
+    // String pool bytes
+    var str_pool = col.DynBuf.[u8].init(alloc, 256_usize) catch { buf.destroy(alloc); return false; };
+
+    // s0: "WrongMac" (MacRoman, 8 bytes)
+    let s0_off = str_pool.len();
+    str_pool.push_slice(alloc, "WrongMac".as_bytes()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    let s0_len = str_pool.len() -| s0_off;
+
+    // s1: "RixSans" UTF-16BE (14 bytes)
+    let s1_off = str_pool.len();
+    let fam_ascii = "RixSans".as_bytes();
+    var k: usize = 0_usize;
+    while k < fam_ascii.len {
+        push_u16(&mut str_pool, alloc, fam_ascii[k].widen.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+        k = k +% 1_usize;
+    }
+    let s1_len = str_pool.len() -| s1_off;
+
+    // s2: "SemiBold" UTF-16BE
+    let s2_off = str_pool.len();
+    let sub_ascii = "SemiBold".as_bytes();
+    k = 0_usize;
+    while k < sub_ascii.len {
+        push_u16(&mut str_pool, alloc, sub_ascii[k].widen.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+        k = k +% 1_usize;
+    }
+    let s2_len = str_pool.len() -| s2_off;
+
+    // s3: "ДΩ" + U+1F600 (0x0414, 0x03A9, 0xD83D, 0xDE00) -> UTF-8: D0 94 CE A9 F0 9F 98 80
+    let s3_off = str_pool.len();
+    push_u16(&mut str_pool, alloc, 0x0414_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut str_pool, alloc, 0x03A9_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut str_pool, alloc, 0xD83D_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut str_pool, alloc, 0xDE00_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    let s3_len = str_pool.len() -| s3_off;
+
+    // s4: "1" + unpaired high surrogate 0xD800 + "2" -> UTF-8: '1', EF BF BD, '2'
+    let s4_off = str_pool.len();
+    push_u16(&mut str_pool, alloc, 0x0031_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut str_pool, alloc, 0xD800_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut str_pool, alloc, 0x0032_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    let s4_len = str_pool.len() -| s4_off;
+
+    // s5: MacRoman "OFL " + 0xA9 ('©') + 0xD1 ('—')
+    let s5_off = str_pool.len();
+    str_pool.push_slice(alloc, "OFL ".as_bytes()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u8(&mut str_pool, alloc, 0xA9_u8) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u8(&mut str_pool, alloc, 0xD1_u8) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    let s5_len = str_pool.len() -| s5_off;
+
+    // s6: "Other" UTF-16BE
+    let s6_off = str_pool.len();
+    push_u16(&mut str_pool, alloc, 0x004F_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    let s6_len = str_pool.len() -| s6_off;
+
+    // Write name table header + 7 records + string pool
+    push_u16(&mut buf, alloc, 0_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; }; // format 0
+    push_u16(&mut buf, alloc, n_name_recs) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, str_storage_rel) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+
+    // Rec 0: MacRoman ID=1
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s0_len.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s0_off.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+
+    // Rec 1: Win 3/1 0x0409 ID=1
+    push_u16(&mut buf, alloc, 3_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0x0409_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s1_len.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s1_off.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+
+    // Rec 2: Win 3/1 0x0409 ID=2
+    push_u16(&mut buf, alloc, 3_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0x0409_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 2_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s2_len.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s2_off.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+
+    // Rec 3: Win 3/1 0x0409 ID=4
+    push_u16(&mut buf, alloc, 3_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0x0409_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 4_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s3_len.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s3_off.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+
+    // Rec 4: Win 3/1 0x0409 ID=5
+    push_u16(&mut buf, alloc, 3_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0x0409_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 5_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s4_len.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s4_off.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+
+    // Rec 5: MacRoman 1/0 ID=13
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 13_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s5_len.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s5_off.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+
+    // Rec 6: Win 3/1 non-US ID=2
+    push_u16(&mut buf, alloc, 3_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 1_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0x0404_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 2_u16) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s6_len.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, s6_off.trunc.[u16]()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+
+    buf.push_slice(alloc, str_pool.as_slice()) catch { str_pool.destroy(alloc); buf.destroy(alloc); return false; };
+    str_pool.destroy(alloc);
+
+    let name_len = buf.len() -| name_off;
+    push_rec(&mut recs, &mut rec_cnt, ttf.tag4(b'n', b'a', b'm', b'e'), name_off, name_len);
+
+    // Append synthetic OS/2 table (78 bytes)
+    pad4(&mut buf, alloc) catch { buf.destroy(alloc); return false; };
+    let os2_off = buf.len();
+    push_zeros(&mut buf, alloc, 78_usize) catch { buf.destroy(alloc); return false; };
+    write_u16_at(&mut buf, os2_off +% 4_usize, 600_u16); // usWeightClass = SemiBold
+    write_u16_at(&mut buf, os2_off +% 6_usize, 5_u16);   // usWidthClass = Normal
+    let ur1: u32 = (1_u32 << 0_u32) | (1_u32 << 7_u32) | (1_u32 << 9_u32); // Latin + Greek + Cyrillic (no Arabic!)
+    let ur2: u32 = (1_u32 << 6_u32) | (1_u32 << 27_u32); // Math (bit 38) + CJK Unified (bit 59)
+    write_u32_at(&mut buf, os2_off +% 42_usize, ur1);
+    write_u32_at(&mut buf, os2_off +% 46_usize, ur2);
+    write_u16_at(&mut buf, os2_off +% 62_usize, 0x0040_u16); // fsSelection = Regular
+    write_u16_at(&mut buf, os2_off +% 68_usize, 820_i16.bitcast.[u16]());
+    write_u16_at(&mut buf, os2_off +% 70_usize, (-210_i16).bitcast.[u16]());
+    write_u16_at(&mut buf, os2_off +% 72_usize, 40_i16.bitcast.[u16]());
+    push_rec(&mut recs, &mut rec_cnt, ttf.tag4(b'O', b'S', b'/', b'2'), os2_off, 78_usize);
+
+    write_sfnt_dir_at(&mut buf, 0_usize, ttf.SFNT_OPENTYPE_CFF, &recs, rec_cnt);
+
+    let f = ttf.TtfFont.parse(buf.as_slice());
+    if !f.valid || !f.is_cff_otf { buf.destroy(alloc); return false; }
+
+    let nm = f.read_name_meta(buf.as_slice());
+    if !bytes_eq_str(nm.family.as_bytes(), "RixSans") { buf.destroy(alloc); return false; }
+    if !bytes_eq_str(nm.subfamily.as_bytes(), "SemiBold") { buf.destroy(alloc); return false; }
+    let exp_full: [8]u8 = [0xD0_u8, 0x94_u8, 0xCE_u8, 0xA9_u8, 0xF0_u8, 0x9F_u8, 0x98_u8, 0x80_u8];
+    if !bytes_eq(nm.full_name.as_bytes(), &exp_full) { buf.destroy(alloc); return false; }
+    let exp_ver: [5]u8 = [0x31_u8, 0xEF_u8, 0xBF_u8, 0xBD_u8, 0x32_u8]; // "1\uFFFD2"
+    if !bytes_eq(nm.version.as_bytes(), &exp_ver) { buf.destroy(alloc); return false; }
+    let exp_lic: [9]u8 = [0x4F_u8, 0x46_u8, 0x4C_u8, 0x20_u8, 0xC2_u8, 0xA9_u8, 0xE2_u8, 0x80_u8, 0x94_u8]; // "OFL ©—"
+    if !bytes_eq(nm.license.as_bytes(), &exp_lic) { buf.destroy(alloc); return false; }
+
+    let os2 = f.read_os2_meta(buf.as_slice());
+    if !os2.valid || os2.weight_class != 600_u16 || os2.width_class != 5_u16 || os2.fs_selection != 0x0040_u16 {
+        buf.destroy(alloc);
+        return false;
+    }
+    if os2.typo_ascender != 820_i16 || os2.typo_descender != -210_i16 || os2.typo_line_gap != 40_i16 {
+        buf.destroy(alloc);
+        return false;
+    }
+    if !os2.has_latin || !os2.has_greek || !os2.has_cyrillic || !os2.has_math || !os2.has_cjk || os2.has_arabic {
+        buf.destroy(alloc);
+        return false;
+    }
+
+    // Verify CFF OTF rasterization degrades cleanly without crashing
+    var scratch: [64]u8 = [0_u8; 64];
+    let rr = raster.rasterize_glyph(&f, buf.as_slice(), f.glyph_index(buf.as_slice(), 0x41_u32), 16.0_f32, &mut scratch);
+    if rr.width != 0_u32 || rr.height != 0_u32 { buf.destroy(alloc); return false; }
+
+    buf.destroy(alloc);
+    return true;
+}
+
+// ============================================================================
+// Test 3: GPOS PairPos Format 1 + Format 2 + ExtensionPos + Legacy `kern` Fallback
+// ============================================================================
+
+fn test_gpos_pairpos_and_kern_fallback(alloc: *mut AllocCap) -> bool {
+    // Glyph IDs under our cmap (' ' -> 1, delta = -31):
+    // 'A' (65) -> 34, 'V' (86) -> 55, 'W' (87) -> 56, 'T' (84) -> 53, 'o' (111) -> 80, 'a' (97) -> 66
+    let gA: u16 = 34_u16;
+    let gV: u16 = 55_u16;
+    let gW: u16 = 56_u16;
+    let gT: u16 = 53_u16;
+    let go: u16 = 80_u16;
+    let ga: u16 = 66_u16;
+
+    // --- Part A: GPOS PairPos Format 1 (with vfmt1=0x0005, vfmt2=0x0004) + legacy `kern` Format 0 fallback ---
+    var buf1 = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    var recs1: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rc1: usize = 0_usize;
+    push_zeros(&mut buf1, alloc, 172_usize) catch { buf1.destroy(alloc); return false; };
+    append_core_tables(&mut buf1, alloc, 1000_u16, 120_u16, false, &mut recs1, &mut rc1) catch {
+        buf1.destroy(alloc);
+        return false;
+    };
+
+    // Legacy `kern` Format 0 table: (gA, gV) -> -30 (must be OVERRIDDEN by GPOS -85!), (gT, go) -> -40 (fallback!)
+    pad4(&mut buf1, alloc) catch { buf1.destroy(alloc); return false; };
+    let kern_off = buf1.len();
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; }; // version 0
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; }; // nTables = 1
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; }; // subtable version
+    push_u16(&mut buf1, alloc, 26_u16) catch { buf1.destroy(alloc); return false; }; // subtable length = 14 + 2*6
+    push_u16(&mut buf1, alloc, 0x0001_u16) catch { buf1.destroy(alloc); return false; }; // coverage: format 0, horizontal
+    push_u16(&mut buf1, alloc, 2_u16) catch { buf1.destroy(alloc); return false; }; // nPairs = 2
+    push_u16(&mut buf1, alloc, 12_u16) catch { buf1.destroy(alloc); return false; }; // searchRange
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; }; // entrySelector
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; }; // rangeShift
+    // Pair 0: (gA=34, gV=55) -> -30 (sorted ascending by (left<<16)|right)
+    push_u16(&mut buf1, alloc, gA) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, gV) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, -30_i16) catch { buf1.destroy(alloc); return false; };
+    // Pair 1: (gT=53, go=80) -> -40
+    push_u16(&mut buf1, alloc, gT) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, go) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, -40_i16) catch { buf1.destroy(alloc); return false; };
+    let kern_len = buf1.len() -| kern_off;
+    push_rec(&mut recs1, &mut rc1, ttf.tag4(b'k', b'e', b'r', b'n'), kern_off, kern_len);
+
+    // GPOS table with LookupType 2 Format 1 (gA -> {(gV, -85), (gW, +25)})
+    // Layout relative to gpos_off:
+    //   +0..10: Header (v1.0, scriptList=10, featureList=12, lookupList=26)
+    //   +10..12: ScriptList (scriptCount=0)
+    //   +12..26: FeatureList (count=1, 'kern' off=8 -> Feature at +20: params=0, lkCount=1, lkIdx=0)
+    //   +26..30: LookupList (count=1, lkOff=4 -> Lookup at +30)
+    //   +30..38: Lookup (type=2, flag=0, subCount=1, subOff=8 -> Subtable at +38)
+    //   +38..50: PairPos Format 1 (fmt=1, covOff=12 -> +50, vfmt1=0x0005 [XPlacement+XAdvance], vfmt2=0x0004 [XAdvance], pairSetCount=1, psOff=18 -> +56)
+    //   +50..56: Coverage Format 1 (fmt=1, count=1, glyph[0]=gA)
+    //   +56..74: PairSet (count=2, stride = 2 + 4 + 2 = 8 bytes each: 2 + 16 = 18 bytes)
+    //            Rec 0: second=gV, v1=(xPlace=5, xAdv=-85), v2=(xAdv=0)
+    //            Rec 1: second=gW, v1=(xPlace=0, xAdv=+25), v2=(xAdv=0)
+    pad4(&mut buf1, alloc) catch { buf1.destroy(alloc); return false; };
+    let gpos1_off = buf1.len();
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 10_u16) catch { buf1.destroy(alloc); return false; }; // scriptList
+    push_u16(&mut buf1, alloc, 12_u16) catch { buf1.destroy(alloc); return false; }; // featureList
+    push_u16(&mut buf1, alloc, 26_u16) catch { buf1.destroy(alloc); return false; }; // lookupList
+    // ScriptList (+10)
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; };
+    // FeatureList (+12)
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u32(&mut buf1, alloc, ttf.tag4(b'k', b'e', b'r', b'n')) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 8_u16) catch { buf1.destroy(alloc); return false; }; // Feature at +20
+    // Feature (+20)
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; }; // params
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; }; // lookupIndexCount
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; }; // lookup 0
+    // LookupList (+26)
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 4_u16) catch { buf1.destroy(alloc); return false; }; // Lookup at +30
+    // Lookup (+30)
+    push_u16(&mut buf1, alloc, 2_u16) catch { buf1.destroy(alloc); return false; }; // PairPos
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; }; // flag
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; }; // subCount
+    push_u16(&mut buf1, alloc, 8_u16) catch { buf1.destroy(alloc); return false; }; // Subtable at +38
+    // PairPos Format 1 (+38)
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; }; // posFormat=1
+    push_u16(&mut buf1, alloc, 12_u16) catch { buf1.destroy(alloc); return false; }; // cov at +50
+    push_u16(&mut buf1, alloc, 0x0005_u16) catch { buf1.destroy(alloc); return false; }; // vfmt1: XPlacement | XAdvance
+    push_u16(&mut buf1, alloc, 0x0004_u16) catch { buf1.destroy(alloc); return false; }; // vfmt2: XAdvance
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; }; // pairSetCount=1
+    push_u16(&mut buf1, alloc, 18_u16) catch { buf1.destroy(alloc); return false; }; // pairSet[0] at +56
+    // Coverage Format 1 (+50)
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, gA) catch { buf1.destroy(alloc); return false; };
+    // PairSet (+56)
+    push_u16(&mut buf1, alloc, 2_u16) catch { buf1.destroy(alloc); return false; };
+    // PairValueRecord 0: gV -> v1=(5, -85), v2=(0)
+    push_u16(&mut buf1, alloc, gV) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, 5_i16) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, -85_i16) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, 0_i16) catch { buf1.destroy(alloc); return false; };
+    // PairValueRecord 1: gW -> v1=(0, +25), v2=(0)
+    push_u16(&mut buf1, alloc, gW) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, 0_i16) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, 25_i16) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, 0_i16) catch { buf1.destroy(alloc); return false; };
+    let gpos1_len = buf1.len() -| gpos1_off;
+    push_rec(&mut recs1, &mut rc1, ttf.tag4(b'G', b'P', b'O', b'S'), gpos1_off, gpos1_len);
+
+    write_sfnt_dir_at(&mut buf1, 0_usize, ttf.SFNT_TRUETYPE, &recs1, rc1);
+
+    let f1 = ttf.TtfFont.parse(buf1.as_slice());
+    if !f1.valid || f1.gpos_kern_count != 1_u8 { buf1.destroy(alloc); return false; }
+    if f1.kern_advance(buf1.as_slice(), gA, gV) != -85_i32 { buf1.destroy(alloc); return false; }
+    if f1.kern_advance(buf1.as_slice(), gA, gW) != 25_i32 { buf1.destroy(alloc); return false; }
+    if f1.kern_advance(buf1.as_slice(), gT, go) != -40_i32 { buf1.destroy(alloc); return false; } // fallback to kern fmt 0!
+    if f1.kern_advance(buf1.as_slice(), gV, gA) != 0_i32 { buf1.destroy(alloc); return false; }
+
+    // Verify shaper measure_line incorporates GPOS PairPos kerning accurately!
+    // At 100px (upm=1000 -> scale=0.1): adv(A)=50, adv(V)=50, kern=-8.5 => width = 91.5
+    let m_av = shaper.measure_line(&f1, buf1.as_slice(), "AV".as_bytes(), 100.0_f32);
+    if !approx_f32(m_av.width, 91.5_f32, 0.01_f32) { buf1.destroy(alloc); return false; }
+    buf1.destroy(alloc);
+
+    // --- Part B: GPOS PairPos Format 2 (ClassDef1 Format 1 + ClassDef2 Format 2 + Coverage Format 2 + ExtensionPos Type 9!) ---
+    var buf2 = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    var recs2: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rc2: usize = 0_usize;
+    push_zeros(&mut buf2, alloc, 172_usize) catch { buf2.destroy(alloc); return false; };
+    append_core_tables(&mut buf2, alloc, 1000_u16, 120_u16, false, &mut recs2, &mut rc2) catch {
+        buf2.destroy(alloc);
+        return false;
+    };
+
+    // GPOS with ExtensionPos (LookupType 9) wrapping PairPos Format 2:
+    //   +0..10: Header (scriptList=10, featureList=12, lookupList=26)
+    //   +10..12: ScriptList (0)
+    //   +12..26: FeatureList ('kern' -> Feature at +20 -> lookup 0)
+    //   +26..30: LookupList (1 -> Lookup at +30)
+    //   +30..38: Lookup (type=9 ExtensionPos, flag=0, subCount=1, subOff=8 -> Ext at +38)
+    //   +38..46: ExtensionPos Format 1 (fmt=1, extType=2 PairPos, extOff=8 -> PairPos2 at +46)
+    //   +46..62: PairPos Format 2 header (16 bytes):
+    //            fmt=2, covOff=40 (+86), vfmt1=0x0004 (2B), vfmt2=0x0001 (2B),
+    //            cd1Off=50 (+96), cd2Off=58 (+104), c1Count=2, c2Count=3
+    //   +62..86: Matrix: 2 * 3 = 6 records * 4 bytes = 24 bytes:
+    //            c1=0: (0,0)->0, (0,1)->0, (0,2)->0
+    //            c1=1: (1,0)->0, (1,1)->-110, (1,2)->-45
+    //   +86..96: Coverage Format 2 (10 bytes): fmt=2, rangeCount=1, range [gA..gT] startCov=0 (covers gA=34 and gT=53, NOT go=80!)
+    //   +96..104: ClassDef1 Format 1 (8 bytes): fmt=1, startGid=gT(53), glyphCount=1, class=[1] (so gT -> c1=1, gA -> c1=0!)
+    //   +104..120: ClassDef2 Format 2 (16 bytes): fmt=2, rangeCount=2:
+    //              range 0: [ga..ga] -> class 2
+    //              range 1: [go..go] -> class 1
+    pad4(&mut buf2, alloc) catch { buf2.destroy(alloc); return false; };
+    let gpos2_off = buf2.len();
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 10_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 12_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 26_u16) catch { buf2.destroy(alloc); return false; };
+    // ScriptList (+10)
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    // FeatureList (+12)
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u32(&mut buf2, alloc, ttf.tag4(b'k', b'e', b'r', b'n')) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 8_u16) catch { buf2.destroy(alloc); return false; };
+    // Feature (+20)
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    // LookupList (+26)
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 4_u16) catch { buf2.destroy(alloc); return false; };
+    // Lookup (+30): ExtensionPos (type 9)
+    push_u16(&mut buf2, alloc, 9_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 8_u16) catch { buf2.destroy(alloc); return false; };
+    // ExtensionPos Format 1 (+38)
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 2_u16) catch { buf2.destroy(alloc); return false; };
+    push_u32(&mut buf2, alloc, 8_u32) catch { buf2.destroy(alloc); return false; };
+    // PairPos Format 2 (+46)
+    push_u16(&mut buf2, alloc, 2_u16) catch { buf2.destroy(alloc); return false; }; // posFormat=2
+    push_u16(&mut buf2, alloc, 40_u16) catch { buf2.destroy(alloc); return false; }; // covOff (+86)
+    push_u16(&mut buf2, alloc, 0x0004_u16) catch { buf2.destroy(alloc); return false; }; // vfmt1=XAdvance
+    push_u16(&mut buf2, alloc, 0x0001_u16) catch { buf2.destroy(alloc); return false; }; // vfmt2=XPlacement
+    push_u16(&mut buf2, alloc, 50_u16) catch { buf2.destroy(alloc); return false; }; // cd1Off (+96)
+    push_u16(&mut buf2, alloc, 58_u16) catch { buf2.destroy(alloc); return false; }; // cd2Off (+104)
+    push_u16(&mut buf2, alloc, 2_u16) catch { buf2.destroy(alloc); return false; }; // c1Count=2
+    push_u16(&mut buf2, alloc, 3_u16) catch { buf2.destroy(alloc); return false; }; // c2Count=3
+    // Matrix (+62): c1=0 row (3 records of 4 bytes)
+    push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; }; push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; };
+    push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; }; push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; };
+    push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; }; push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; };
+    // c1=1 row: (1,0)=0, (1,1)=-110, (1,2)=-45
+    push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; }; push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; };
+    push_i16(&mut buf2, alloc, -110_i16) catch { buf2.destroy(alloc); return false; }; push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; };
+    push_i16(&mut buf2, alloc, -45_i16) catch { buf2.destroy(alloc); return false; }; push_i16(&mut buf2, alloc, 0_i16) catch { buf2.destroy(alloc); return false; };
+    // Coverage Format 2 (+86)
+    push_u16(&mut buf2, alloc, 2_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, gA) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, gT) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    // ClassDef1 Format 1 (+96)
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, gT) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    // ClassDef2 Format 2 (+104)
+    push_u16(&mut buf2, alloc, 2_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 2_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, ga) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, ga) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 2_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, go) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, go) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+
+    let gpos2_len = buf2.len() -| gpos2_off;
+    push_rec(&mut recs2, &mut rc2, ttf.tag4(b'G', b'P', b'O', b'S'), gpos2_off, gpos2_len);
+
+    write_sfnt_dir_at(&mut buf2, 0_usize, ttf.SFNT_TRUETYPE, &recs2, rc2);
+
+    let f2 = ttf.TtfFont.parse(buf2.as_slice());
+    if !f2.valid || f2.gpos_kern_count != 1_u8 { buf2.destroy(alloc); return false; }
+    if f2.kern_advance(buf2.as_slice(), gT, go) != -110_i32 { buf2.destroy(alloc); return false; }
+    if f2.kern_advance(buf2.as_slice(), gT, ga) != -45_i32 { buf2.destroy(alloc); return false; }
+    if f2.kern_advance(buf2.as_slice(), gA, go) != 0_i32 { buf2.destroy(alloc); return false; }
+    if f2.kern_advance(buf2.as_slice(), go, go) != 0_i32 { buf2.destroy(alloc); return false; } // not in Coverage!
+
+    buf2.destroy(alloc);
+    return true;
+}
+
+// ============================================================================
+// Test 4: GSUB `'tnum'` Format 1 & Format 2 + Tabular Shaper Alignment
+// ============================================================================
+
+fn test_gsub_tnum_formats_and_shaper(alloc: *mut AllocCap) -> bool {
+    // Under our cmap (' ' -> 1, delta = -31):
+    // '0'(48) -> gid 17, '1'(49) -> gid 18, ..., '8'(56) -> gid 25, '9'(57) -> gid 26, ':'(58) -> gid 27
+    let g0: u16 = 17_u16;
+    let g1: u16 = 18_u16;
+    let g8: u16 = 25_u16;
+    let g9: u16 = 26_u16;
+    let g_colon: u16 = 27_u16;
+    let gA: u16 = 34_u16;
+
+    // --- Part A: GSUB SingleSubst Format 1 (deltaGlyphID = +83 -> gid 100..109) ---
+    var buf1 = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    var recs1: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rc1: usize = 0_usize;
+    push_zeros(&mut buf1, alloc, 172_usize) catch { buf1.destroy(alloc); return false; };
+    append_core_tables(&mut buf1, alloc, 1000_u16, 120_u16, false, &mut recs1, &mut rc1) catch {
+        buf1.destroy(alloc);
+        return false;
+    };
+
+    // Customize hmtx: proportional '1' (gid 18) = 320, proportional '8' (gid 25) = 640,
+    // tabular '0'..'9' (gids 100..109) = uniform 600!
+    let hmtx_off1 = recs1[4_usize].off.widen.[usize]();
+    write_u16_at(&mut buf1, hmtx_off1 +% g1.widen.[usize]() *% 4_usize, 320_u16);
+    write_u16_at(&mut buf1, hmtx_off1 +% g8.widen.[usize]() *% 4_usize, 640_u16);
+    var tg: usize = 100_usize;
+    while tg <= 109_usize {
+        write_u16_at(&mut buf1, hmtx_off1 +% tg *% 4_usize, 600_u16);
+        tg = tg +% 1_usize;
+    }
+
+    // GSUB table Format 1:
+    //   +0..10: Header (script=10, feature=12, lookup=26)
+    //   +10..12: ScriptList (0)
+    //   +12..26: FeatureList ('tnum' -> Feature at +20 -> lookup 0)
+    //   +26..30: LookupList (1 -> Lookup at +30)
+    //   +30..38: Lookup (type=1 SingleSubst, flag=0, subCount=1, subOff=8 -> Subtable at +38)
+    //   +38..44: SingleSubst Format 1 (fmt=1, covOff=6 -> +44, deltaGlyphID=+83)
+    //   +44..54: Coverage Format 2 (fmt=2, rangeCount=1, [g0..g9], startCov=0)
+    pad4(&mut buf1, alloc) catch { buf1.destroy(alloc); return false; };
+    let gsub1_off = buf1.len();
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 10_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 12_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 26_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; };
+    // FeatureList (+12)
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u32(&mut buf1, alloc, ttf.tag4(b't', b'n', b'u', b'm')) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 8_u16) catch { buf1.destroy(alloc); return false; };
+    // Feature (+20)
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; };
+    // LookupList (+26)
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 4_u16) catch { buf1.destroy(alloc); return false; };
+    // Lookup (+30)
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 8_u16) catch { buf1.destroy(alloc); return false; };
+    // SingleSubst Format 1 (+38)
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 6_u16) catch { buf1.destroy(alloc); return false; };
+    push_i16(&mut buf1, alloc, 83_i16) catch { buf1.destroy(alloc); return false; };
+    // Coverage Format 2 (+44)
+    push_u16(&mut buf1, alloc, 2_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 1_u16) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, g0) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, g9) catch { buf1.destroy(alloc); return false; };
+    push_u16(&mut buf1, alloc, 0_u16) catch { buf1.destroy(alloc); return false; };
+    let gsub1_len = buf1.len() -| gsub1_off;
+    push_rec(&mut recs1, &mut rc1, ttf.tag4(b'G', b'S', b'U', b'B'), gsub1_off, gsub1_len);
+
+    write_sfnt_dir_at(&mut buf1, 0_usize, ttf.SFNT_TRUETYPE, &recs1, rc1);
+
+    let f1 = ttf.TtfFont.parse(buf1.as_slice());
+    if !f1.valid || f1.gsub_tnum_lookup == 0_usize { buf1.destroy(alloc); return false; }
+    if f1.subst_tnum(buf1.as_slice(), g0) != 100_u16 { buf1.destroy(alloc); return false; }
+    if f1.subst_tnum(buf1.as_slice(), g1) != 101_u16 { buf1.destroy(alloc); return false; }
+    if f1.subst_tnum(buf1.as_slice(), g9) != 109_u16 { buf1.destroy(alloc); return false; }
+    if f1.subst_tnum(buf1.as_slice(), gA) != gA { buf1.destroy(alloc); return false; }
+
+    // Verify proportional vs tabular shaper measurement!
+    let w_prop_111 = shaper.measure_line(&f1, buf1.as_slice(), "111".as_bytes(), 100.0_f32).width;
+    let w_prop_888 = shaper.measure_line(&f1, buf1.as_slice(), "888".as_bytes(), 100.0_f32).width;
+    let w_tnum_111 = shaper.measure_text_tnum(&f1, buf1.as_slice(), "111".as_bytes(), 100.0_f32).width;
+    let w_tnum_888 = shaper.measure_text_tnum(&f1, buf1.as_slice(), "888".as_bytes(), 100.0_f32).width;
+    if !approx_f32(w_prop_111, 96.0_f32, 0.01_f32) || !approx_f32(w_prop_888, 192.0_f32, 0.01_f32) {
+        buf1.destroy(alloc);
+        return false;
+    }
+    if !approx_f32(w_tnum_111, 180.0_f32, 0.01_f32) || !approx_f32(w_tnum_888, 180.0_f32, 0.01_f32) {
+        buf1.destroy(alloc);
+        return false;
+    }
+
+    // Verify shape_text_tnum returns exact tabular advance without leaks
+    var sc = scene.Scene.init(alloc) catch { buf1.destroy(alloc); return false; };
+    var at = atlas.GlyphAtlas.init(alloc, 128_u32, 128_u32) catch { sc.destroy(alloc); buf1.destroy(alloc); return false; };
+    let adv_tnum = shaper.shape_text_tnum(
+        alloc, &mut sc, &f1, buf1.as_slice(), 0_u16,
+        &mut at.core, at.pixels.as_mut_slice(), at.entries.as_mut_slice(),
+        "111".as_bytes(), 0.0_f32, 0.0_f32, 100.0_f32,
+        color.Rgba.{ r: 1.0_f32, g: 1.0_f32, b: 1.0_f32, a: 1.0_f32 },
+    ) catch {
+        at.destroy(alloc);
+        sc.destroy(alloc);
+        buf1.destroy(alloc);
+        return false;
+    };
+    at.destroy(alloc);
+    sc.destroy(alloc);
+    buf1.destroy(alloc);
+    if !approx_f32(adv_tnum, 180.0_f32, 0.01_f32) { return false; }
+
+    // --- Part B: GSUB SingleSubst Format 2 (explicit substituteGlyphIDs[]) ---
+    var buf2 = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    var recs2: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rc2: usize = 0_usize;
+    push_zeros(&mut buf2, alloc, 172_usize) catch { buf2.destroy(alloc); return false; };
+    append_core_tables(&mut buf2, alloc, 1000_u16, 120_u16, false, &mut recs2, &mut rc2) catch {
+        buf2.destroy(alloc);
+        return false;
+    };
+
+    // GSUB SingleSubst Format 2:
+    //   +38..50: fmt=2, covOff=12 (+50), glyphCount=3, subs=[105, 112, 118]
+    //   +50..60: Coverage Format 1: fmt=1, count=3, glyphs=[g1(18), g8(25), g_colon(27)]
+    pad4(&mut buf2, alloc) catch { buf2.destroy(alloc); return false; };
+    let gsub2_off = buf2.len();
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 10_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 12_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 26_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u32(&mut buf2, alloc, ttf.tag4(b't', b'n', b'u', b'm')) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 8_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 4_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 0_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 8_u16) catch { buf2.destroy(alloc); return false; };
+    // SingleSubst Format 2 (+38)
+    push_u16(&mut buf2, alloc, 2_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 12_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 3_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 105_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 112_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 118_u16) catch { buf2.destroy(alloc); return false; };
+    // Coverage Format 1 (+50)
+    push_u16(&mut buf2, alloc, 1_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, 3_u16) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, g1) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, g8) catch { buf2.destroy(alloc); return false; };
+    push_u16(&mut buf2, alloc, g_colon) catch { buf2.destroy(alloc); return false; };
+    let gsub2_len = buf2.len() -| gsub2_off;
+    push_rec(&mut recs2, &mut rc2, ttf.tag4(b'G', b'S', b'U', b'B'), gsub2_off, gsub2_len);
+
+    write_sfnt_dir_at(&mut buf2, 0_usize, ttf.SFNT_TRUETYPE, &recs2, rc2);
+
+    let f2 = ttf.TtfFont.parse(buf2.as_slice());
+    if !f2.valid || f2.gsub_tnum_lookup == 0_usize { buf2.destroy(alloc); return false; }
+    if f2.subst_tnum(buf2.as_slice(), g1) != 105_u16 { buf2.destroy(alloc); return false; }
+    if f2.subst_tnum(buf2.as_slice(), g8) != 112_u16 { buf2.destroy(alloc); return false; }
+    if f2.subst_tnum(buf2.as_slice(), g_colon) != 118_u16 { buf2.destroy(alloc); return false; }
+    if f2.subst_tnum(buf2.as_slice(), g0) != g0 { buf2.destroy(alloc); return false; }
+
+    buf2.destroy(alloc);
+    return true;
+}
+
+// ============================================================================
+// Test 5: TTC (`'ttcf'`) Multi-Face Collection Parsing
+// ============================================================================
+
+fn test_ttc_multiface(alloc: *mut AllocCap) -> bool {
+    var buf = col.DynBuf.[u8].init(alloc, 2048_usize) catch { return false; };
+    // TTC Header (20 bytes): 'ttcf', major=1, minor=0, numFonts=2, off0=20, off1=180
+    push_u32(&mut buf, alloc, ttf.SFNT_TTC_MAGIC) catch { buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 1_u16) catch { buf.destroy(alloc); return false; };
+    push_u16(&mut buf, alloc, 0_u16) catch { buf.destroy(alloc); return false; };
+    push_u32(&mut buf, alloc, 2_u32) catch { buf.destroy(alloc); return false; };
+    let dir0_off: usize = 20_usize;
+    let dir1_off: usize = 180_usize;
+    push_u32(&mut buf, alloc, dir0_off.trunc.[u32]()) catch { buf.destroy(alloc); return false; };
+    push_u32(&mut buf, alloc, dir1_off.trunc.[u32]()) catch { buf.destroy(alloc); return false; };
+
+    // Reserve two table directories (160 bytes each -> offsets 20..180 and 180..340)
+    push_zeros(&mut buf, alloc, 320_usize) catch { buf.destroy(alloc); return false; };
+
+    // Face 0: TrueType, upm=1000, weight=400
+    var recs0: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rc0: usize = 0_usize;
+    append_core_tables(&mut buf, alloc, 1000_u16, 100_u16, false, &mut recs0, &mut rc0) catch {
+        buf.destroy(alloc);
+        return false;
+    };
+    pad4(&mut buf, alloc) catch { buf.destroy(alloc); return false; };
+    let os2_0 = buf.len();
+    push_zeros(&mut buf, alloc, 78_usize) catch { buf.destroy(alloc); return false; };
+    write_u16_at(&mut buf, os2_0 +% 4_usize, 400_u16);
+    push_rec(&mut recs0, &mut rc0, ttf.tag4(b'O', b'S', b'/', b'2'), os2_0, 78_usize);
+
+    // Face 1: OpenType CFF ('OTTO'), upm=2048, weight=700
+    var recs1: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rc1: usize = 0_usize;
+    append_core_tables(&mut buf, alloc, 2048_u16, 110_u16, true, &mut recs1, &mut rc1) catch {
+        buf.destroy(alloc);
+        return false;
+    };
+    pad4(&mut buf, alloc) catch { buf.destroy(alloc); return false; };
+    let os2_1 = buf.len();
+    push_zeros(&mut buf, alloc, 78_usize) catch { buf.destroy(alloc); return false; };
+    write_u16_at(&mut buf, os2_1 +% 4_usize, 700_u16);
+    push_rec(&mut recs1, &mut rc1, ttf.tag4(b'O', b'S', b'/', b'2'), os2_1, 78_usize);
+
+    write_sfnt_dir_at(&mut buf, dir0_off, ttf.SFNT_TRUETYPE, &recs0, rc0);
+    write_sfnt_dir_at(&mut buf, dir1_off, ttf.SFNT_OPENTYPE_CFF, &recs1, rc1);
+
+    let sl = buf.as_slice();
+    if ttf.ttc_face_count(sl) != 2_u32 { buf.destroy(alloc); return false; }
+
+    let f_def = ttf.TtfFont.parse(sl);
+    if !f_def.valid || f_def.is_cff_otf || f_def.units_per_em != 1000_u16 { buf.destroy(alloc); return false; }
+    if f_def.read_os2_meta(sl).weight_class != 400_u16 { buf.destroy(alloc); return false; }
+
+    let f0 = ttf.TtfFont.parse_ttc(sl, 0_u32);
+    if !f0.valid || f0.units_per_em != 1000_u16 { buf.destroy(alloc); return false; }
+
+    let f1 = ttf.TtfFont.parse_ttc(sl, 1_u32);
+    if !f1.valid || !f1.is_cff_otf || f1.units_per_em != 2048_u16 || f1.num_glyphs != 110_u16 {
+        buf.destroy(alloc);
+        return false;
+    }
+    if f1.read_os2_meta(sl).weight_class != 700_u16 { buf.destroy(alloc); return false; }
+
+    let f_oob = ttf.TtfFont.parse_ttc(sl, 2_u32);
+    if f_oob.valid { buf.destroy(alloc); return false; }
+
+    buf.destroy(alloc);
+    return true;
+}
+
+// ============================================================================
+// Test 6: `truncate_end` (Multibyte Cyrillic/CJK UTF-8 Safe!) & `selection_x_range`
+// ============================================================================
+
+fn test_truncate_and_selection(alloc: *mut AllocCap) -> bool {
+    let te = text_lib.TextEngine.init(alloc, 256_u32, 256_u32) catch { return false; };
+    let f = te.font_for_id(text_lib.FONT_UI_SANS);
+    let d = te.data_for_id(text_lib.FONT_UI_SANS);
+    var out_buf: [128]u8 = [0_u8; 128];
+
+    // 1. Short string fits unchanged
+    let r_fit = shaper.truncate_end(f, d, "Hello".as_bytes(), 14.0_f32, 200.0_f32, &mut out_buf);
+    if r_fit.truncated || r_fit.len != 5_usize || r_fit.width <= 0.0_f32 {
+        te.destroy(alloc);
+        return false;
+    }
+    if !bytes_eq_str(out_buf[0_usize..5_usize], "Hello") { te.destroy(alloc); return false; }
+
+    // 2. Multibyte Cyrillic string truncated cleanly on UTF-8 boundary with trailing '…'
+    let cyr = "Съешь ещё этих мягких французских булок".as_bytes();
+    var w_limit: f32 = 16.0_f32;
+    while w_limit <= 140.0_f32 {
+        let r_cyr = te.truncate_end(text_lib.FONT_UI_SANS, cyr, 14.0_f32, w_limit, &mut out_buf);
+        if !r_cyr.truncated || r_cyr.len < 3_usize || r_cyr.width > w_limit + 0.05_f32 {
+            te.destroy(alloc);
+            return false;
+        }
+        let cl = if r_cyr.len <= 128_usize { r_cyr.len } else { 128_usize };
+        let res_sl = out_buf[0_usize..cl];
+        if !is_valid_utf8(res_sl) { te.destroy(alloc); return false; }
+        if res_sl[cl - 3_usize] != 0xE2_u8 || res_sl[cl - 2_usize] != 0x80_u8 || res_sl[cl - 1_usize] != 0xA6_u8 {
+            te.destroy(alloc);
+            return false;
+        }
+        w_limit = w_limit + 17.0_f32;
+    }
+
+    // 3. Multibyte CJK 3-byte UTF-8 truncation safety (zero torn 3-byte sequences!)
+    let cjk = "日本語ファイル名テストデータ.txt".as_bytes();
+    let r_cjk = shaper.truncate_end(f, d, cjk, 14.0_f32, 65.0_f32, &mut out_buf);
+    if !r_cjk.truncated || r_cjk.len < 3_usize || r_cjk.width > 65.05_f32 {
+        te.destroy(alloc);
+        return false;
+    }
+    let cl_cjk = if r_cjk.len <= 128_usize { r_cjk.len } else { 128_usize };
+    if !is_valid_utf8(out_buf[0_usize..cl_cjk]) { te.destroy(alloc); return false; }
+
+    // 4. Tiny max_w / tiny buffer
+    var tiny_buf: [2]u8 = [0_u8; 2];
+    let r_tiny = shaper.truncate_end(f, d, "Hello World".as_bytes(), 14.0_f32, 40.0_f32, &mut tiny_buf);
+    if !r_tiny.truncated || r_tiny.len != 0_usize { te.destroy(alloc); return false; }
+
+    // 5. selection_x_range: monotonic, exact match with cursor_x, reversed range normalized
+    let sample = "Hello, World!";
+    let sbytes = sample.as_bytes();
+    let full_w = te.measure(text_lib.FONT_UI_SANS, sample, 16.0_f32).width;
+
+    var prev_x1: f32 = 0.0_f32;
+    var bi: usize = 0_usize;
+    while bi <= sbytes.len {
+        let sp = te.selection_x_range(text_lib.FONT_UI_SANS, sample, 16.0_f32, 0_usize, bi);
+        let cx = te.cursor_x(text_lib.FONT_UI_SANS, sample, 16.0_f32, bi);
+        if !approx_f32(sp.x0, 0.0_f32, 0.001_f32) || !approx_f32(sp.x1, cx, 0.001_f32) {
+            te.destroy(alloc);
+            return false;
+        }
+        if sp.x1 + 0.001_f32 < prev_x1 {
+            te.destroy(alloc);
+            return false;
+        }
+        prev_x1 = sp.x1;
+        bi = bi +% 1_usize;
+    }
+    if !approx_f32(prev_x1, full_w, 0.01_f32) { te.destroy(alloc); return false; }
+
+    // Reversed range (10 -> 3) must equal forward range (3 -> 10)
+    let fwd = te.selection_x_range(text_lib.FONT_UI_SANS, sample, 16.0_f32, 3_usize, 10_usize);
+    let rev = te.selection_x_range(text_lib.FONT_UI_SANS, sample, 16.0_f32, 10_usize, 3_usize);
+    if !approx_f32(fwd.x0, rev.x0, 0.001_f32) || !approx_f32(fwd.x1, rev.x1, 0.001_f32) || fwd.x1 <= fwd.x0 {
+        te.destroy(alloc);
+        return false;
+    }
+    // Out-of-bounds end clamps to full width
+    let oob = te.selection_x_range(text_lib.FONT_UI_SANS, sample, 16.0_f32, 0_usize, 999_usize);
+    if !approx_f32(oob.x1, full_w, 0.01_f32) { te.destroy(alloc); return false; }
+
+    // 6. TextEngine measure_tnum / push_text_tnum / truncate_middle_ext wrappers
+    let m_tn = te.measure_tnum(text_lib.FONT_UI_SANS, "0123456789", 14.0_f32);
+    if m_tn.width <= 0.0_f32 { te.destroy(alloc); return false; }
+    let r_mid = te.truncate_middle_ext(
+        text_lib.FONT_UI_SANS,
+        "quarterly_financial_report_2026_final.xlsx".as_bytes(),
+        14.0_f32,
+        120.0_f32,
+        &mut out_buf,
+    );
+    if !r_mid.truncated || r_mid.len < 8_usize || r_mid.width > 120.05_f32 {
+        te.destroy(alloc);
+        return false;
+    }
+
+    te.destroy(alloc);
+    return true;
+}
+
+// ============================================================================
+// Test 7: Isolated `FontSpecimenAtlas.rasterize_text_to_rgba` (4 Sizes, Isolation, 0 Leaks)
+// ============================================================================
+
+fn check_specimen_transparent(rsl: *[u8], dst_w: usize, dst_h: usize, clip_x: usize) -> bool {
+    var opaque_cnt: usize = 0_usize;
+    var aa_cnt: usize = 0_usize;
+    var y: usize = 0_usize;
+    while y < dst_h {
+        var x: usize = 0_usize;
+        while x < dst_w {
+            let off = (y *% dst_w +% x) *% 4_usize;
+            if rsl.len >= 4_usize && off <= rsl.len - 4_usize {
+                let a = rsl[off + 3_usize];
+                if x >= clip_x && a != 0_u8 {
+                    return false;
+                }
+                if a == 255_u8 {
+                    opaque_cnt = opaque_cnt +% 1_usize;
+                } else if a > 0_u8 {
+                    aa_cnt = aa_cnt +% 1_usize;
+                }
+            }
+            x = x +% 1_usize;
+        }
+        y = y +% 1_usize;
+    }
+    return opaque_cnt >= 100_usize && aa_cnt >= 100_usize;
+}
+
+fn fill_rgba_bg(rmut: *mut [u8], r: u8, g: u8, b: u8, a: u8) {
+    var pi: usize = 0_usize;
+    while rmut.len >= 4_usize && pi <= rmut.len - 4_usize {
+        rmut[pi] = r;
+        rmut[pi + 1_usize] = g;
+        rmut[pi + 2_usize] = b;
+        rmut[pi + 3_usize] = a;
+        pi = pi +% 4_usize;
+    }
+}
+
+fn count_lit_opaque_rgba(rsl: *[u8]) -> usize {
+    var lit_px: usize = 0_usize;
+    var pi: usize = 0_usize;
+    while rsl.len >= 4_usize && pi <= rsl.len - 4_usize {
+        if rsl[pi] > 100_u8 && rsl[pi + 3_usize] == 255_u8 {
+            lit_px = lit_px +% 1_usize;
+        }
+        pi = pi +% 4_usize;
+    }
+    return lit_px;
+}
+
+fn test_specimen_atlas_rgba(alloc: *mut AllocCap) -> bool {
+    let te = text_lib.TextEngine.init(alloc, 256_u32, 256_u32) catch { return false; };
+    let ui_gen_before = te.atlas_generation();
+
+    var spec = specimen.FontSpecimenAtlas.init(alloc) catch { te.destroy(alloc); return false; };
+    if spec.pixels.len() != 262144_usize || spec.entries.len() != 512_usize {
+        spec.destroy(alloc);
+        te.destroy(alloc);
+        return false;
+    }
+
+    let font = te.font_for_id(text_lib.FONT_UI_SANS);
+    let fdata = te.data_for_id(text_lib.FONT_UI_SANS);
+
+    let dst_w: u32 = 384_u32;
+    let dst_h: u32 = 180_u32;
+    let rgba_len: usize = dst_w.widen.[usize]() *% dst_h.widen.[usize]() *% 4_usize;
+    var rgba = col.DynBuf.[u8].init(alloc, rgba_len) catch {
+        spec.destroy(alloc);
+        te.destroy(alloc);
+        return false;
+    };
+    var i: usize = 0_usize;
+    while i < rgba_len {
+        rgba.push(alloc, 0_u8) catch {
+            rgba.destroy(alloc);
+            spec.destroy(alloc);
+            te.destroy(alloc);
+            return false;
+        };
+        i = i +% 1_usize;
+    }
+
+    // Rasterize 4 specimen sizes (44px, 28px, 18px, 12px) on transparent canvas with right clip max_x = 340
+    let a44 = spec.rasterize_text_to_rgba(
+        font, fdata, "Aa Bb Gg 0123".as_bytes(), 44.0_f32,
+        240_u8, 242_u8, 248_u8, rgba.as_mut_slice(), dst_w, dst_h, 12_i32, 50_i32, 340_i32,
+    );
+    let a28 = spec.rasterize_text_to_rgba(
+        font, fdata, "The quick brown fox".as_bytes(), 28.0_f32,
+        220_u8, 224_u8, 230_u8, rgba.as_mut_slice(), dst_w, dst_h, 12_i32, 92_i32, 340_i32,
+    );
+    let a18 = spec.rasterize_text_to_rgba(
+        font, fdata, "0123456789 0O 1lI".as_bytes(), 18.0_f32,
+        200_u8, 205_u8, 215_u8, rgba.as_mut_slice(), dst_w, dst_h, 12_i32, 126_i32, 340_i32,
+    );
+    let a12 = spec.rasterize_text_to_rgba(
+        font, fdata, "Pure Eon specimen text".as_bytes(), 12.0_f32,
+        180_u8, 185_u8, 195_u8, rgba.as_mut_slice(), dst_w, dst_h, 12_i32, 156_i32, 340_i32,
+    );
+    if a44 <= 0.0_f32 || a28 <= 0.0_f32 || a18 <= 0.0_f32 || a12 <= 0.0_f32 {
+        rgba.destroy(alloc);
+        spec.destroy(alloc);
+        te.destroy(alloc);
+        return false;
+    }
+
+    // Verify UI TextEngine atlas was NEVER touched!
+    if te.atlas_generation() != ui_gen_before {
+        rgba.destroy(alloc);
+        spec.destroy(alloc);
+        te.destroy(alloc);
+        return false;
+    }
+
+    // Verify antialiased pixels exist AND clip boundary x >= 340 is 100% untouched!
+    if !check_specimen_transparent(rgba.as_slice(), dst_w.widen.[usize](), dst_h.widen.[usize](), 340_usize) {
+        rgba.destroy(alloc);
+        spec.destroy(alloc);
+        te.destroy(alloc);
+        return false;
+    }
+
+    // Verify opaque-background compositing & reset() without reallocating
+    let gen_before_reset = spec.generation;
+    spec.reset();
+    if spec.atlas_core.count != 0_usize || spec.generation <= gen_before_reset {
+        rgba.destroy(alloc);
+        spec.destroy(alloc);
+        te.destroy(alloc);
+        return false;
+    }
+    fill_rgba_bg(rgba.as_mut_slice(), 20_u8, 22_u8, 26_u8, 255_u8);
+    let adv_after_reset = spec.rasterize_text_to_rgba(
+        font, fdata, "Reset OK".as_bytes(), 24.0_f32,
+        245_u8, 245_u8, 245_u8, rgba.as_mut_slice(), dst_w, dst_h, 10_i32, 40_i32, 360_i32,
+    );
+    let m_reset = specimen.measure_line(font, fdata, "Reset OK".as_bytes(), 24.0_f32);
+    if !approx_f32(adv_after_reset, m_reset, 0.05_f32) {
+        rgba.destroy(alloc);
+        spec.destroy(alloc);
+        te.destroy(alloc);
+        return false;
+    }
+    if count_lit_opaque_rgba(rgba.as_slice()) < 40_usize {
+        rgba.destroy(alloc);
+        spec.destroy(alloc);
+        te.destroy(alloc);
+        return false;
+    }
+
+    rgba.destroy(alloc);
+    spec.destroy(alloc);
+    te.destroy(alloc);
+    return true;
+}
+
+// ============================================================================
+// Test 8: Adversarial / Truncated / Malformed Inputs
+// ============================================================================
+
+fn test_adversarial_inputs() -> bool {
+    let empty: [0]u8 = [];
+    if ttf.ttc_face_count(&empty) != 0_u32 { return false; }
+    if ttf.TtfFont.parse(&empty).valid { return false; }
+
+    // Corrupt TTC claiming 0xFFFFFFFF fonts
+    let bad_ttc: [16]u8 = [
+        0x74_u8, 0x74_u8, 0x63_u8, 0x66_u8,
+        0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8,
+        0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8,
+        0x00_u8, 0x00_u8, 0x00_u8, 0x10_u8,
+    ];
+    if ttf.ttc_face_count(&bad_ttc) != 0_u32 { return false; }
+    if ttf.TtfFont.parse(&bad_ttc).valid { return false; }
+    if ttf.TtfFont.parse_ttc(&bad_ttc, 0_u32).valid { return false; }
+
+    let empty_f = ttf.TtfFont.empty();
+    if empty_f.read_os2_meta(&bad_ttc).valid { return false; }
+    if !empty_f.read_name_meta(&bad_ttc).family.is_empty() { return false; }
+    if empty_f.kern_advance(&bad_ttc, 1_u16, 2_u16) != 0_i32 { return false; }
+    if empty_f.subst_tnum(&bad_ttc, 17_u16) != 17_u16 { return false; }
+    return true;
+}
+
+// ============================================================================
+// Test 9: Real System Fonts Smoke Verification (Gracefully Skips If Absent)
+// ============================================================================
+
+fn check_real_noto(fscap: *FsCap, alloc: *mut AllocCap) -> bool {
+    let noto_res = fs.read_to_buf(fscap, alloc, "/usr/share/fonts/noto/NotoSans-Regular.ttf") catch {
+        return true;
+    };
+    let sl = noto_res.as_slice();
+    let f = ttf.TtfFont.parse(sl);
+    if !f.valid || f.is_cff_otf { noto_res.destroy(alloc); return false; }
+    let nm = f.read_name_meta(sl);
+    if nm.family.is_empty() || !is_valid_utf8(nm.family.as_bytes()) { noto_res.destroy(alloc); return false; }
+    let os2 = f.read_os2_meta(sl);
+    if !os2.valid || os2.weight_class != 400_u16 || !os2.has_latin || !os2.has_cyrillic || !os2.has_greek {
+        noto_res.destroy(alloc);
+        return false;
+    }
+    if !f.has_script_coverage(sl, 0x0414_u32) || !f.has_script_coverage(sl, 0x03A9_u32) {
+        noto_res.destroy(alloc);
+        return false;
+    }
+    let gA = f.glyph_index(sl, 0x0041_u32);
+    let gV = f.glyph_index(sl, 0x0056_u32);
+    if f.gpos_kern_count == 0_u8 || f.kern_advance(sl, gA, gV) >= 0_i32 {
+        noto_res.destroy(alloc);
+        return false;
+    }
+    noto_res.destroy(alloc);
+    return true;
+}
+
+fn check_real_adwaita(fscap: *FsCap, alloc: *mut AllocCap) -> bool {
+    let adw_res = fs.read_to_buf(fscap, alloc, "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf") catch {
+        return true;
+    };
+    let sl = adw_res.as_slice();
+    let f = ttf.TtfFont.parse(sl);
+    if !f.valid || f.is_cff_otf { adw_res.destroy(alloc); return false; }
+    let nm = f.read_name_meta(sl);
+    if nm.family.is_empty() || !is_valid_utf8(nm.family.as_bytes()) { adw_res.destroy(alloc); return false; }
+    let gA = f.glyph_index(sl, 0x0041_u32);
+    let gV = f.glyph_index(sl, 0x0056_u32);
+    if f.gpos_kern_count == 0_u8 || f.kern_advance(sl, gA, gV) >= 0_i32 {
+        adw_res.destroy(alloc);
+        return false;
+    }
+    if f.gsub_tnum_lookup != 0_usize {
+        let w_t1 = shaper.measure_text_tnum(&f, sl, "1111".as_bytes(), 14.0_f32).width;
+        let w_t8 = shaper.measure_text_tnum(&f, sl, "8888".as_bytes(), 14.0_f32).width;
+        if !approx_f32(w_t1, w_t8, 0.05_f32) {
+            adw_res.destroy(alloc);
+            return false;
+        }
+    }
+    adw_res.destroy(alloc);
+    return true;
+}
+
+fn check_real_ttc_glyf(fscap: *FsCap, alloc: *mut AllocCap) -> bool {
+    let wqy_res = fs.read_to_buf(fscap, alloc, "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc") catch {
+        return true;
+    };
+    let sl = wqy_res.as_slice();
+    let n_faces = ttf.ttc_face_count(sl);
+    if n_faces < 2_u32 { wqy_res.destroy(alloc); return false; }
+    let f0 = ttf.TtfFont.parse(sl);
+    let f1 = ttf.TtfFont.parse_ttc(sl, 1_u32);
+    if !f0.valid || !f1.valid || f0.is_cff_otf { wqy_res.destroy(alloc); return false; }
+    let nm0 = f0.read_name_meta(sl);
+    let nm1 = f1.read_name_meta(sl);
+    if nm0.family.is_empty() || nm1.family.is_empty() { wqy_res.destroy(alloc); return false; }
+    if !f0.read_os2_meta(sl).has_cjk { wqy_res.destroy(alloc); return false; }
+    wqy_res.destroy(alloc);
+    return true;
+}
+
+fn check_real_ttc_cff(fscap: *FsCap, alloc: *mut AllocCap) -> bool {
+    let cjk_res = fs.read_to_buf(fscap, alloc, "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc") catch {
+        return true;
+    };
+    let sl = cjk_res.as_slice();
+    let n_faces = ttf.ttc_face_count(sl);
+    if n_faces < 2_u32 { cjk_res.destroy(alloc); return false; }
+    let f0 = ttf.TtfFont.parse(sl);
+    let f1 = ttf.TtfFont.parse_ttc(sl, 1_u32);
+    if !f0.valid || !f1.valid || !f0.is_cff_otf || !f1.is_cff_otf { cjk_res.destroy(alloc); return false; }
+    let nm0 = f0.read_name_meta(sl);
+    let os2_0 = f0.read_os2_meta(sl);
+    if nm0.family.is_empty() || !os2_0.valid || !os2_0.has_cjk { cjk_res.destroy(alloc); return false; }
+    cjk_res.destroy(alloc);
+    return true;
+}
+
+fn test_real_system_fonts(fscap: *FsCap, alloc: *mut AllocCap) -> bool {
+    if !check_real_noto(fscap, alloc) { return false; }
+    if !check_real_adwaita(fscap, alloc) { return false; }
+    if !check_real_ttc_glyf(fscap, alloc) { return false; }
+    if !check_real_ttc_cff(fscap, alloc) { return false; }
+    return true;
+}
+
+fn test_r3_regressions(alloc: *mut AllocCap) -> bool {
+    // 1. OS/2 `has_cjk`: bit 60 (PUA, 1<<28 in ulUnicodeRange2) must NOT set `has_cjk`;
+    //    bit 61 (CJK Compatibility Ideographs, 1<<29) MUST set `has_cjk`.
+    var buf1 = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    defer buf1.destroy(alloc);
+    var recs1: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rc1: usize = 0_usize;
+    push_zeros(&mut buf1, alloc, 172_usize) catch { return false; };
+    append_core_tables(&mut buf1, alloc, 1000_u16, 16_u16, false, &mut recs1, &mut rc1) catch { return false; };
+    pad4(&mut buf1, alloc) catch { return false; };
+    let os2_off = buf1.len();
+    push_zeros(&mut buf1, alloc, 78_usize) catch { return false; };
+    write_u32_at(&mut buf1, os2_off +% 42_usize, 1_u32); // Basic Latin
+    write_u32_at(&mut buf1, os2_off +% 46_usize, 1_u32 << 28_u32); // bit 60: Private Use Area ONLY
+    push_rec(&mut recs1, &mut rc1, ttf.tag4(b'O', b'S', b'/', b'2'), os2_off, 78_usize);
+    write_sfnt_dir_at(&mut buf1, 0_usize, 0x00010000_u32, &recs1, rc1);
+
+    let f_pua = ttf.TtfFont.parse(buf1.as_slice());
+    if !f_pua.valid { return false; }
+    let meta_pua = f_pua.read_os2_meta(buf1.as_slice());
+    if !meta_pua.valid || meta_pua.has_cjk { return false; }
+
+    // Flip to bit 61 (1<<29: CJK Compatibility Ideographs) -> must set `has_cjk`
+    write_u32_at(&mut buf1, os2_off +% 46_usize, 1_u32 << 29_u32);
+    let meta_cjk = f_pua.read_os2_meta(buf1.as_slice());
+    if !meta_cjk.valid || !meta_cjk.has_cjk { return false; }
+
+    // 2. Compound glyph exponential fan-out bomb (5 levels x 20 refs = 3,200,000 leaves!)
+    //    must terminate immediately under the 256-component traversal budget even with empty leaf glyph.
+    var buf2 = col.DynBuf.[u8].init(alloc, 2048_usize) catch { return false; };
+    defer buf2.destroy(alloc);
+    var recs2: [12]TableRec = [TableRec.{ tag: 0_u32, off: 0_u32, len: 0_u32 }; 12];
+    var rc2: usize = 0_usize;
+    let ng: u16 = 8_u16; // gid 0=empty, gid 1..5=compound (20 refs each -> gid+1), gid 6=empty leaf, gid 7=unused
+    push_zeros(&mut buf2, alloc, 172_usize) catch { return false; };
+    // Append core tables without loca/glyf (pass is_cff=true then attach our custom loca/glyf)
+    append_core_tables(&mut buf2, alloc, 1000_u16, ng, true, &mut recs2, &mut rc2) catch { return false; };
+
+    pad4(&mut buf2, alloc) catch { return false; };
+    let glyf_off = buf2.len();
+    var glyph_offs: [9]u16 = [0_u16; 9];
+    // gid 0: empty (off 0..0)
+    glyph_offs[0_usize] = 0_u16;
+    glyph_offs[1_usize] = 0_u16;
+    // gid 1..5: compound glyphs, each referencing next gid 20 times (20^5 = 3,200,000 leaves!)
+    var lvl: usize = 1_usize;
+    while lvl <= 5_usize {
+        while ((buf2.len() -| glyf_off) & 1_usize) != 0_usize {
+            push_u8(&mut buf2, alloc, 0_u8) catch { return false; };
+        }
+        glyph_offs[lvl] = ((buf2.len() -| glyf_off) >> 1_usize).trunc.[u16]();
+        push_i16(&mut buf2, alloc, -1_i16) catch { return false; }; // numberOfContours = -1 (compound)
+        push_i16(&mut buf2, alloc, 0_i16) catch { return false; };  // xMin
+        push_i16(&mut buf2, alloc, 0_i16) catch { return false; };  // yMin
+        push_i16(&mut buf2, alloc, 500_i16) catch { return false; }; // xMax
+        push_i16(&mut buf2, alloc, 500_i16) catch { return false; }; // yMax
+        let target_gid = (lvl +% 1_usize).trunc.[u16]();
+        var ci: usize = 0_usize;
+        while ci < 20_usize {
+            let flags: u16 = if ci +% 1_usize < 20_usize { 0x0022_u16 } else { 0x0002_u16 };
+            push_u16(&mut buf2, alloc, flags) catch { return false; };
+            push_u16(&mut buf2, alloc, target_gid) catch { return false; };
+            push_u8(&mut buf2, alloc, 1_u8) catch { return false; }; // dx
+            push_u8(&mut buf2, alloc, 1_u8) catch { return false; }; // dy
+            ci = ci +% 1_usize;
+        }
+        lvl = lvl +% 1_usize;
+    }
+    let end_half = ((buf2.len() -| glyf_off) >> 1_usize).trunc.[u16]();
+    glyph_offs[6_usize] = end_half; // gid 6: empty leaf (curves stays 0 -> exercises visited budget!)
+    glyph_offs[7_usize] = end_half;
+    glyph_offs[8_usize] = end_half;
+    let glyf_len = buf2.len() -| glyf_off;
+    push_rec(&mut recs2, &mut rc2, ttf.tag4(b'g', b'l', b'y', b'f'), glyf_off, glyf_len);
+
+    pad4(&mut buf2, alloc) catch { return false; };
+    let loca_off = buf2.len();
+    var li: usize = 0_usize;
+    while li <= 8_usize {
+        push_u16(&mut buf2, alloc, glyph_offs[li]) catch { return false; };
+        li = li +% 1_usize;
+    }
+    let loca_len = buf2.len() -| loca_off;
+    push_rec(&mut recs2, &mut rc2, ttf.tag4(b'l', b'o', b'c', b'a'), loca_off, loca_len);
+    write_sfnt_dir_at(&mut buf2, 0_usize, 0x00010000_u32, &recs2, rc2);
+
+    let f_bomb = ttf.TtfFont.parse(buf2.as_slice());
+    if !f_bomb.valid { return false; }
+    var curves: [512]ttf.OutlineCurve = [ttf.OutlineCurve.{
+        x0: 0.0_f32, y0: 0.0_f32, cx: 0.0_f32, cy: 0.0_f32, x1: 0.0_f32, y1: 0.0_f32, is_quad: false,
+    }; 512];
+    let ob = f_bomb.extract_outline(buf2.as_slice(), 1_u16, 16.0_f32, &mut curves);
+    return ob.empty && ob.curve_count == 0_usize;
+}
+
+pub fn main(env: *mut Env) -> i32 {
+    if !test_embedded_font_meta(&mut env.alloc) { return fail("embedded_font_meta"); }
+    if !test_synthetic_name_os2_and_otf(&mut env.alloc) { return fail("synthetic_name_os2_and_otf"); }
+    if !test_gpos_pairpos_and_kern_fallback(&mut env.alloc) { return fail("gpos_pairpos_and_kern_fallback"); }
+    if !test_gsub_tnum_formats_and_shaper(&mut env.alloc) { return fail("gsub_tnum_formats_and_shaper"); }
+    if !test_ttc_multiface(&mut env.alloc) { return fail("ttc_multiface"); }
+    if !test_truncate_and_selection(&mut env.alloc) { return fail("truncate_and_selection"); }
+    if !test_specimen_atlas_rgba(&mut env.alloc) { return fail("specimen_atlas_rgba"); }
+    if !test_adversarial_inputs() { return fail("adversarial_inputs"); }
+    if !test_real_system_fonts(&env.fs, &mut env.alloc) { return fail("real_system_fonts"); }
+    if !test_r3_regressions(&mut env.alloc) { return fail("r3_regressions"); }
+
+    if env.alloc.live_allocs() != 0_usize { return fail("memory leak detected"); }
+    rt.print_str("PASS: eon_text Phase 3 unit tests (10/10 groups, 0 leaks)\n");
+    return 0_i32;
+}

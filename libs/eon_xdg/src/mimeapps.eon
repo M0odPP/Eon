@@ -1,0 +1,357 @@
+module eon_xdg.mimeapps;
+
+import core.col;
+import std.fs;
+import std.process;
+import eon_xdg.lib as xdg;
+import eon_xdg.base_dirs as bd;
+
+// ============================================================================
+// Freedesktop `mimeapps.list` Cascading Reader & Atomic Writer
+// (`libs/eon_xdg/src/mimeapps.eon`) — 0 `@hal`, 0 `raw`.
+// Atomic `O_CREAT | O_EXCL | O_NOFOLLOW` temp + `fsync` + `renameat2`.
+// ============================================================================
+
+const MAX_MIMEAPPS_BYTES: usize = 524288_usize;
+
+fn is_valid_mime_key(mime: *[u8]) -> bool @noalloc {
+    if mime.len < 3_usize { return false; }
+    var slashes: usize = 0_usize;
+    var i: usize = 0_usize;
+    while i < mime.len {
+        let b = mime[i];
+        if b == 0_u8 || b == b'\n' || b == b'\r' || b == b'=' || b == b';' || xdg.is_ascii_space(b) { return false; }
+        if b == b'/' {
+            if i == 0_usize || i +% 1_usize >= mime.len { return false; }
+            slashes = slashes +% 1_usize;
+        }
+        i = i +% 1_usize;
+    }
+    return slashes == 1_usize;
+}
+
+fn is_valid_desktop_id(id: *[u8]) -> bool @noalloc {
+    if id.len == 0_usize { return false; }
+    var i: usize = 0_usize;
+    while i < id.len {
+        let b = id[i];
+        if b == 0_u8 || b == b'/' || b == b'\n' || b == b'\r' || b == b';' || b == b'=' { return false; }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn first_semicolon_item(val: *[u8]) -> xdg.ByteSpan @noalloc {
+    var pos: usize = 0_usize;
+    while pos < val.len {
+        var end = pos;
+        while end < val.len && val[end] != b';' { end = end +% 1_usize; }
+        let sp = xdg.trim_span(val, pos, end);
+        if sp.start < sp.end { return sp; }
+        pos = if end < val.len { end +% 1_usize } else { val.len };
+    }
+    return xdg.ByteSpan.{ start: 0_usize, end: 0_usize };
+}
+
+/// Parses `[Default Applications]` in `mimeapps.list` bytes for `mime`.
+pub fn parse_default_from_bytes(
+    alloc: *mut AllocCap,
+    data: *[u8],
+    mime: *[u8],
+    out_desktop_id: *mut col.DynBuf[u8],
+) -> bool ! xdg.XdgError {
+    out_desktop_id.clear();
+    var in_default = false;
+    var cur: usize = 0_usize;
+    loop {
+        let lspan = xdg.next_line_span(data, &mut cur) orelse break;
+        let line = xdg.slice_span(data, xdg.trim_span(data, lspan.start, lspan.end));
+        if line.len == 0_usize || line[0_usize] == b'#' { continue; }
+        if line[0_usize] == b'[' {
+            in_default = xdg.bytes_eq(line, "[Default Applications]".as_bytes());
+            continue;
+        }
+        if !in_default { continue; }
+        var eq: usize = 0_usize;
+        while eq < line.len && line[eq] != b'=' { eq = eq +% 1_usize; }
+        if eq >= line.len { continue; }
+        let key = xdg.slice_span(line, xdg.trim_span(line, 0_usize, eq));
+        if !xdg.bytes_eq_icase(key, mime) { continue; }
+        let val = xdg.slice_span(line, xdg.ByteSpan.{ start: eq +% 1_usize, end: line.len });
+        let fsp = first_semicolon_item(val);
+        if fsp.start < fsp.end {
+            try xdg.push_s(alloc, out_desktop_id, xdg.slice_span(val, fsp));
+            return true;
+        }
+    }
+    return false;
+}
+
+fn check_mimeapps_file(
+    fs_cap: *FsCap,
+    alloc: *mut AllocCap,
+    file_path: *[u8],
+    mime: *[u8],
+    out_desktop_id: *mut col.DynBuf[u8],
+) -> bool ! xdg.XdgError {
+    var found_file = true;
+    let data = xdg.read_file_bounded(fs_cap, alloc, file_path, MAX_MIMEAPPS_BYTES) catch |e| {
+        match e {
+            .NotFound => { found_file = false; let eb = try xdg.dbuf(alloc, 8_usize); eb }
+            .PermissionDenied => { found_file = false; let eb = try xdg.dbuf(alloc, 8_usize); eb }
+            _ => { try xdg.raise_xdg_err(e); return .IoFailure; }
+        }
+    };
+    errdefer data.destroy(alloc);
+    var matched = false;
+    if found_file {
+        matched = try parse_default_from_bytes(alloc, data.as_slice(), mime, out_desktop_id);
+    }
+    data.destroy(alloc);
+    return matched;
+}
+
+/// Cascading Freedesktop `mimeapps.list` lookup over explicit `BaseDirs`:
+/// `$XDG_CONFIG_HOME` -> `$XDG_CONFIG_DIRS` -> `$XDG_DATA_HOME/applications` -> `$XDG_DATA_DIRS/applications`.
+pub fn default_app_for_mime_in_dirs(
+    fs_cap: *FsCap,
+    alloc: *mut AllocCap,
+    dirs: *bd.BaseDirs,
+    mime: *[u8],
+    out_desktop_id: *mut col.DynBuf[u8],
+) -> bool ! xdg.XdgError {
+    out_desktop_id.clear();
+    if !is_valid_mime_key(mime) { return .InvalidInput; }
+    var path = try xdg.dbuf(alloc, 128_usize);
+    errdefer path.destroy(alloc);
+
+    try xdg.join_path(alloc, dirs.config_home.as_slice(), "mimeapps.list".as_bytes(), &mut path);
+    let m1 = try check_mimeapps_file(fs_cap, alloc, path.as_slice(), mime, out_desktop_id);
+    if m1 { path.destroy(alloc); return true; }
+
+    let cfg_dirs = dirs.config_dirs.as_slice();
+    var ccur: usize = 0_usize;
+    loop {
+        let sp = xdg.next_nul_span(cfg_dirs, &mut ccur) orelse break;
+        try xdg.join_path(alloc, xdg.slice_span(cfg_dirs, sp), "mimeapps.list".as_bytes(), &mut path);
+        let mc = try check_mimeapps_file(fs_cap, alloc, path.as_slice(), mime, out_desktop_id);
+        if mc { path.destroy(alloc); return true; }
+    }
+
+    try xdg.join_path(alloc, dirs.data_home.as_slice(), "applications/mimeapps.list".as_bytes(), &mut path);
+    let m3 = try check_mimeapps_file(fs_cap, alloc, path.as_slice(), mime, out_desktop_id);
+    if m3 { path.destroy(alloc); return true; }
+
+    let dat_dirs = dirs.data_dirs.as_slice();
+    var dcur: usize = 0_usize;
+    loop {
+        let sp = xdg.next_nul_span(dat_dirs, &mut dcur) orelse break;
+        try xdg.join_path(alloc, xdg.slice_span(dat_dirs, sp), "applications/mimeapps.list".as_bytes(), &mut path);
+        let md = try check_mimeapps_file(fs_cap, alloc, path.as_slice(), mime, out_desktop_id);
+        if md { path.destroy(alloc); return true; }
+    }
+
+    path.destroy(alloc);
+    return false;
+}
+
+pub fn default_app_for_mime(fs_cap: *FsCap, alloc: *mut AllocCap, mime: *[u8], out_desktop_id: *mut col.DynBuf[u8]) -> bool ! xdg.XdgError {
+    let dirs = try bd.BaseDirs.from_env(alloc);
+    errdefer dirs.destroy(alloc);
+    let found = try default_app_for_mime_in_dirs(fs_cap, alloc, &dirs, mime, out_desktop_id);
+    dirs.destroy(alloc);
+    return found;
+}
+
+fn filter_out_desktop_id(alloc: *mut AllocCap, val: *[u8], remove_id: *[u8], out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out.clear();
+    var pos: usize = 0_usize;
+    while pos < val.len {
+        var end = pos;
+        while end < val.len && val[end] != b';' { end = end +% 1_usize; }
+        let item = xdg.slice_span(val, xdg.trim_span(val, pos, end));
+        if item.len > 0_usize && !xdg.bytes_eq(item, remove_id) {
+            try xdg.push_s(alloc, out, item);
+            try xdg.push_b(alloc, out, b';');
+        }
+        pos = if end < val.len { end +% 1_usize } else { val.len };
+    }
+    return;
+}
+
+fn push_kv_line(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], k: *[u8], v: *[u8]) -> !xdg.XdgError {
+    try xdg.push_s(alloc, out, k);
+    try xdg.push_b(alloc, out, b'=');
+    try xdg.push_s(alloc, out, v);
+    try xdg.push_b(alloc, out, b'\n');
+    return;
+}
+
+/// Pure buffer updater for `mimeapps.list`: updates `[Default Applications]` & cleans `[Removed Associations]`.
+pub fn update_mimeapps_bytes(
+    alloc: *mut AllocCap,
+    existing: *[u8],
+    mime: *[u8],
+    desktop_id: *[u8],
+    out: *mut col.DynBuf[u8],
+) -> !xdg.XdgError {
+    if !is_valid_mime_key(mime) || !is_valid_desktop_id(desktop_id) { return .InvalidInput; }
+    out.clear();
+    var filtered = try xdg.dbuf(alloc, 64_usize);
+    errdefer filtered.destroy(alloc);
+
+    var section: u8 = 0_u8;
+    var saw_default = false;
+    var wrote_entry = false;
+    var cur: usize = 0_usize;
+
+    loop {
+        let lspan = xdg.next_line_span(existing, &mut cur) orelse break;
+        let line = xdg.slice_span(existing, lspan);
+        let tline = xdg.slice_span(line, xdg.trim_span(line, 0_usize, line.len));
+
+        if tline.len > 0_usize && tline[0_usize] == b'[' {
+            if section == 1_u8 && !wrote_entry { try push_kv_line(alloc, out, mime, desktop_id); wrote_entry = true; }
+            if xdg.bytes_eq(tline, "[Default Applications]".as_bytes()) { section = 1_u8; saw_default = true; }
+            else if xdg.bytes_eq(tline, "[Removed Associations]".as_bytes()) { section = 2_u8; }
+            else { section = 0_u8; }
+            try xdg.push_s(alloc, out, line);
+            try xdg.push_b(alloc, out, b'\n');
+            continue;
+        }
+        if (section == 1_u8 || section == 2_u8) && tline.len > 0_usize && tline[0_usize] != b'#' {
+            var eq: usize = 0_usize;
+            while eq < tline.len && tline[eq] != b'=' { eq = eq +% 1_usize; }
+            if eq < tline.len {
+                let key = xdg.slice_span(tline, xdg.trim_span(tline, 0_usize, eq));
+                if xdg.bytes_eq_icase(key, mime) {
+                    if section == 1_u8 {
+                        if !wrote_entry { try push_kv_line(alloc, out, mime, desktop_id); wrote_entry = true; }
+                        continue;
+                    }
+                    let val = xdg.slice_span(tline, xdg.ByteSpan.{ start: eq +% 1_usize, end: tline.len });
+                    try filter_out_desktop_id(alloc, val, desktop_id, &mut filtered);
+                    if filtered.len() > 0_usize { try push_kv_line(alloc, out, key, filtered.as_slice()); }
+                    continue;
+                }
+            }
+        }
+        try xdg.push_s(alloc, out, line);
+        try xdg.push_b(alloc, out, b'\n');
+    }
+    if !saw_default {
+        if out.len() > 0_usize { try xdg.push_b(alloc, out, b'\n'); }
+        try xdg.push_s(alloc, out, "[Default Applications]\n".as_bytes());
+    }
+    if !wrote_entry { try push_kv_line(alloc, out, mime, desktop_id); }
+    filtered.destroy(alloc);
+    return;
+}
+
+fn push_u64_hex16(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u64) -> !xdg.XdgError {
+    var shift: u64 = 60_u64;
+    var k: usize = 0_usize;
+    while k < 16_usize {
+        try xdg.push_b(alloc, out, xdg.hex_upper_digit(((v >> (shift & 63_u64)) & 0x0F_u64).trunc.[u8]()));
+        shift = shift -% 4_u64;
+        k = k +% 1_usize;
+    }
+    return;
+}
+
+fn write_and_sync_temp(dir_fd: *fs.DirFd, tmp_name: *[u8], data: *[u8], mode: u32) -> !xdg.XdgError {
+    let flags = fs.OPEN_WRONLY | fs.OPEN_CREAT | fs.OPEN_EXCL | fs.open_flag_nofollow();
+    var tmp_file = dir_fd.open_file_at(tmp_name, flags, mode) catch |e| {
+        try xdg.raise_io_err(e);
+        return .IoFailure;
+    };
+    var io_failed = false;
+    var fail_err: xdg.XdgError = .IoFailure;
+    tmp_file.write_all(data) catch |e| { io_failed = true; fail_err = xdg.map_io_err(e); };
+    if !io_failed { tmp_file.sync_all() catch |e| { io_failed = true; fail_err = xdg.map_io_err(e); }; }
+    tmp_file.close();
+    if io_failed {
+        _ = dir_fd.unlink_at(tmp_name, false) catch {};
+        try xdg.raise_xdg_err(fail_err);
+        return .IoFailure;
+    }
+    return;
+}
+
+/// Atomically writes `data` via sibling `O_CREAT|O_EXCL|O_NOFOLLOW` temp + `fsync` + `renameat2`.
+pub fn write_atomic_bytes(fs_cap: *FsCap, alloc: *mut AllocCap, target_path: *[u8], data: *[u8], mode: u32) -> !xdg.XdgError {
+    if target_path.len < 2_usize || target_path[0_usize] != b'/' || xdg.has_nul(target_path) { return .InvalidInput; }
+    let last_slash = xdg.rfind_byte(target_path, b'/') orelse return .InvalidInput;
+    if last_slash +% 1_usize >= target_path.len { return .InvalidInput; }
+    let parent_s = if last_slash == 0_usize { "/".as_bytes() } else { target_path.sub(0_usize, last_slash) catch { return .InvalidInput; } };
+    let base_name = target_path.sub(last_slash +% 1_usize, target_path.len) catch { return .InvalidInput; };
+    if fs.is_dot_entry(base_name) { return .InvalidInput; }
+
+    try xdg.mkdir_all_mode_bytes(fs_cap, alloc, parent_s, 0x1ED_u32);
+    let dir_fd = fs.DirFd.open_bytes(fs_cap, parent_s, false) catch |e| { try xdg.raise_io_err(e); return .IoFailure; };
+    errdefer dir_fd.close();
+    var tmp_name = try xdg.dbuf(alloc, base_name.len +% 40_usize); errdefer tmp_name.destroy(alloc);
+    let pid_u = process.getpid().widen.[i64]().bitcast.[u64]();
+    var created = false;
+    var attempt: usize = 0_usize;
+    while attempt < 16_usize {
+        tmp_name.clear();
+        try xdg.push_b(alloc, &mut tmp_name, b'.'); try xdg.push_s(alloc, &mut tmp_name, base_name);
+        try xdg.push_s(alloc, &mut tmp_name, ".tmp.".as_bytes()); try xdg.push_u64_dec(alloc, &mut tmp_name, pid_u);
+        try xdg.push_b(alloc, &mut tmp_name, b'.'); try push_u64_hex16(alloc, &mut tmp_name, process.getrandom_u64());
+        var retry = false;
+        write_and_sync_temp(&dir_fd, tmp_name.as_slice(), data, mode) catch |e| {
+            match e { .AlreadyExists => { retry = true; } _ => { try xdg.raise_xdg_err(e); return .IoFailure; } }
+        };
+        if !retry { created = true; break; }
+        attempt = attempt +% 1_usize;
+    }
+    if !created { return .AlreadyExists; }
+    var ren_failed = false;
+    var ren_err: xdg.XdgError = .IoFailure;
+    dir_fd.rename_at2(tmp_name.as_slice(), &dir_fd, base_name, 0_u64) catch |le| { ren_failed = true; ren_err = xdg.map_linux_fs_err(le); };
+    if ren_failed { _ = dir_fd.unlink_at(tmp_name.as_slice(), false) catch {}; try xdg.raise_xdg_err(ren_err); return .IoFailure; }
+    tmp_name.destroy(alloc); dir_fd.close();
+    _ = fs.fsync_dir_bytes(fs_cap, parent_s) catch {};
+    return;
+}
+
+/// Atomically updates `mime=desktop_id` in the specified `mimeapps.list` path.
+pub fn set_default_atomic_at(
+    fs_cap: *FsCap,
+    alloc: *mut AllocCap,
+    mimeapps_path: *[u8],
+    mime: *[u8],
+    desktop_id: *[u8],
+) -> !xdg.XdgError {
+    if !is_valid_mime_key(mime) || !is_valid_desktop_id(desktop_id) { return .InvalidInput; }
+    var has_existing = true;
+    let existing = xdg.read_file_bounded(fs_cap, alloc, mimeapps_path, MAX_MIMEAPPS_BYTES) catch |e| {
+        match e {
+            .NotFound => { has_existing = false; let eb = try xdg.dbuf(alloc, 8_usize); eb }
+            _ => { try xdg.raise_xdg_err(e); return .IoFailure; }
+        }
+    };
+    errdefer existing.destroy(alloc);
+
+    var updated = try xdg.dbuf(alloc, existing.len() +% 128_usize);
+    errdefer updated.destroy(alloc);
+    try update_mimeapps_bytes(alloc, if has_existing { existing.as_slice() } else { "".as_bytes() }, mime, desktop_id, &mut updated);
+    try write_atomic_bytes(fs_cap, alloc, mimeapps_path, updated.as_slice(), 0x1A4_u32);
+    updated.destroy(alloc);
+    existing.destroy(alloc);
+    return;
+}
+
+/// Atomically sets the user's default application in `$XDG_CONFIG_HOME/mimeapps.list`.
+pub fn set_default_atomic(fs_cap: *FsCap, alloc: *mut AllocCap, mime: *[u8], desktop_id: *[u8]) -> !xdg.XdgError {
+    let dirs = try bd.BaseDirs.from_env(alloc);
+    errdefer dirs.destroy(alloc);
+    var path = try xdg.dbuf(alloc, dirs.config_home.len() +% 20_usize);
+    errdefer path.destroy(alloc);
+    try xdg.join_path(alloc, dirs.config_home.as_slice(), "mimeapps.list".as_bytes(), &mut path);
+    try set_default_atomic_at(fs_cap, alloc, path.as_slice(), mime, desktop_id);
+    path.destroy(alloc);
+    dirs.destroy(alloc);
+    return;
+}

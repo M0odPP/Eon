@@ -1,0 +1,359 @@
+module eon_img.bmp;
+
+import core.col;
+
+// ============================================================================
+// Pure-Eon BMP v3/v4/v5 Decoder (`libs/eon_img/src/bmp.eon`)
+// Supports 1/4/8/16/24/32-bit, BI_RGB & BI_BITFIELDS, bottom-up & top-down.
+// ============================================================================
+
+pub error BmpError {
+    InvalidMagic,
+    Truncated,
+    Unsupported,
+    InvalidDimensions,
+    LimitExceeded,
+    OutOfMemory,
+}
+
+pub struct BmpHeader {
+    pub width: u32;
+    pub height: u32;
+    pub top_down: bool;
+    pub bpp: u16;
+    pub compression: u32;
+    pub pixel_offset: usize;
+    pub dib_size: u32;
+    pub clr_used: u32;
+    pub has_alpha: bool;
+    pub r_mask: u32;
+    pub g_mask: u32;
+    pub b_mask: u32;
+    pub a_mask: u32;
+}
+
+pub linear struct BmpDecoded {
+    pub width: u32;
+    pub height: u32;
+    pub has_alpha: bool;
+    pub rgba: col.DynBuf[u8];
+}
+
+impl BmpDecoded {
+    pub fn destroy(self: BmpDecoded, alloc: *mut AllocCap) {
+        let BmpDecoded.{ width: _, height: _, has_alpha: _, rgba } = self;
+        rgba.destroy(alloc);
+    }
+}
+
+@inline
+fn rd_le_u16(b: *[u8], off: usize) -> u16 @noalloc {
+    if b.len < 2_usize || off > b.len - 2_usize { return 0_u16; }
+    return b[off].widen.[u16]() | (b[off + 1_usize].widen.[u16]() <<% 8_u16);
+}
+
+@inline
+fn rd_le_u32(b: *[u8], off: usize) -> u32 @noalloc {
+    if b.len < 4_usize || off > b.len - 4_usize { return 0_u32; }
+    return b[off].widen.[u32]()
+        | (b[off + 1_usize].widen.[u32]() <<% 8_u32)
+        | (b[off + 2_usize].widen.[u32]() <<% 16_u32)
+        | (b[off + 3_usize].widen.[u32]() <<% 24_u32);
+}
+
+@inline
+fn rd_le_i32(b: *[u8], off: usize) -> i32 @noalloc {
+    return rd_le_u32(b, off).bitcast.[i32]();
+}
+
+@inline
+fn extract_masked_u8(val: u32, mask: u32) -> u8 @noalloc {
+    if mask == 0_u32 {
+        return 0_u8;
+    }
+    let shift = @tzcnt(mask);
+    let bits = @popcnt(mask);
+    if bits == 0_u32 || shift >= 32_u32 {
+        return 0_u8;
+    }
+    let shifted = (val & mask) >> shift;
+    if bits >= 8_u32 {
+        let down = (bits - 8_u32) & 31_u32;
+        return ((shifted >> down) & 0xFF_u32).trunc.[u8]();
+    }
+    let max_v = (1_u32 <<% bits) -% 1_u32;
+    return ((shifted *% 255_u32 +% (max_v >> 1_u32)) / max_v).trunc.[u8]();
+}
+
+/// Fast `@noalloc` BMP header probe.
+pub fn probe_bmp(bytes: *[u8]) -> BmpHeader ! BmpError @noalloc {
+    if bytes.len < 26_usize {
+        return .Truncated;
+    }
+    if bytes[0_usize] != b'B' || bytes[1_usize] != b'M' {
+        return .InvalidMagic;
+    }
+    let pixel_off = rd_le_u32(bytes, 10_usize).widen.[usize]();
+    let dib_size = rd_le_u32(bytes, 14_usize);
+    if dib_size == 12_u32 {
+        // BITMAPCOREHEADER
+        let w = rd_le_u16(bytes, 18_usize).widen.[u32]();
+        let h = rd_le_u16(bytes, 20_usize).widen.[u32]();
+        let planes = rd_le_u16(bytes, 22_usize);
+        let bpp = rd_le_u16(bytes, 24_usize);
+        if w == 0_u32 || h == 0_u32 || planes != 1_u16 {
+            return .InvalidDimensions;
+        }
+        if bpp != 1_u16 && bpp != 4_u16 && bpp != 8_u16 && bpp != 24_u16 {
+            return .Unsupported;
+        }
+        return BmpHeader.{
+            width: w,
+            height: h,
+            top_down: false,
+            bpp: bpp,
+            compression: 0_u32,
+            pixel_offset: pixel_off,
+            dib_size: dib_size,
+            clr_used: 0_u32,
+            has_alpha: false,
+            r_mask: 0_u32,
+            g_mask: 0_u32,
+            b_mask: 0_u32,
+            a_mask: 0_u32,
+        };
+    }
+
+    if dib_size < 40_u32 || bytes.len < 54_usize {
+        return .Truncated;
+    }
+    let w_i32 = rd_le_i32(bytes, 18_usize);
+    let h_i32 = rd_le_i32(bytes, 22_usize);
+    let planes = rd_le_u16(bytes, 26_usize);
+    let bpp = rd_le_u16(bytes, 28_usize);
+    let comp = rd_le_u32(bytes, 30_usize);
+    let clr_used = rd_le_u32(bytes, 46_usize);
+
+    if w_i32 <= 0_i32 || h_i32 == 0_i32 || h_i32 == -2147483648_i32 || planes != 1_u16 {
+        return .InvalidDimensions;
+    }
+    let top_down = h_i32 < 0_i32;
+    let abs_h: u32 = if top_down { (0_i32 -% h_i32).bitcast.[u32]() } else { h_i32.bitcast.[u32]() };
+    let w = w_i32.bitcast.[u32]();
+
+    if bpp != 1_u16 && bpp != 4_u16 && bpp != 8_u16 && bpp != 16_u16 && bpp != 24_u16 && bpp != 32_u16 {
+        return .Unsupported;
+    }
+    if comp != 0_u32 && comp != 3_u32 && comp != 6_u32 {
+        return .Unsupported;
+    }
+    if (comp == 3_u32 || comp == 6_u32) && bpp != 16_u16 && bpp != 32_u16 {
+        return .Unsupported;
+    }
+
+    var r_mask: u32 = if bpp == 16_u16 { 0x00007C00_u32 } else { 0x00FF0000_u32 };
+    var g_mask: u32 = if bpp == 16_u16 { 0x000003E0_u32 } else { 0x0000FF00_u32 };
+    var b_mask: u32 = if bpp == 16_u16 { 0x0000001F_u32 } else { 0x000000FF_u32 };
+    var a_mask: u32 = 0_u32;
+
+    if comp == 3_u32 || comp == 6_u32 || dib_size >= 52_u32 {
+        if bytes.len < 66_usize {
+            return .Truncated;
+        }
+        let hm_r = rd_le_u32(bytes, 54_usize);
+        let hm_g = rd_le_u32(bytes, 58_usize);
+        let hm_b = rd_le_u32(bytes, 62_usize);
+        if comp == 3_u32 || comp == 6_u32 || (hm_r | hm_g | hm_b) != 0_u32 {
+            r_mask = hm_r;
+            g_mask = hm_g;
+            b_mask = hm_b;
+            if comp == 6_u32 || dib_size >= 56_u32 {
+                if bytes.len >= 70_usize {
+                    a_mask = rd_le_u32(bytes, 66_usize);
+                }
+            }
+        }
+    }
+
+    let has_alpha = (bpp == 32_u16 && comp == 0_u32) || a_mask != 0_u32;
+    return BmpHeader.{
+        width: w,
+        height: abs_h,
+        top_down: top_down,
+        bpp: bpp,
+        compression: comp,
+        pixel_offset: pixel_off,
+        dib_size: dib_size,
+        clr_used: clr_used,
+        has_alpha: has_alpha,
+        r_mask: r_mask,
+        g_mask: g_mask,
+        b_mask: b_mask,
+        a_mask: a_mask,
+    };
+}
+
+/// Full safe BMP decoder enforcing strict `max_w`, `max_h`, and `max_rgba_bytes` before allocation.
+pub fn decode_bmp_rgba8(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    max_w: u32,
+    max_h: u32,
+    max_rgba_bytes: usize,
+) -> BmpDecoded ! BmpError {
+    let hdr = try probe_bmp(bytes);
+    if hdr.width > max_w || hdr.height > max_h || hdr.width > 16384_u32 || hdr.height > 16384_u32 {
+        return .LimitExceeded;
+    }
+    let cap_u64: u64 = if max_rgba_bytes.widen.[u64]() <= 0x3FFFFFFF_u64 { max_rgba_bytes.widen.[u64]() } else { 0x3FFFFFFF_u64 };
+    let px_u64 = hdr.width.widen.[u64]() * hdr.height.widen.[u64]();
+    if px_u64 == 0_u64 || px_u64 > (cap_u64 / 4_u64) {
+        return .LimitExceeded;
+    }
+    let rgba_u64 = px_u64 * 4_u64;
+    let w = hdr.width.widen.[usize]();
+    let h = hdr.height.widen.[usize]();
+    let row_bits = hdr.width.widen.[u64]() *% hdr.bpp.widen.[u64]();
+    let row_stride_u64 = ((row_bits +% 31_u64) >> 5_u64) *% 4_u64;
+    let pix_needed = row_stride_u64 *% hdr.height.widen.[u64]();
+    if hdr.pixel_offset >= bytes.len || pix_needed > (bytes.len - hdr.pixel_offset).widen.[u64]() {
+        return .Truncated;
+    }
+    let row_stride = row_stride_u64.trunc.[usize]();
+
+    // Load palette for 1/4/8-bit indexed BMPs
+    var pal_r: [256]u8 = [0_u8; 256];
+    var pal_g: [256]u8 = [0_u8; 256];
+    var pal_b: [256]u8 = [0_u8; 256];
+    var pal_cnt: usize = 0_usize;
+    if hdr.bpp <= 8_u16 {
+        let entry_sz: usize = if hdr.dib_size == 12_u32 { 3_usize } else { 4_usize };
+        let pal_off: usize = 14_usize +% hdr.dib_size.widen.[usize]();
+        let def_cnt: usize = 1_usize <<% hdr.bpp.widen.[usize]();
+        var want = if hdr.clr_used > 0_u32 { hdr.clr_used.widen.[usize]() } else { def_cnt };
+        if want > 256_usize { want = 256_usize; }
+        if pal_off >= bytes.len {
+            return .Truncated;
+        }
+        let max_avail = (bytes.len - pal_off) / entry_sz;
+        if want > max_avail { want = max_avail; }
+        var k: usize = 0_usize;
+        while k < want && k < 256_usize {
+            let e = pal_off +% (k *% entry_sz);
+            if bytes.len >= 3_usize && e <= bytes.len - 3_usize {
+                pal_b[k] = bytes[e];
+                pal_g[k] = bytes[e + 1_usize];
+                pal_r[k] = bytes[e + 2_usize];
+            }
+            k = k +% 1_usize;
+        }
+        pal_cnt = want;
+    }
+
+    let rgba_bytes = rgba_u64.trunc.[usize]();
+    var rgba = col.DynBuf.[u8].init(alloc, rgba_bytes) catch { return .OutOfMemory; };
+    errdefer rgba.destroy(alloc);
+    var zi: usize = 0_usize;
+    while zi < rgba_bytes {
+        rgba.push(alloc, 0_u8) catch { return .OutOfMemory; };
+        zi = zi +% 1_usize;
+    }
+
+    let out = rgba.as_mut_slice();
+    var any_nonzero_alpha = false;
+    var y: usize = 0_usize;
+    while y < h {
+        let src_y = if hdr.top_down { y } else { h - 1_usize - y };
+        let row_off = hdr.pixel_offset +% (src_y *% row_stride);
+        var x: usize = 0_usize;
+        while x < w {
+            let doff = (y *% w +% x) *% 4_usize;
+            var r: u8 = 0_u8;
+            var g: u8 = 0_u8;
+            var b: u8 = 0_u8;
+            var a: u8 = 255_u8;
+
+            if hdr.bpp == 24_u16 {
+                let p = row_off +% (x *% 3_usize);
+                if bytes.len >= 3_usize && p <= bytes.len - 3_usize {
+                    b = bytes[p];
+                    g = bytes[p + 1_usize];
+                    r = bytes[p + 2_usize];
+                }
+            } else if hdr.bpp == 32_u16 {
+                let p = row_off +% (x *% 4_usize);
+                if hdr.compression == 3_u32 || hdr.compression == 6_u32 {
+                    let v = rd_le_u32(bytes, p);
+                    r = extract_masked_u8(v, hdr.r_mask);
+                    g = extract_masked_u8(v, hdr.g_mask);
+                    b = extract_masked_u8(v, hdr.b_mask);
+                    a = if hdr.a_mask != 0_u32 { extract_masked_u8(v, hdr.a_mask) } else { 255_u8 };
+                    if hdr.a_mask != 0_u32 && a != 0_u8 { any_nonzero_alpha = true; }
+                } else if bytes.len >= 4_usize && p <= bytes.len - 4_usize {
+                    b = bytes[p];
+                    g = bytes[p + 1_usize];
+                    r = bytes[p + 2_usize];
+                    a = bytes[p + 3_usize];
+                    if a != 0_u8 { any_nonzero_alpha = true; }
+                }
+            } else if hdr.bpp == 16_u16 {
+                let v = rd_le_u16(bytes, row_off +% (x *% 2_usize)).widen.[u32]();
+                r = extract_masked_u8(v, hdr.r_mask);
+                g = extract_masked_u8(v, hdr.g_mask);
+                b = extract_masked_u8(v, hdr.b_mask);
+                a = if hdr.a_mask != 0_u32 { extract_masked_u8(v, hdr.a_mask) } else { 255_u8 };
+            } else {
+                var idx: usize = 0_usize;
+                if hdr.bpp == 8_u16 {
+                    let p = row_off +% x;
+                    if p < bytes.len { idx = bytes[p].widen.[usize](); }
+                } else if hdr.bpp == 4_u16 {
+                    let p = row_off +% (x >> 1_usize);
+                    if p < bytes.len {
+                        let byte = bytes[p];
+                        idx = (if (x & 1_usize) == 0_usize { byte >> 4_u8 } else { byte & 0x0F_u8 }).widen.[usize]();
+                    }
+                } else {
+                    let p = row_off +% (x >> 3_usize);
+                    if p < bytes.len {
+                        let byte = bytes[p];
+                        let sh: u8 = ((7_usize -% (x & 7_usize)) & 7_usize).trunc.[u8]();
+                        idx = ((byte >> sh) & 1_u8).widen.[usize]();
+                    }
+                }
+                if idx < pal_cnt && idx < 256_usize {
+                    r = pal_r[idx];
+                    g = pal_g[idx];
+                    b = pal_b[idx];
+                }
+            }
+
+            if out.len >= 4_usize && doff <= out.len - 4_usize {
+                out[doff] = r;
+                out[doff + 1_usize] = g;
+                out[doff + 2_usize] = b;
+                out[doff + 3_usize] = a;
+            }
+            x = x +% 1_usize;
+        }
+        y = y +% 1_usize;
+    }
+
+    // Classic 32-bit BI_RGB BMPs with all-zero alpha channel are opaque RGBX
+    var final_alpha = hdr.has_alpha;
+    if hdr.bpp == 32_u16 && hdr.compression == 0_u32 && !any_nonzero_alpha {
+        var pi: usize = 3_usize;
+        while pi < out.len {
+            out[pi] = 255_u8;
+            pi = pi +% 4_usize;
+        }
+        final_alpha = false;
+    }
+
+    return BmpDecoded.{
+        width: hdr.width,
+        height: hdr.height,
+        has_alpha: final_alpha,
+        rgba: rgba,
+    };
+}

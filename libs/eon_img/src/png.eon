@@ -1,0 +1,905 @@
+module eon_img.png;
+
+import core.col;
+import core.hash;
+import eon_img.inflate;
+import eon_img.exif;
+
+// ============================================================================
+// Pure-Eon PNG Decoder & Freedesktop Thumbnail PNG Encoder (`src/png.eon`)
+// Supports color types 0/2/3/4/6, bit depths 1/2/4/8/16, all 5 filters,
+// Adam7 interlacing, PLTE, tRNS, eXIf, tEXt, and strict CRC32 verification.
+// ============================================================================
+
+pub error PngError {
+    InvalidMagic,
+    Truncated,
+    CorruptData,
+    ChecksumMismatch,
+    InvalidDimensions,
+    LimitExceeded,
+    OutOfMemory,
+}
+
+pub struct PngHeader {
+    pub width: u32;
+    pub height: u32;
+    pub bit_depth: u8;
+    pub color_type: u8;
+    pub interlace: u8;
+    pub has_alpha: bool;
+    pub orientation: u8;
+}
+
+pub struct PngThumbMeta {
+    pub has_mtime: bool;
+    pub has_size: bool;
+    pub has_uri: bool;
+    pub mtime: u64;
+    pub size: u64;
+    pub mtime_buf: [32]u8;
+    pub mtime_len: u8;
+    pub size_buf: [32]u8;
+    pub size_len: u8;
+    pub uri_buf: [256]u8;
+    pub uri_len: u16;
+}
+
+impl PngThumbMeta {
+    pub fn empty() -> PngThumbMeta @noalloc {
+        return PngThumbMeta.{
+            has_mtime: false,
+            has_size: false,
+            has_uri: false,
+            mtime: 0_u64,
+            size: 0_u64,
+            mtime_buf: [0_u8; 32],
+            mtime_len: 0_u8,
+            size_buf: [0_u8; 32],
+            size_len: 0_u8,
+            uri_buf: [0_u8; 256],
+            uri_len: 0_u16,
+        };
+    }
+
+    pub view fn uri_slice(self: *Self) -> *[u8] @noalloc {
+        let n = self.uri_len.widen.[usize]();
+        let cl = if n <= 256_usize { n } else { 256_usize };
+        return self.uri_buf[0_usize..cl];
+    }
+}
+
+pub linear struct PngDecoded {
+    pub width: u32;
+    pub height: u32;
+    pub has_alpha: bool;
+    pub orientation: u8;
+    pub rgba: col.DynBuf[u8];
+}
+
+impl PngDecoded {
+    pub fn destroy(self: PngDecoded, alloc: *mut AllocCap) {
+        let PngDecoded.{ width: _, height: _, has_alpha: _, orientation: _, rgba } = self;
+        rgba.destroy(alloc);
+    }
+}
+
+const PNG_SIG: [8]u8 = [0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8];
+const ADAM7_X0: [7]usize = [0_usize, 4_usize, 0_usize, 2_usize, 0_usize, 1_usize, 0_usize];
+const ADAM7_DX: [7]usize = [8_usize, 8_usize, 4_usize, 4_usize, 2_usize, 2_usize, 1_usize];
+const ADAM7_Y0: [7]usize = [0_usize, 0_usize, 4_usize, 0_usize, 2_usize, 0_usize, 1_usize];
+const ADAM7_DY: [7]usize = [8_usize, 8_usize, 8_usize, 4_usize, 4_usize, 2_usize, 2_usize];
+
+@inline
+fn rd_be_u32(b: *[u8], off: usize) -> u32 @noalloc {
+    if b.len < 4_usize || off > b.len - 4_usize {
+        return 0_u32;
+    }
+    return (b[off].widen.[u32]() <<% 24_u32)
+        | (b[off + 1_usize].widen.[u32]() <<% 16_u32)
+        | (b[off + 2_usize].widen.[u32]() <<% 8_u32)
+        | b[off + 3_usize].widen.[u32]();
+}
+
+@inline
+fn rd_be_u16(b: *[u8], off: usize) -> u16 @noalloc {
+    if b.len < 2_usize || off > b.len - 2_usize {
+        return 0_u16;
+    }
+    return (b[off].widen.[u16]() <<% 8_u16) | b[off + 1_usize].widen.[u16]();
+}
+
+@inline
+fn push_be_u32(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u32) -> !PngError {
+    out.push(alloc, ((v >> 24_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 16_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 8_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, (v & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    return;
+}
+
+@inline
+fn is_png_magic(bytes: *[u8]) -> bool @noalloc {
+    if bytes.len < 8_usize {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < 8_usize {
+        if bytes[i] != PNG_SIG[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+@inline
+fn tag_eq(b: *[u8], off: usize, t0: u8, t1: u8, t2: u8, t3: u8) -> bool @noalloc {
+    if b.len < 4_usize || off > b.len - 4_usize {
+        return false;
+    }
+    return b[off] == t0 && b[off + 1_usize] == t1 && b[off + 2_usize] == t2 && b[off + 3_usize] == t3;
+}
+
+fn valid_ihdr_combo(color_type: u8, bit_depth: u8) -> bool @noalloc {
+    if color_type == 0_u8 {
+        return bit_depth == 1_u8 || bit_depth == 2_u8 || bit_depth == 4_u8 || bit_depth == 8_u8 || bit_depth == 16_u8;
+    }
+    if color_type == 2_u8 || color_type == 4_u8 || color_type == 6_u8 {
+        return bit_depth == 8_u8 || bit_depth == 16_u8;
+    }
+    if color_type == 3_u8 {
+        return bit_depth == 1_u8 || bit_depth == 2_u8 || bit_depth == 4_u8 || bit_depth == 8_u8;
+    }
+    return false;
+}
+
+fn samples_per_pixel(color_type: u8) -> usize @noalloc {
+    if color_type == 0_u8 || color_type == 3_u8 { return 1_usize; }
+    if color_type == 2_u8 { return 3_usize; }
+    if color_type == 4_u8 { return 2_usize; }
+    if color_type == 6_u8 { return 4_usize; }
+    return 0_usize;
+}
+
+fn verify_chunk_crc(bytes: *[u8], type_off: usize, data_len: usize) -> bool @noalloc {
+    let crc_off = type_off +% 4_usize +% data_len;
+    if bytes.len < 4_usize || crc_off > bytes.len - 4_usize {
+        return false;
+    }
+    let slice = bytes.sub(type_off, crc_off) catch {
+        return false;
+    };
+    let expected = rd_be_u32(bytes, crc_off);
+    return hash.crc32_ieee(slice) == expected;
+}
+
+fn parse_ihdr(bytes: *[u8]) -> PngHeader ! PngError @noalloc {
+    if !is_png_magic(bytes) {
+        return .InvalidMagic;
+    }
+    if bytes.len < 33_usize {
+        return .Truncated;
+    }
+    let clen = rd_be_u32(bytes, 8_usize);
+    if clen != 13_u32 || !tag_eq(bytes, 12_usize, b'I', b'H', b'D', b'R') {
+        return .CorruptData;
+    }
+    if !verify_chunk_crc(bytes, 12_usize, 13_usize) {
+        return .ChecksumMismatch;
+    }
+    let w = rd_be_u32(bytes, 16_usize);
+    let h = rd_be_u32(bytes, 20_usize);
+    let bd = bytes[24_usize];
+    let ct = bytes[25_usize];
+    let comp = bytes[26_usize];
+    let filt = bytes[27_usize];
+    let interlace = bytes[28_usize];
+    if w == 0_u32 || h == 0_u32 || w > 0x7FFFFFFF_u32 || h > 0x7FFFFFFF_u32 {
+        return .InvalidDimensions;
+    }
+    if comp != 0_u8 || filt != 0_u8 || interlace > 1_u8 || !valid_ihdr_combo(ct, bd) {
+        return .CorruptData;
+    }
+    let has_alpha = ct == 4_u8 || ct == 6_u8;
+    return PngHeader.{
+        width: w,
+        height: h,
+        bit_depth: bd,
+        color_type: ct,
+        interlace: interlace,
+        has_alpha: has_alpha,
+        orientation: 1_u8,
+    };
+}
+
+/// Fast `@noalloc` header probe for PNG files (dimensions, alpha, EXIF orientation).
+pub fn probe_png(bytes: *[u8]) -> PngHeader ! PngError @noalloc {
+    var hdr = try parse_ihdr(bytes);
+    var pos: usize = 33_usize;
+    var chunks_seen: usize = 0_usize;
+    while pos +% 12_usize <= bytes.len && chunks_seen < 256_usize {
+        let clen = rd_be_u32(bytes, pos);
+        if clen > 0x7FFFFFFF_u32 {
+            break;
+        }
+        let dlen = clen.widen.[usize]();
+        let data_off = pos +% 8_usize;
+        if data_off > bytes.len || dlen > bytes.len - data_off || bytes.len - data_off - dlen < 4_usize {
+            break;
+        }
+        if tag_eq(bytes, pos +% 4_usize, b't', b'R', b'N', b'S') {
+            hdr.has_alpha = true;
+        } else if tag_eq(bytes, pos +% 4_usize, b'e', b'X', b'I', b'f') {
+            let ex_slice = bytes.sub(data_off, data_off +% dlen) catch { break; };
+            var ex = exif.ExifData.empty();
+            exif.parse_tiff_into(ex_slice, &mut ex);
+            if ex.has_exif {
+                hdr.orientation = ex.orientation;
+            }
+        } else if tag_eq(bytes, pos +% 4_usize, b'I', b'E', b'N', b'D') {
+            break;
+        }
+        pos = data_off +% dlen +% 4_usize;
+        chunks_seen = chunks_seen +% 1_usize;
+    }
+    return hdr;
+}
+
+/// Extracts EXIF metadata from a PNG `eXIf` chunk if present.
+pub fn probe_png_exif_into(bytes: *[u8], out: *mut exif.ExifData) @noalloc {
+    out.clear();
+    if !is_png_magic(bytes) || bytes.len < 33_usize {
+        return;
+    }
+    var pos: usize = 8_usize;
+    var chunks_seen: usize = 0_usize;
+    while pos +% 12_usize <= bytes.len && chunks_seen < 1024_usize {
+        let clen = rd_be_u32(bytes, pos);
+        if clen > 0x7FFFFFFF_u32 {
+            return;
+        }
+        let dlen = clen.widen.[usize]();
+        let data_off = pos +% 8_usize;
+        if data_off > bytes.len || dlen > bytes.len - data_off || bytes.len - data_off - dlen < 4_usize {
+            return;
+        }
+        if tag_eq(bytes, pos +% 4_usize, b'e', b'X', b'I', b'f') {
+            let ex_slice = bytes.sub(data_off, data_off +% dlen) catch { return; };
+            exif.parse_tiff_into(ex_slice, out);
+            return;
+        }
+        if tag_eq(bytes, pos +% 4_usize, b'I', b'E', b'N', b'D') {
+            return;
+        }
+        pos = data_off +% dlen +% 4_usize;
+        chunks_seen = chunks_seen +% 1_usize;
+    }
+}
+
+fn slice_eq_str(a: *[u8], b: *[u8]) -> bool @noalloc {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn parse_u64_ascii(s: *[u8]) -> u64 @noalloc {
+    var acc: u64 = 0_u64;
+    var i: usize = 0_usize;
+    while i < s.len {
+        let c = s[i];
+        if c < b'0' || c > b'9' {
+            break;
+        }
+        acc = acc *% 10_u64 +% (c - b'0').widen.[u64]();
+        i = i +% 1_usize;
+    }
+    return acc;
+}
+
+/// Scans PNG `tEXt` chunks for Freedesktop `Thumb::MTime`, `Thumb::Size`, and `Thumb::URI`.
+pub fn probe_png_thumb_meta(bytes: *[u8]) -> PngThumbMeta @noalloc {
+    var meta = PngThumbMeta.empty();
+    if !is_png_magic(bytes) || bytes.len < 33_usize {
+        return meta;
+    }
+    var pos: usize = 8_usize;
+    var chunks_seen: usize = 0_usize;
+    while pos +% 12_usize <= bytes.len && chunks_seen < 512_usize {
+        let clen = rd_be_u32(bytes, pos);
+        if clen > 0x7FFFFFFF_u32 {
+            break;
+        }
+        let dlen = clen.widen.[usize]();
+        let data_off = pos +% 8_usize;
+        if data_off > bytes.len || dlen > bytes.len - data_off || bytes.len - data_off - dlen < 4_usize {
+            break;
+        }
+        if tag_eq(bytes, pos +% 4_usize, b't', b'E', b'X', b't') && dlen > 0_usize {
+            let chunk = bytes.sub(data_off, data_off +% dlen) catch { break; };
+            var nul: usize = 0_usize;
+            while nul < chunk.len && chunk[nul] != 0_u8 {
+                nul = nul +% 1_usize;
+            }
+            if nul > 0_usize && nul +% 1_usize <= chunk.len {
+                let key = chunk.sub(0_usize, nul) catch { break; };
+                let val = chunk.sub(nul +% 1_usize, chunk.len) catch { break; };
+                if slice_eq_str(key, "Thumb::MTime".as_bytes()) {
+                    meta.has_mtime = true;
+                    meta.mtime = parse_u64_ascii(val);
+                    let n = if val.len <= 32_usize { val.len } else { 32_usize };
+                    var k: usize = 0_usize;
+                    while k < n { meta.mtime_buf[k] = val[k]; k = k +% 1_usize; }
+                    meta.mtime_len = n.trunc.[u8]();
+                } else if slice_eq_str(key, "Thumb::Size".as_bytes()) {
+                    meta.has_size = true;
+                    meta.size = parse_u64_ascii(val);
+                    let n = if val.len <= 32_usize { val.len } else { 32_usize };
+                    var k: usize = 0_usize;
+                    while k < n { meta.size_buf[k] = val[k]; k = k +% 1_usize; }
+                    meta.size_len = n.trunc.[u8]();
+                } else if slice_eq_str(key, "Thumb::URI".as_bytes()) {
+                    meta.has_uri = true;
+                    let n = if val.len <= 256_usize { val.len } else { 256_usize };
+                    var k: usize = 0_usize;
+                    while k < n { meta.uri_buf[k] = val[k]; k = k +% 1_usize; }
+                    meta.uri_len = n.trunc.[u16]();
+                }
+            }
+        } else if tag_eq(bytes, pos +% 4_usize, b'I', b'E', b'N', b'D') {
+            break;
+        }
+        pos = data_off +% dlen +% 4_usize;
+        chunks_seen = chunks_seen +% 1_usize;
+    }
+    return meta;
+}
+
+@inline
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 @noalloc {
+    let ai = a.widen.[i32]();
+    let bi = b.widen.[i32]();
+    let ci = c.widen.[i32]();
+    let p = ai +% bi -% ci;
+    let da = p -% ai;
+    let db = p -% bi;
+    let dc = p -% ci;
+    let pa = if da < 0_i32 { 0_i32 -% da } else { da };
+    let pb = if db < 0_i32 { 0_i32 -% db } else { db };
+    let pc = if dc < 0_i32 { 0_i32 -% dc } else { dc };
+    if pa <= pb && pa <= pc { return a; }
+    if pb <= pc { return b; }
+    return c;
+}
+
+fn unfilter_row(ftype: u8, src: *[u8], prev: *[u8], dst: *mut [u8], row_bytes: usize, bpp: usize) -> !PngError @noalloc {
+    if src.len < row_bytes || dst.len < row_bytes || prev.len < row_bytes {
+        return .CorruptData;
+    }
+    var i: usize = 0_usize;
+    if ftype == 0_u8 {
+        while i < row_bytes {
+            dst[i] = src[i];
+            i = i +% 1_usize;
+        }
+        return;
+    }
+    if ftype == 1_u8 {
+        while i < row_bytes {
+            let a: u8 = if i >= bpp { dst[i - bpp] } else { 0_u8 };
+            dst[i] = src[i] +% a;
+            i = i +% 1_usize;
+        }
+        return;
+    }
+    if ftype == 2_u8 {
+        while i < row_bytes {
+            dst[i] = src[i] +% prev[i];
+            i = i +% 1_usize;
+        }
+        return;
+    }
+    if ftype == 3_u8 {
+        while i < row_bytes {
+            let a: u32 = if i >= bpp { dst[i - bpp].widen.[u32]() } else { 0_u32 };
+            let b: u32 = prev[i].widen.[u32]();
+            dst[i] = src[i] +% ((a +% b) >> 1_u32).trunc.[u8]();
+            i = i +% 1_usize;
+        }
+        return;
+    }
+    if ftype == 4_u8 {
+        while i < row_bytes {
+            let a: u8 = if i >= bpp { dst[i - bpp] } else { 0_u8 };
+            let b: u8 = prev[i];
+            let c: u8 = if i >= bpp { prev[i - bpp] } else { 0_u8 };
+            dst[i] = src[i] +% paeth_predictor(a, b, c);
+            i = i +% 1_usize;
+        }
+        return;
+    }
+    return .CorruptData;
+}
+
+struct PaletteTrns {
+    has_plte: bool;
+    plte_count: usize;
+    plte_r: [256]u8;
+    plte_g: [256]u8;
+    plte_b: [256]u8;
+    has_trns: bool;
+    trns_alpha: [256]u8;
+    trns_len: usize;
+    trns_gray: u16;
+    trns_r: u16;
+    trns_g: u16;
+    trns_b: u16;
+}
+
+@inline
+fn read_subbyte_sample(row: *[u8], px: usize, bd: u8) -> u8 @noalloc {
+    if bd == 8_u8 {
+        return if px < row.len { row[px] } else { 0_u8 };
+    }
+    if bd == 4_u8 {
+        let bi = px >> 1_usize;
+        if bi >= row.len { return 0_u8; }
+        let shift: u8 = if (px & 1_usize) == 0_usize { 4_u8 } else { 0_u8 };
+        return (row[bi] >> shift) & 0x0F_u8;
+    }
+    if bd == 2_u8 {
+        let bi = px >> 2_usize;
+        if bi >= row.len { return 0_u8; }
+        let shift: u8 = ((6_usize -% ((px & 3_usize) *% 2_usize)) & 7_usize).trunc.[u8]();
+        return (row[bi] >> shift) & 0x03_u8;
+    }
+    let bi = px >> 3_usize;
+    if bi >= row.len { return 0_u8; }
+    let shift: u8 = ((7_usize -% (px & 7_usize)) & 7_usize).trunc.[u8]();
+    return (row[bi] >> shift) & 0x01_u8;
+}
+
+@inline
+fn scale_gray_subbyte(v: u8, bd: u8) -> u8 @noalloc {
+    if bd == 8_u8 { return v; }
+    if bd == 4_u8 { return v *% 17_u8; }
+    if bd == 2_u8 { return v *% 85_u8; }
+    return if v != 0_u8 { 255_u8 } else { 0_u8 };
+}
+
+fn expand_row_to_rgba(
+    row: *[u8],
+    pw: usize,
+    ct: u8,
+    bd: u8,
+    pt: *PaletteTrns,
+    out_rgba: *mut [u8],
+    img_w: usize,
+    dst_y: usize,
+    x0: usize,
+    dx: usize,
+) -> !PngError @noalloc {
+    var px: usize = 0_usize;
+    while px < pw {
+        let dst_x = x0 +% (px *% dx);
+        let ooff = (dst_y *% img_w +% dst_x) *% 4_usize;
+        if out_rgba.len < 4_usize || ooff > out_rgba.len - 4_usize {
+            return .CorruptData;
+        }
+        var r: u8 = 0_u8;
+        var g: u8 = 0_u8;
+        var b: u8 = 0_u8;
+        var a: u8 = 255_u8;
+
+        if ct == 0_u8 {
+            if bd == 16_u8 {
+                let s16 = rd_be_u16(row, px *% 2_usize);
+                let g8 = (s16 >> 8_u16).trunc.[u8]();
+                r = g8; g = g8; b = g8;
+                if pt.has_trns && s16 == pt.trns_gray { a = 0_u8; }
+            } else {
+                let raw_val = read_subbyte_sample(row, px, bd);
+                let g8 = scale_gray_subbyte(raw_val, bd);
+                r = g8; g = g8; b = g8;
+                if pt.has_trns && raw_val.widen.[u16]() == pt.trns_gray { a = 0_u8; }
+            }
+        } else if ct == 2_u8 {
+            if bd == 16_u8 {
+                let off = px *% 6_usize;
+                let r16 = rd_be_u16(row, off);
+                let g16 = rd_be_u16(row, off +% 2_usize);
+                let b16 = rd_be_u16(row, off +% 4_usize);
+                r = (r16 >> 8_u16).trunc.[u8]();
+                g = (g16 >> 8_u16).trunc.[u8]();
+                b = (b16 >> 8_u16).trunc.[u8]();
+                if pt.has_trns && r16 == pt.trns_r && g16 == pt.trns_g && b16 == pt.trns_b {
+                    a = 0_u8;
+                }
+            } else {
+                let off = px *% 3_usize;
+                if row.len < 3_usize || off > row.len - 3_usize { return .CorruptData; }
+                r = row[off];
+                g = row[off + 1_usize];
+                b = row[off + 2_usize];
+                if pt.has_trns
+                    && r.widen.[u16]() == pt.trns_r
+                    && g.widen.[u16]() == pt.trns_g
+                    && b.widen.[u16]() == pt.trns_b
+                {
+                    a = 0_u8;
+                }
+            }
+        } else if ct == 3_u8 {
+            let idx = read_subbyte_sample(row, px, bd).widen.[usize]();
+            if idx >= pt.plte_count || idx >= 256_usize {
+                return .CorruptData;
+            }
+            r = pt.plte_r[idx];
+            g = pt.plte_g[idx];
+            b = pt.plte_b[idx];
+            if pt.has_trns && idx < pt.trns_len {
+                a = pt.trns_alpha[idx];
+            }
+        } else if ct == 4_u8 {
+            if bd == 16_u8 {
+                let off = px *% 4_usize;
+                if row.len < 4_usize || off > row.len - 4_usize { return .CorruptData; }
+                let g8 = row[off];
+                r = g8; g = g8; b = g8; a = row[off + 2_usize];
+            } else {
+                let off = px *% 2_usize;
+                if row.len < 2_usize || off > row.len - 2_usize { return .CorruptData; }
+                let g8 = row[off];
+                r = g8; g = g8; b = g8; a = row[off + 1_usize];
+            }
+        } else {
+            // ct == 6 (RGBA)
+            if bd == 16_u8 {
+                let off = px *% 8_usize;
+                if row.len < 8_usize || off > row.len - 8_usize { return .CorruptData; }
+                r = row[off];
+                g = row[off + 2_usize];
+                b = row[off + 4_usize];
+                a = row[off + 6_usize];
+            } else {
+                let off = px *% 4_usize;
+                if row.len < 4_usize || off > row.len - 4_usize { return .CorruptData; }
+                r = row[off];
+                g = row[off + 1_usize];
+                b = row[off + 2_usize];
+                a = row[off + 3_usize];
+            }
+        }
+
+        out_rgba[ooff] = r;
+        out_rgba[ooff + 1_usize] = g;
+        out_rgba[ooff + 2_usize] = b;
+        out_rgba[ooff + 3_usize] = a;
+        px = px +% 1_usize;
+    }
+    return;
+}
+
+@inline
+fn row_byte_len(pw: usize, spp: usize, bd: u8) -> usize @noalloc {
+    let bits = pw.widen.[u64]() *% spp.widen.[u64]() *% bd.widen.[u64]();
+    return ((bits +% 7_u64) >> 3_u64).trunc.[usize]();
+}
+
+fn decode_png_pass(
+    raw_s: *[u8],
+    roff: *mut usize,
+    cur_row: *mut [u8],
+    prev_row: *mut [u8],
+    rgba_mut: *mut [u8],
+    w: usize,
+    pw: usize,
+    ph: usize,
+    x0: usize,
+    dx: usize,
+    y0: usize,
+    dy: usize,
+    rb: usize,
+    filter_bpp: usize,
+    ct: u8,
+    bd: u8,
+    pt: *PaletteTrns,
+) -> !PngError @noalloc {
+    var z: usize = 0_usize;
+    while z < rb && z < prev_row.len { prev_row[z] = 0_u8; z = z +% 1_usize; }
+    var py: usize = 0_usize;
+    while py < ph {
+        let r = roff.*;
+        if r >= raw_s.len || raw_s.len - r < 1_usize +% rb { return .Truncated; }
+        let ftype = raw_s[r];
+        let src_line = raw_s.sub(r +% 1_usize, r +% 1_usize +% rb) catch { return .Truncated; };
+        try unfilter_row(ftype, src_line, prev_row, cur_row, rb, filter_bpp);
+        try expand_row_to_rgba(cur_row, pw, ct, bd, pt, rgba_mut, w, y0 +% (py *% dy), x0, dx);
+        var ci: usize = 0_usize;
+        while ci < rb && ci < cur_row.len && ci < prev_row.len { prev_row[ci] = cur_row[ci]; ci = ci +% 1_usize; }
+        roff.* = r +% 1_usize +% rb;
+        py = py +% 1_usize;
+    }
+}
+
+/// Full safe PNG decoder enforcing `max_w`, `max_h`, and `max_rgba_bytes` before allocation.
+pub fn decode_png_rgba8(
+    alloc: *mut AllocCap, bytes: *[u8], max_w: u32, max_h: u32, max_rgba_bytes: usize,
+) -> PngDecoded ! PngError {
+    var hdr = try parse_ihdr(bytes);
+    if hdr.width > max_w || hdr.height > max_h || hdr.width > 16384_u32 || hdr.height > 16384_u32 { return .LimitExceeded; }
+    let cap_u64: u64 = if max_rgba_bytes.widen.[u64]() <= 0x3FFFFFFF_u64 { max_rgba_bytes.widen.[u64]() } else { 0x3FFFFFFF_u64 };
+    let px_u64 = hdr.width.widen.[u64]() * hdr.height.widen.[u64]();
+    if px_u64 == 0_u64 || px_u64 > (cap_u64 / 4_u64) { return .LimitExceeded; }
+    let rgba_u64 = px_u64 * 4_u64;
+    let rgba_bytes = rgba_u64.trunc.[usize]();
+    let w = hdr.width.widen.[usize]();
+    let h = hdr.height.widen.[usize]();
+    let spp = samples_per_pixel(hdr.color_type);
+    let bpp_bits = spp *% hdr.bit_depth.widen.[usize]();
+    let filter_bpp = if bpp_bits >= 8_usize { bpp_bits / 8_usize } else { 1_usize };
+
+    var expected_raw: u64 = 0_u64;
+    if hdr.interlace == 0_u8 {
+        expected_raw = h.widen.[u64]() *% (1_u64 +% row_byte_len(w, spp, hdr.bit_depth).widen.[u64]());
+    } else {
+        var pass: usize = 0_usize;
+        while pass < 7_usize {
+            let x0 = ADAM7_X0[pass]; let dx = ADAM7_DX[pass];
+            let y0 = ADAM7_Y0[pass]; let dy = ADAM7_DY[pass];
+            if w > x0 && h > y0 && dx > 0_usize && dy > 0_usize {
+                let pw = ((w - 1_usize - x0) / dx) +% 1_usize;
+                let ph = ((h - 1_usize - y0) / dy) +% 1_usize;
+                expected_raw = expected_raw +% (ph.widen.[u64]() *% (1_u64 +% row_byte_len(pw, spp, hdr.bit_depth).widen.[u64]()));
+            }
+            pass = pass +% 1_usize;
+        }
+    }
+    let raw_cap_u64 = rgba_u64 *% 2_u64 +% (h.widen.[u64]() *% 8_u64) +% 64_u64;
+    if expected_raw == 0_u64 || expected_raw > raw_cap_u64 || expected_raw > 0x3FFFFFFF_u64 { return .LimitExceeded; }
+
+    var pt = PaletteTrns.{
+        has_plte: false, plte_count: 0_usize, plte_r: [0_u8; 256], plte_g: [0_u8; 256], plte_b: [0_u8; 256],
+        has_trns: false, trns_alpha: [255_u8; 256], trns_len: 0_usize,
+        trns_gray: 0_u16, trns_r: 0_u16, trns_g: 0_u16, trns_b: 0_u16,
+    };
+
+    var idat = col.DynBuf.[u8].init(alloc, 256_usize) catch { return .OutOfMemory; };
+    errdefer idat.destroy(alloc);
+
+    var pos: usize = 33_usize;
+    var saw_iend = false;
+    while pos < bytes.len {
+        if bytes.len - pos < 12_usize { return .Truncated; }
+        let clen = rd_be_u32(bytes, pos);
+        if clen > 0x7FFFFFFF_u32 { return .CorruptData; }
+        let dlen = clen.widen.[usize]();
+        let data_off = pos +% 8_usize;
+        if dlen > bytes.len - data_off || bytes.len - data_off - dlen < 4_usize { return .Truncated; }
+        if !verify_chunk_crc(bytes, pos +% 4_usize, dlen) { return .ChecksumMismatch; }
+        if tag_eq(bytes, pos +% 4_usize, b'I', b'D', b'A', b'T') {
+            if dlen > 0_usize {
+                let ds = bytes.sub(data_off, data_off +% dlen) catch { return .Truncated; };
+                idat.push_slice(alloc, ds) catch { return .OutOfMemory; };
+            }
+        } else if tag_eq(bytes, pos +% 4_usize, b'P', b'L', b'T', b'E') {
+            if dlen == 0_usize || dlen > 768_usize || (dlen % 3_usize) != 0_usize { return .CorruptData; }
+            let cnt = dlen / 3_usize;
+            var k: usize = 0_usize;
+            while k < cnt && k < 256_usize {
+                let po = data_off +% (k *% 3_usize);
+                if bytes.len >= 3_usize && po <= bytes.len - 3_usize {
+                    pt.plte_r[k] = bytes[po]; pt.plte_g[k] = bytes[po + 1_usize]; pt.plte_b[k] = bytes[po + 2_usize];
+                }
+                k = k +% 1_usize;
+            }
+            pt.has_plte = true;
+            pt.plte_count = cnt;
+        } else if tag_eq(bytes, pos +% 4_usize, b't', b'R', b'N', b'S') {
+            if hdr.color_type == 0_u8 {
+                if dlen != 2_usize { return .CorruptData; }
+                pt.trns_gray = rd_be_u16(bytes, data_off);
+            } else if hdr.color_type == 2_u8 {
+                if dlen != 6_usize { return .CorruptData; }
+                pt.trns_r = rd_be_u16(bytes, data_off);
+                pt.trns_g = rd_be_u16(bytes, data_off +% 2_usize);
+                pt.trns_b = rd_be_u16(bytes, data_off +% 4_usize);
+            } else if hdr.color_type == 3_u8 {
+                if dlen > 256_usize { return .CorruptData; }
+                var k: usize = 0_usize;
+                while k < dlen { pt.trns_alpha[k] = bytes[data_off +% k]; k = k +% 1_usize; }
+                pt.trns_len = dlen;
+            } else {
+                return .CorruptData;
+            }
+            pt.has_trns = true;
+            hdr.has_alpha = true;
+        } else if tag_eq(bytes, pos +% 4_usize, b'e', b'X', b'I', b'f') {
+            let ex_slice = bytes.sub(data_off, data_off +% dlen) catch { return .Truncated; };
+            var ex = exif.ExifData.empty();
+            exif.parse_tiff_into(ex_slice, &mut ex);
+            if ex.has_exif { hdr.orientation = ex.orientation; }
+        } else if tag_eq(bytes, pos +% 4_usize, b'I', b'E', b'N', b'D') {
+            saw_iend = true;
+            break;
+        }
+        pos = data_off +% dlen +% 4_usize;
+    }
+
+    if !saw_iend || idat.len() == 0_usize { return .Truncated; }
+    if hdr.color_type == 3_u8 && !pt.has_plte { return .CorruptData; }
+
+    let raw_buf = inflate.zlib_decompress(alloc, idat.as_slice(), expected_raw.trunc.[usize]()) catch |ie| {
+        match ie {
+            .Truncated => { return .Truncated; }
+            .ChecksumMismatch => { return .ChecksumMismatch; }
+            .LimitExceeded => { return .LimitExceeded; }
+            .OutOfMemory => { return .OutOfMemory; }
+            _ => { return .CorruptData; }
+        }
+    };
+    errdefer raw_buf.destroy(alloc);
+    if raw_buf.len() != expected_raw.trunc.[usize]() { return .CorruptData; }
+
+    var rgba = col.DynBuf.[u8].init(alloc, rgba_bytes) catch { return .OutOfMemory; };
+    errdefer rgba.destroy(alloc);
+    var zi: usize = 0_usize;
+    while zi < rgba_bytes { rgba.push(alloc, 0_u8) catch { return .OutOfMemory; }; zi = zi +% 1_usize; }
+
+    let max_row_bytes = row_byte_len(w, spp, hdr.bit_depth);
+    var cur_row = col.DynBuf.[u8].init(alloc, max_row_bytes +% 1_usize) catch { return .OutOfMemory; };
+    errdefer cur_row.destroy(alloc);
+    var prev_row = col.DynBuf.[u8].init(alloc, max_row_bytes +% 1_usize) catch { return .OutOfMemory; };
+    errdefer prev_row.destroy(alloc);
+    var ri: usize = 0_usize;
+    while ri < max_row_bytes {
+        cur_row.push(alloc, 0_u8) catch { return .OutOfMemory; };
+        prev_row.push(alloc, 0_u8) catch { return .OutOfMemory; };
+        ri = ri +% 1_usize;
+    }
+
+    var roff: usize = 0_usize;
+    if hdr.interlace == 0_u8 {
+        try decode_png_pass(
+            raw_buf.as_slice(), &mut roff, cur_row.as_mut_slice(), prev_row.as_mut_slice(),
+            rgba.as_mut_slice(), w, w, h, 0_usize, 1_usize, 0_usize, 1_usize,
+            max_row_bytes, filter_bpp, hdr.color_type, hdr.bit_depth, &pt,
+        );
+    } else {
+        var pass: usize = 0_usize;
+        while pass < 7_usize {
+            let x0 = ADAM7_X0[pass]; let dx = ADAM7_DX[pass];
+            let y0 = ADAM7_Y0[pass]; let dy = ADAM7_DY[pass];
+            if w > x0 && h > y0 && dx > 0_usize && dy > 0_usize {
+                let pw = ((w - 1_usize - x0) / dx) +% 1_usize;
+                let ph = ((h - 1_usize - y0) / dy) +% 1_usize;
+                let rb = row_byte_len(pw, spp, hdr.bit_depth);
+                try decode_png_pass(
+                    raw_buf.as_slice(), &mut roff, cur_row.as_mut_slice(), prev_row.as_mut_slice(),
+                    rgba.as_mut_slice(), w, pw, ph, x0, dx, y0, dy,
+                    rb, filter_bpp, hdr.color_type, hdr.bit_depth, &pt,
+                );
+            }
+            pass = pass +% 1_usize;
+        }
+    }
+
+    prev_row.destroy(alloc);
+    cur_row.destroy(alloc);
+    raw_buf.destroy(alloc);
+    idat.destroy(alloc);
+    return PngDecoded.{ width: hdr.width, height: hdr.height, has_alpha: hdr.has_alpha, orientation: hdr.orientation, rgba: rgba };
+}
+
+fn write_png_chunk(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], tag: *[u8], data: *[u8]) -> !PngError {
+    if tag.len != 4_usize {
+        return .CorruptData;
+    }
+    try push_be_u32(alloc, out, data.len.trunc.[u32]());
+    let crc_start = out.len();
+    out.push_slice(alloc, tag) catch { return .OutOfMemory; };
+    if data.len > 0_usize {
+        out.push_slice(alloc, data) catch { return .OutOfMemory; };
+    }
+    let full = out.as_slice();
+    let crc_slice = full.sub(crc_start, full.len) catch { return .CorruptData; };
+    let crc = hash.crc32_ieee(crc_slice);
+    try push_be_u32(alloc, out, crc);
+    return;
+}
+
+fn write_text_chunk(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], key: *[u8], val: *[u8]) -> !PngError {
+    var payload = col.DynBuf.[u8].init(alloc, key.len +% val.len +% 1_usize) catch { return .OutOfMemory; };
+    errdefer payload.destroy(alloc);
+    payload.push_slice(alloc, key) catch { return .OutOfMemory; };
+    payload.push(alloc, 0_u8) catch { return .OutOfMemory; };
+    payload.push_slice(alloc, val) catch { return .OutOfMemory; };
+    try write_png_chunk(alloc, out, "tEXt".as_bytes(), payload.as_slice());
+    payload.destroy(alloc);
+    return;
+}
+
+/// Encodes straight RGBA8 pixels into a valid PNG with optional Freedesktop thumbnail `tEXt` chunks.
+pub fn encode_png_rgba8_with_meta(
+    alloc: *mut AllocCap,
+    rgba: *[u8],
+    w: u32,
+    h: u32,
+    mtime_str: *[u8],
+    size_str: *[u8],
+    uri_str: *[u8],
+) -> col.DynBuf[u8] ! PngError {
+    if w == 0_u32 || h == 0_u32 || w > 16384_u32 || h > 16384_u32 {
+        return .InvalidDimensions;
+    }
+    let px_u64 = w.widen.[u64]() * h.widen.[u64]();
+    if px_u64 == 0_u64 || px_u64 > (rgba.len.widen.[u64]() / 4_u64) || px_u64 > (0x3FFFFFFF_u64 / 4_u64) {
+        return .InvalidDimensions;
+    }
+    let wu = w.widen.[usize]();
+    let hu = h.widen.[usize]();
+    let stride = wu *% 4_usize;
+    let raw_len = hu *% (1_usize +% stride);
+
+    var scan_buf = col.DynBuf.[u8].init(alloc, raw_len) catch { return .OutOfMemory; };
+    errdefer scan_buf.destroy(alloc);
+    var y: usize = 0_usize;
+    while y < hu {
+        scan_buf.push(alloc, 0_u8) catch { return .OutOfMemory; };
+        let roff = y *% stride;
+        let row = rgba.sub(roff, roff +% stride) catch { return .InvalidDimensions; };
+        scan_buf.push_slice(alloc, row) catch { return .OutOfMemory; };
+        y = y +% 1_usize;
+    }
+
+    let zbuf = inflate.zlib_compress_stored(alloc, scan_buf.as_slice()) catch {
+        return .OutOfMemory;
+    };
+    errdefer zbuf.destroy(alloc);
+
+    var out = col.DynBuf.[u8].init(alloc, zbuf.len() +% 128_usize) catch { return .OutOfMemory; };
+    errdefer out.destroy(alloc);
+    out.push_slice(alloc, &PNG_SIG) catch { return .OutOfMemory; };
+
+    var ihdr: [13]u8 = [0_u8; 13];
+    ihdr[0_usize] = ((w >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[1_usize] = ((w >> 16_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[2_usize] = ((w >> 8_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[3_usize] = (w & 0xFF_u32).trunc.[u8]();
+    ihdr[4_usize] = ((h >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[5_usize] = ((h >> 16_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[6_usize] = ((h >> 8_u32) & 0xFF_u32).trunc.[u8]();
+    ihdr[7_usize] = (h & 0xFF_u32).trunc.[u8]();
+    ihdr[8_usize] = 8_u8;  // 8-bit
+    ihdr[9_usize] = 6_u8;  // RGBA
+    ihdr[10_usize] = 0_u8; // Deflate
+    ihdr[11_usize] = 0_u8; // Adaptive filter
+    ihdr[12_usize] = 0_u8; // Non-interlaced
+    try write_png_chunk(alloc, &mut out, "IHDR".as_bytes(), &ihdr);
+
+    if uri_str.len > 0_usize {
+        try write_text_chunk(alloc, &mut out, "Thumb::URI".as_bytes(), uri_str);
+    }
+    if mtime_str.len > 0_usize {
+        try write_text_chunk(alloc, &mut out, "Thumb::MTime".as_bytes(), mtime_str);
+    }
+    if size_str.len > 0_usize {
+        try write_text_chunk(alloc, &mut out, "Thumb::Size".as_bytes(), size_str);
+    }
+
+    try write_png_chunk(alloc, &mut out, "IDAT".as_bytes(), zbuf.as_slice());
+
+    let empty_end: [0]u8 = [];
+    try write_png_chunk(alloc, &mut out, "IEND".as_bytes(), &empty_end);
+    zbuf.destroy(alloc);
+    scan_buf.destroy(alloc);
+    return out;
+}

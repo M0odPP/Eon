@@ -1,0 +1,558 @@
+module eon_archive.lib;
+
+import core.col;
+import eon_archive.security as sec;
+import eon_archive.inflate as inf;
+import eon_archive.deflate as def;
+import eon_archive.zlib as zlb;
+import eon_archive.gzip as gz;
+import eon_archive.tar as tr;
+import eon_archive.zip as zp;
+
+// ============================================================================
+// Pure-Eon Unified Archive Library Facade (`libs/eon_archive/src/lib.eon`)
+// Format detection (compound ext + magic cross-check), unified ArchiveIndex
+// & extract_member_bytes for .zip, .tar, .tar.gz/.tgz, .gz.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// ============================================================================
+
+pub enum ArchiveFormat : u8 {
+    Unknown = 0,
+    Zip = 1,
+    Tar = 2,
+    TarGz = 3,
+    Gzip = 4,
+    TarXz = 5,
+    Xz = 6,
+    TarZst = 7,
+    Zst = 8,
+    TarBz2 = 9,
+    Bz2 = 10,
+    SevenZip = 11,
+    Rar = 12,
+}
+
+@inline
+fn ascii_lower(b: u8) -> u8 @noalloc {
+    if b >= 0x41_u8 && b <= 0x5A_u8 {
+        return b +% 0x20_u8;
+    }
+    return b;
+}
+
+fn ends_with_icase(name: *[u8], suffix: *str) -> bool @noalloc {
+    let sb = suffix.as_bytes();
+    if name.len < sb.len {
+        return false;
+    }
+    let off = name.len - sb.len;
+    var i: usize = 0_usize;
+    while i < sb.len {
+        let idx = off + i;
+        if idx >= name.len || ascii_lower(name[idx]) != ascii_lower(sb[i]) {
+            return false;
+        }
+        i = i + 1_usize;
+    }
+    return true;
+}
+
+fn detect_format_by_ext(filename: *[u8]) -> ArchiveFormat @noalloc {
+    // Compound suffixes longest-first (case-insensitive)
+    if ends_with_icase(filename, ".tar.zst") || ends_with_icase(filename, ".tzst") {
+        return .TarZst;
+    }
+    if ends_with_icase(filename, ".tar.bz2") || ends_with_icase(filename, ".tbz2") {
+        return .TarBz2;
+    }
+    if ends_with_icase(filename, ".tar.gz") || ends_with_icase(filename, ".tgz") {
+        return .TarGz;
+    }
+    if ends_with_icase(filename, ".tar.xz") || ends_with_icase(filename, ".txz") {
+        return .TarXz;
+    }
+    if ends_with_icase(filename, ".zip") || ends_with_icase(filename, ".jar")
+        || ends_with_icase(filename, ".cbz")
+    {
+        return .Zip;
+    }
+    if ends_with_icase(filename, ".tar") {
+        return .Tar;
+    }
+    if ends_with_icase(filename, ".gz") || ends_with_icase(filename, ".svgz") {
+        return .Gzip;
+    }
+    if ends_with_icase(filename, ".7z") {
+        return .SevenZip;
+    }
+    if ends_with_icase(filename, ".rar") || ends_with_icase(filename, ".cbr") {
+        return .Rar;
+    }
+    if ends_with_icase(filename, ".xz") {
+        return .Xz;
+    }
+    if ends_with_icase(filename, ".zst") {
+        return .Zst;
+    }
+    if ends_with_icase(filename, ".bz2") {
+        return .Bz2;
+    }
+    return .Unknown;
+}
+
+fn detect_format_by_magic(head: *[u8]) -> ArchiveFormat @noalloc {
+    // ZIP: PK\x03\x04, PK\x05\x06 (empty zip), PK\x07\x08
+    if head.len >= 4_usize && head[0_usize] == 0x50_u8 && head[1_usize] == 0x4B_u8 {
+        if (head[2_usize] == 0x03_u8 && head[3_usize] == 0x04_u8)
+            || (head[2_usize] == 0x05_u8 && head[3_usize] == 0x06_u8)
+            || (head[2_usize] == 0x07_u8 && head[3_usize] == 0x08_u8)
+        {
+            return .Zip;
+        }
+    }
+    // 7-Zip: 7z\xBC\xAF\x27\x1C
+    if head.len >= 6_usize
+        && head[0_usize] == 0x37_u8 && head[1_usize] == 0x7A_u8
+        && head[2_usize] == 0xBC_u8 && head[3_usize] == 0xAF_u8
+        && head[4_usize] == 0x27_u8 && head[5_usize] == 0x1C_u8
+    {
+        return .SevenZip;
+    }
+    // RAR4 / RAR5: Rar!\x1A\x07
+    if head.len >= 6_usize
+        && head[0_usize] == 0x52_u8 && head[1_usize] == 0x61_u8
+        && head[2_usize] == 0x72_u8 && head[3_usize] == 0x21_u8
+        && head[4_usize] == 0x1A_u8 && head[5_usize] == 0x07_u8
+    {
+        return .Rar;
+    }
+    // XZ: \xFD7zXZ\x00
+    if head.len >= 6_usize
+        && head[0_usize] == 0xFD_u8 && head[1_usize] == 0x37_u8
+        && head[2_usize] == 0x7A_u8 && head[3_usize] == 0x58_u8
+        && head[4_usize] == 0x5A_u8 && head[5_usize] == 0x00_u8
+    {
+        return .Xz;
+    }
+    // Zstd: \x28\xB5\x2F\xFD
+    if head.len >= 4_usize
+        && head[0_usize] == 0x28_u8 && head[1_usize] == 0xB5_u8
+        && head[2_usize] == 0x2F_u8 && head[3_usize] == 0xFD_u8
+    {
+        return .Zst;
+    }
+    // Gzip: \x1F\x8B
+    if head.len >= 2_usize && head[0_usize] == 0x1F_u8 && head[1_usize] == 0x8B_u8 {
+        return .Gzip;
+    }
+    // BZip2: BZh[1..9]
+    if head.len >= 4_usize
+        && head[0_usize] == 0x42_u8 && head[1_usize] == 0x5A_u8 && head[2_usize] == 0x68_u8
+        && head[3_usize] >= 0x31_u8 && head[3_usize] <= 0x39_u8
+    {
+        return .Bz2;
+    }
+    // POSIX USTAR / GNU TAR: "ustar" at offset 257
+    if head.len >= 262_usize
+        && head[257_usize] == 0x75_u8 && head[258_usize] == 0x73_u8
+        && head[259_usize] == 0x74_u8 && head[260_usize] == 0x61_u8
+        && head[261_usize] == 0x72_u8
+    {
+        return .Tar;
+    }
+    return .Unknown;
+}
+
+/// Detects archive format using compound suffix matching cross-checked against leading magic bytes.
+pub fn detect_format(filename: *[u8], head: *[u8]) -> ArchiveFormat @noalloc {
+    let ext_fmt = detect_format_by_ext(filename);
+    let mag_fmt = detect_format_by_magic(head);
+
+    if mag_fmt == .Unknown {
+        return ext_fmt;
+    }
+    // Preserve compound `.tar.*` formats when outer compression magic matches
+    if ext_fmt == .TarGz && mag_fmt == .Gzip {
+        return .TarGz;
+    }
+    if ext_fmt == .TarXz && mag_fmt == .Xz {
+        return .TarXz;
+    }
+    if ext_fmt == .TarZst && mag_fmt == .Zst {
+        return .TarZst;
+    }
+    if ext_fmt == .TarBz2 && mag_fmt == .Bz2 {
+        return .TarBz2;
+    }
+    // Magic overrides misnamed extension (Ch. 08 §2.1)
+    return mag_fmt;
+}
+
+/// Returns `true` when `fmt` is handled in-process by pure-Eon `eon_archive`
+/// (ZIP, TAR, TAR.GZ, GZIP); `false` for heavy formats routed to `rix_media_worker`.
+@inline
+pub fn is_pure_eon_format(fmt: ArchiveFormat) -> bool @noalloc {
+    return fmt == .Zip || fmt == .Tar || fmt == .TarGz || fmt == .Gzip;
+}
+
+// ---------------------------------------------------------------------------
+// Unified ArchiveIndex & Extraction API
+// ---------------------------------------------------------------------------
+
+pub linear struct ArchiveIndex {
+    pub format: ArchiveFormat;
+    pub entries: col.DynBuf[sec.ArchiveEntry];
+    pub path_arena: col.DynBuf[u8];
+    decompressed_backing: col.DynBuf[u8];
+    pub total_uncompressed: u64;
+    pub skipped_special_count: u32;
+    pub encrypted_count: u32;
+    pub has_unsupported_method: bool;
+}
+
+impl ArchiveIndex {
+    pub fn len(self: *Self) -> usize @noalloc {
+        return self.entries.len();
+    }
+
+    pub view fn entry_path(self: *Self, entry_idx: usize) -> ?*[u8] @noalloc {
+        let es = self.entries.as_slice();
+        if entry_idx >= es.len {
+            return null;
+        }
+        let e = es[entry_idx];
+        let off = e.path_off.widen.[usize]();
+        let n = e.path_len.widen.[usize]();
+        let arena = self.path_arena.as_slice();
+        if off > arena.len || n > arena.len - off {
+            return null;
+        }
+        let sl = arena.sub(off, off +% n) catch {
+            return null;
+        };
+        return sl;
+    }
+
+    pub fn smart_extract_plan(self: *Self) -> sec.SmartExtractPlan @noalloc {
+        return sec.plan_smart_extract(self.entries.as_slice(), self.path_arena.as_slice());
+    }
+
+    pub fn smart_extract_kind(self: *Self) -> sec.SmartExtractKind @noalloc {
+        return sec.analyze_smart_extract(self.entries.as_slice(), self.path_arena.as_slice());
+    }
+
+    pub fn destroy(self: ArchiveIndex, alloc: *mut AllocCap) {
+        let ArchiveIndex.{
+            format: _,
+            entries,
+            path_arena,
+            decompressed_backing,
+            total_uncompressed: _,
+            skipped_special_count: _,
+            encrypted_count: _,
+            has_unsupported_method: _,
+        } = self;
+        entries.destroy(alloc);
+        path_arena.destroy(alloc);
+        decompressed_backing.destroy(alloc);
+    }
+}
+
+fn derive_gzip_member_name(
+    alloc: *mut AllocCap,
+    filename: *[u8],
+    gz_bytes: *[u8],
+    limits: *sec.ArchiveLimits,
+    out_norm: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    // 1. Prefer safe basename from filename stem (stripping `.gz` / `.svgz`)
+    if filename.len > 0_usize {
+        var base_start: usize = 0_usize;
+        var i: usize = 0_usize;
+        while i < filename.len {
+            if filename[i] == 0x2F_u8 {
+                base_start = i +% 1_usize;
+            }
+            i = i +% 1_usize;
+        }
+        let base = filename.sub(base_start, filename.len) catch { "".as_bytes() };
+        var stem = base;
+        if ends_with_icase(base, ".svgz") && base.len > 5_usize {
+            // Replace `.svgz` with `.svg`? Keep stem without z or stem directly
+            stem = base.sub(0_usize, base.len - 1_usize) catch { base };
+        } else if ends_with_icase(base, ".gz") && base.len > 3_usize {
+            stem = base.sub(0_usize, base.len - 3_usize) catch { base };
+        }
+        if stem.len > 0_usize {
+            let ok = sec.validate_member_path_with_limits(
+                alloc,
+                stem,
+                limits.max_path_bytes,
+                limits.max_path_depth,
+                out_norm,
+            ) catch {
+                0_u16
+            };
+            if ok > 0_u16 {
+                return;
+            }
+        }
+    }
+
+    // 2. Fallback to RFC 1952 FNAME header if present and safe
+    let hdr = gz.parse_gzip_header(gz_bytes) catch {
+        out_norm.clear();
+        out_norm.push_slice(alloc, "content".as_bytes()) catch { return .OutOfMemory; };
+        return;
+    };
+    if hdr.has_fname && hdr.fname_len > 0_usize && hdr.fname_off <= gz_bytes.len
+        && hdr.fname_len <= gz_bytes.len - hdr.fname_off
+    {
+        let fn_slice = gz_bytes.sub(hdr.fname_off, hdr.fname_off +% hdr.fname_len) catch { "".as_bytes() };
+        let ok = sec.validate_member_path_with_limits(
+            alloc,
+            fn_slice,
+            limits.max_path_bytes,
+            limits.max_path_depth,
+            out_norm,
+        ) catch {
+            0_u16
+        };
+        if ok > 0_u16 {
+            return;
+        }
+    }
+
+    // 3. Safe constant fallback
+    out_norm.clear();
+    out_norm.push_slice(alloc, "content".as_bytes()) catch { return .OutOfMemory; };
+    return;
+}
+
+fn open_archive_impl(
+    alloc: *mut AllocCap,
+    fmt: ArchiveFormat,
+    filename: *[u8],
+    bytes: *[u8],
+    limits: sec.ArchiveLimits,
+) -> ArchiveIndex ! sec.ArchiveError {
+    if fmt == .Zip {
+        let z = try zp.parse_zip_buffer(alloc, bytes, limits);
+        let zp.ZipIndex.{
+            entries,
+            path_arena,
+            total_uncompressed,
+            skipped_special,
+            encrypted_count,
+            has_unsupported_method,
+        } = z;
+        errdefer entries.destroy(alloc);
+        errdefer path_arena.destroy(alloc);
+        let backing = col.DynBuf.[u8].init(alloc, 0_usize) catch { return .OutOfMemory; };
+        return ArchiveIndex.{
+            format: .Zip,
+            entries: entries,
+            path_arena: path_arena,
+            decompressed_backing: backing,
+            total_uncompressed: total_uncompressed,
+            skipped_special_count: skipped_special,
+            encrypted_count: encrypted_count,
+            has_unsupported_method: has_unsupported_method,
+        };
+    }
+
+    if fmt == .Tar {
+        let t = try tr.parse_tar_buffer(alloc, bytes, limits);
+        let tr.TarIndex.{
+            entries,
+            path_arena,
+            total_uncompressed,
+            skipped_special_count,
+        } = t;
+        errdefer entries.destroy(alloc);
+        errdefer path_arena.destroy(alloc);
+        let backing = col.DynBuf.[u8].init(alloc, 0_usize) catch { return .OutOfMemory; };
+        return ArchiveIndex.{
+            format: .Tar,
+            entries: entries,
+            path_arena: path_arena,
+            decompressed_backing: backing,
+            total_uncompressed: total_uncompressed,
+            skipped_special_count: skipped_special_count,
+            encrypted_count: 0_u32,
+            has_unsupported_method: false,
+        };
+    }
+
+    if fmt == .TarGz {
+        var backing = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return .OutOfMemory; };
+        errdefer backing.destroy(alloc);
+        try gz.gzip_decompress_multi(alloc, bytes, limits.clone(), &mut backing);
+
+        let t = try tr.parse_tar_buffer(alloc, backing.as_slice(), limits);
+        let tr.TarIndex.{
+            entries,
+            path_arena,
+            total_uncompressed,
+            skipped_special_count,
+        } = t;
+        return ArchiveIndex.{
+            format: .TarGz,
+            entries: entries,
+            path_arena: path_arena,
+            decompressed_backing: backing,
+            total_uncompressed: total_uncompressed,
+            skipped_special_count: skipped_special_count,
+            encrypted_count: 0_u32,
+            has_unsupported_method: false,
+        };
+    }
+
+    if fmt == .Gzip {
+        let hdr = try gz.parse_gzip_header(bytes);
+        var backing = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return .OutOfMemory; };
+        errdefer backing.destroy(alloc);
+        try gz.gzip_decompress_multi(alloc, bytes, limits.clone(), &mut backing);
+
+        var path_arena = col.DynBuf.[u8].init(alloc, 64_usize) catch { return .OutOfMemory; };
+        errdefer path_arena.destroy(alloc);
+        try derive_gzip_member_name(alloc, filename, bytes, &limits, &mut path_arena);
+
+        var entries = col.DynBuf.[sec.ArchiveEntry].init(alloc, 1_usize) catch { return .OutOfMemory; };
+        errdefer entries.destroy(alloc);
+
+        let uncomp_u64 = backing.len().widen.[u64]();
+        let entry = sec.ArchiveEntry.{
+            path_off: 0_u32,
+            path_len: path_arena.len().trunc.[u16](),
+            kind: .File,
+            encrypted: false,
+            method: 8_u16,
+            compressed_size: bytes.len.widen.[u64](),
+            uncompressed_size: uncomp_u64,
+            mtime_unix: hdr.mtime.widen.[i64](),
+            unix_mode: 0x1A4_u32, // 0o644
+            crc32: 0_u32,
+            data_offset: 0_u64,
+        };
+        entries.push(alloc, entry) catch { return .OutOfMemory; };
+
+        return ArchiveIndex.{
+            format: .Gzip,
+            entries: entries,
+            path_arena: path_arena,
+            decompressed_backing: backing,
+            total_uncompressed: uncomp_u64,
+            skipped_special_count: 0_u32,
+            encrypted_count: 0_u32,
+            has_unsupported_method: false,
+        };
+    }
+
+    return .UnsupportedFormat;
+}
+
+/// Opens a pure-Eon archive (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.gz`) into a unified `ArchiveIndex`.
+pub fn open_archive_bytes(
+    alloc: *mut AllocCap,
+    fmt: ArchiveFormat,
+    bytes: *[u8],
+    limits: sec.ArchiveLimits,
+) -> ArchiveIndex ! sec.ArchiveError {
+    return try open_archive_impl(alloc, fmt, "".as_bytes(), bytes, limits);
+}
+
+/// Auto-detects format from `filename` + `bytes` magic and opens into a unified `ArchiveIndex`.
+pub fn open_archive_bytes_named(
+    alloc: *mut AllocCap,
+    filename: *[u8],
+    bytes: *[u8],
+    limits: sec.ArchiveLimits,
+) -> ArchiveIndex ! sec.ArchiveError {
+    let fmt = detect_format(filename, bytes);
+    return try open_archive_impl(alloc, fmt, filename, bytes, limits);
+}
+
+/// Extracts member `entry_idx` from a unified `ArchiveIndex` into `out`, enforcing `limits`.
+pub fn extract_member_bytes(
+    alloc: *mut AllocCap,
+    idx: *ArchiveIndex,
+    archive_bytes: *[u8],
+    entry_idx: usize,
+    limits: sec.ArchiveLimits,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    let es = idx.entries.as_slice();
+    if entry_idx >= es.len {
+        return .EntryNotFound;
+    }
+    let e = es[entry_idx];
+    if e.kind == .Special {
+        return .SymlinkEscapeDetected;
+    }
+    if e.kind == .Dir {
+        return;
+    }
+
+    if idx.format == .Zip {
+        return try zp.extract_zip_entry_meta(alloc, archive_bytes, e, limits, out);
+    }
+
+    if idx.format == .Tar {
+        if e.uncompressed_size > limits.max_total_uncompressed {
+            return .SizeLimitExceeded;
+        }
+        let end_u64 = sec.checked_add_u64(e.data_offset, e.uncompressed_size) orelse { return .Truncated; };
+        if end_u64 > archive_bytes.len.widen.[u64]() {
+            return .Truncated;
+        }
+        let slice = archive_bytes.sub(e.data_offset.trunc.[usize](), end_u64.trunc.[usize]()) catch {
+            return .Truncated;
+        };
+        out.push_slice(alloc, slice) catch { return .OutOfMemory; };
+        return;
+    }
+
+    if idx.format == .TarGz || idx.format == .Gzip {
+        if e.uncompressed_size > limits.max_total_uncompressed {
+            return .SizeLimitExceeded;
+        }
+        let backing = idx.decompressed_backing.as_slice();
+        let end_u64 = sec.checked_add_u64(e.data_offset, e.uncompressed_size) orelse { return .Truncated; };
+        if end_u64 > backing.len.widen.[u64]() {
+            return .Truncated;
+        }
+        let slice = backing.sub(e.data_offset.trunc.[usize](), end_u64.trunc.[usize]()) catch {
+            return .Truncated;
+        };
+        out.push_slice(alloc, slice) catch { return .OutOfMemory; };
+        return;
+    }
+
+    return .UnsupportedFormat;
+}
+
+// Re-export convenient facade helpers for direct callers
+pub fn inflate_raw(alloc: *mut AllocCap, src: *[u8], limits: *sec.ArchiveLimits) -> col.DynBuf[u8] ! sec.ArchiveError {
+    return try inf.inflate_raw(alloc, src, limits);
+}
+
+pub fn deflate_compress(alloc: *mut AllocCap, src: *[u8], level: u8, out: *mut col.DynBuf[u8]) -> !sec.ArchiveError {
+    return try def.deflate_compress(alloc, src, level, out);
+}
+
+pub fn zlib_decompress(alloc: *mut AllocCap, src: *[u8], limits: *sec.ArchiveLimits) -> col.DynBuf[u8] ! sec.ArchiveError {
+    return try zlb.zlib_decompress(alloc, src, limits);
+}
+
+pub fn zlib_compress(alloc: *mut AllocCap, data: *[u8], level: u8, out: *mut col.DynBuf[u8]) -> !sec.ArchiveError {
+    return try zlb.zlib_compress(alloc, data, level, out);
+}
+
+pub fn gzip_decompress_multi(alloc: *mut AllocCap, gz_bytes: *[u8], limits: sec.ArchiveLimits, out: *mut col.DynBuf[u8]) -> !sec.ArchiveError {
+    return try gz.gzip_decompress_multi(alloc, gz_bytes, limits, out);
+}
+
+pub fn gzip_compress(alloc: *mut AllocCap, data: *[u8], level: u8, out: *mut col.DynBuf[u8]) -> !sec.ArchiveError {
+    return try gz.gzip_compress(alloc, data, level, out);
+}

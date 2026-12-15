@@ -1,0 +1,402 @@
+module eon_xdg.trash;
+
+import core.col;
+import std.fs;
+import std.process;
+import std.time;
+import eon_xdg.lib as xdg;
+import eon_xdg.base_dirs as bd;
+
+// ============================================================================
+// Freedesktop Trash Specification v1.0 (`libs/eon_xdg/src/trash.eon`)
+// 0 `@hal`, 0 `raw`.
+// Security Invariants:
+// - Verifies `.Trash-$UID` & `.Trash/$UID` ownership (`geteuid()`), mode
+//   `(mode & 0o077) == 0`, sticky bit (`0o1000`) on shared `.Trash`, and
+//   refuses symlinks atomically via `DirFd.open_bytes(..., true)` + `stat_at("", false)`.
+// - RFC 3986 raw-byte percent encode/decode rejects `%00` & `..` segments!
+// - Atomic `O_CREAT | O_EXCL | O_NOFOLLOW` `.trashinfo` acquisition before rename.
+// ============================================================================
+
+const MAX_TRASHINFO_BYTES: usize = 65536_usize;
+const MODE_DIR_0700: u32 = 0x1C0_u32;
+const MODE_FILE_0600: u32 = 0x180_u32;
+const MODE_GROUP_OTHER_MASK: u32 = 0x3F_u32;
+const MODE_STICKY_BIT: u32 = 0x200_u32;
+
+pub linear struct TrashInfo {
+    pub path_bytes: col.DynBuf[u8];
+    pub deletion_date: col.DynBuf[u8];
+}
+
+impl TrashInfo {
+    pub fn destroy(self: TrashInfo, alloc: *mut AllocCap) {
+        let TrashInfo.{ path_bytes, deletion_date } = self;
+        path_bytes.destroy(alloc);
+        deletion_date.destroy(alloc);
+    }
+}
+
+pub linear struct TrashReceipt {
+    pub trash_dir: col.DynBuf[u8];
+    pub trash_name: col.DynBuf[u8];
+    pub info_path: col.DynBuf[u8];
+    pub files_path: col.DynBuf[u8];
+    pub original_path: col.DynBuf[u8];
+}
+
+impl TrashReceipt {
+    pub fn destroy(self: TrashReceipt, alloc: *mut AllocCap) {
+        let TrashReceipt.{ trash_dir, trash_name, info_path, files_path, original_path } = self;
+        trash_dir.destroy(alloc); trash_name.destroy(alloc); info_path.destroy(alloc);
+        files_path.destroy(alloc); original_path.destroy(alloc);
+    }
+}
+
+/// RFC 3986 raw-byte percent encoder preserving arbitrary non-UTF-8 Linux path bytes.
+pub fn percent_encode(alloc: *mut AllocCap, path_bytes: *[u8], out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out.clear();
+    try xdg.percent_encode_path(alloc, path_bytes, out);
+    return;
+}
+
+/// RFC 3986 raw-byte percent decoder rejecting `%00`, NUL, malformed `%`, and `..` segments.
+pub fn percent_decode(alloc: *mut AllocCap, encoded: *[u8], out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out.clear();
+    try xdg.percent_decode_path(alloc, encoded, out);
+    return;
+}
+
+fn push_2digits(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u8) -> !xdg.XdgError {
+    try xdg.push_b(alloc, out, b'0' +% ((v / 10_u8) % 10_u8));
+    try xdg.push_b(alloc, out, b'0' +% (v % 10_u8));
+    return;
+}
+
+fn push_4digits(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: i32) -> !xdg.XdgError {
+    let cl = if v < 0_i32 { 0_u32 } else if v > 9999_i32 { 9999_u32 } else { v.bitcast.[u32]() };
+    try xdg.push_b(alloc, out, b'0' +% ((cl / 1000_u32) % 10_u32).trunc.[u8]());
+    try xdg.push_b(alloc, out, b'0' +% ((cl / 100_u32) % 10_u32).trunc.[u8]());
+    try xdg.push_b(alloc, out, b'0' +% ((cl / 10_u32) % 10_u32).trunc.[u8]());
+    try xdg.push_b(alloc, out, b'0' +% (cl % 10_u32).trunc.[u8]());
+    return;
+}
+
+/// Formats Unix seconds as Freedesktop Trash v1.0 `YYYY-MM-DDTHH:MM:SS` timestamp.
+pub fn format_deletion_date(alloc: *mut AllocCap, unix_sec: i64, out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out.clear();
+    let dt = time.utc_datetime(unix_sec);
+    try push_4digits(alloc, out, dt.year); try xdg.push_b(alloc, out, b'-');
+    try push_2digits(alloc, out, dt.month); try xdg.push_b(alloc, out, b'-');
+    try push_2digits(alloc, out, dt.day); try xdg.push_b(alloc, out, b'T');
+    try push_2digits(alloc, out, dt.hour); try xdg.push_b(alloc, out, b':');
+    try push_2digits(alloc, out, dt.min); try xdg.push_b(alloc, out, b':');
+    try push_2digits(alloc, out, dt.sec);
+    return;
+}
+
+/// Formats a canonical Freedesktop `.trashinfo` document with RFC 3986 percent-encoded `Path=`.
+pub fn format_trashinfo(alloc: *mut AllocCap, orig_path: *[u8], deletion_unix_sec: i64, out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    if orig_path.len == 0_usize || xdg.has_nul(orig_path) || xdg.path_has_parent_segment(orig_path) { return .SecurityViolation; }
+    out.clear();
+    try xdg.push_s(alloc, out, "[Trash Info]\nPath=".as_bytes());
+    try xdg.percent_encode_path(alloc, orig_path, out);
+    try xdg.push_s(alloc, out, "\nDeletionDate=".as_bytes());
+    var dt_buf = try xdg.dbuf(alloc, 24_usize); errdefer dt_buf.destroy(alloc);
+    try format_deletion_date(alloc, deletion_unix_sec, &mut dt_buf);
+    try xdg.push_s(alloc, out, dt_buf.as_slice()); try xdg.push_b(alloc, out, b'\n');
+    dt_buf.destroy(alloc); return;
+}
+
+/// Parses and validates a `.trashinfo` buffer; strictly rejects `%00` and `..` segments.
+pub fn parse_trashinfo(alloc: *mut AllocCap, data: *[u8]) -> TrashInfo ! xdg.XdgError {
+    var path_bytes = try xdg.dbuf(alloc, 64_usize); errdefer path_bytes.destroy(alloc);
+    var deletion_date = try xdg.dbuf(alloc, 24_usize); errdefer deletion_date.destroy(alloc);
+    var saw_header = false;
+    var in_trash_info = false;
+    var has_path = false;
+    var cur: usize = 0_usize;
+
+    loop {
+        let lspan = xdg.next_line_span(data, &mut cur) orelse break;
+        let full_line = xdg.slice_span(data, lspan);
+        let line = xdg.slice_span(full_line, xdg.trim_span(full_line, 0_usize, full_line.len));
+        if line.len == 0_usize || line[0_usize] == b'#' { continue; }
+        if line[0_usize] == b'[' {
+            let is_ti = xdg.bytes_eq(line, "[Trash Info]".as_bytes());
+            if is_ti { saw_header = true; }
+            in_trash_info = is_ti;
+            continue;
+        }
+        if !in_trash_info { continue; }
+        var eq: usize = 0_usize;
+        while eq < full_line.len && full_line[eq] != b'=' { eq = eq +% 1_usize; }
+        if eq >= full_line.len { continue; }
+        let key = xdg.slice_span(full_line, xdg.trim_span(full_line, 0_usize, eq));
+        let val = xdg.slice_span(full_line, xdg.ByteSpan.{ start: eq +% 1_usize, end: full_line.len });
+
+        if xdg.bytes_eq(key, "Path".as_bytes()) {
+            path_bytes.clear();
+            try xdg.percent_decode_path(alloc, val, &mut path_bytes);
+            if path_bytes.len() == 0_usize { return .Malformed; }
+            has_path = true;
+        } else if xdg.bytes_eq(key, "DeletionDate".as_bytes()) {
+            let ds = xdg.slice_span(val, xdg.trim_span(val, 0_usize, val.len));
+            if xdg.has_nul(ds) { return .SecurityViolation; }
+            deletion_date.clear();
+            try xdg.push_s(alloc, &mut deletion_date, ds);
+        }
+    }
+    if !saw_header || !has_path { return .Malformed; }
+    return TrashInfo.{ path_bytes: path_bytes, deletion_date: deletion_date };
+}
+
+fn open_dir_nofollow_strict(fs_cap: *FsCap, path: *[u8]) -> fs.DirFd ! xdg.XdgError {
+    if path.len == 0_usize || xdg.has_nul(path) { return .InvalidInput; }
+    return fs.DirFd.open_bytes(fs_cap, path, true) catch |e| {
+        let lst = fs.stat_bytes(fs_cap, path, false) catch |se| { let _ = e; try xdg.raise_io_err(se); return .IoFailure; };
+        if lst.is_symlink || !lst.is_dir { return .SecurityViolation; }
+        try xdg.raise_io_err(e); return .IoFailure;
+    };
+}
+
+fn open_subdir_nofollow_strict(parent: *fs.DirFd, name: *[u8]) -> fs.DirFd ! xdg.XdgError {
+    return parent.open_dir_at(name, true) catch |e| {
+        let lst = parent.stat_at(name, false) catch |se| { let _ = e; try xdg.raise_io_err(se); return .IoFailure; };
+        if lst.is_symlink || !lst.is_dir { return .SecurityViolation; }
+        try xdg.raise_io_err(e); return .IoFailure;
+    };
+}
+
+fn check_private_owner(dfd: *fs.DirFd, expected_uid: u32) -> !xdg.XdgError {
+    let st = dfd.stat_at("".as_bytes(), false) catch |e| { try xdg.raise_io_err(e); return .IoFailure; };
+    if !st.is_dir || st.uid != expected_uid || (st.mode & MODE_GROUP_OTHER_MASK) != 0_u32 { return .SecurityViolation; }
+    return;
+}
+
+/// Verifies a user Trash directory (`$XDG_DATA_HOME/Trash` or `.Trash-$UID`):
+/// `O_DIRECTORY | O_NOFOLLOW` + `stat_at("", false)` checking `uid == expected_uid` & `(mode & 0o077) == 0`.
+pub fn verify_user_trash_dir(fs_cap: *FsCap, trash_dir: *[u8], expected_uid: u32) -> !xdg.XdgError {
+    let dfd = try open_dir_nofollow_strict(fs_cap, trash_dir); errdefer dfd.close();
+    try check_private_owner(&dfd, expected_uid);
+    dfd.close(); return;
+}
+
+/// Verifies a shared top-level `.Trash` (sticky bit `0o1000`, non-symlink) and `.Trash/$UID`
+/// (non-symlink, owned by `expected_uid`, mode `(mode & 0o077) == 0`).
+pub fn verify_shared_trash_dir(fs_cap: *FsCap, alloc: *mut AllocCap, shared_trash: *[u8], expected_uid: u32) -> !xdg.XdgError {
+    let root_fd = try open_dir_nofollow_strict(fs_cap, shared_trash); errdefer root_fd.close();
+    let rst = root_fd.stat_at("".as_bytes(), false) catch |e| { try xdg.raise_io_err(e); return .IoFailure; };
+    if !rst.is_dir || (rst.mode & MODE_STICKY_BIT) == 0_u32 { return .SecurityViolation; }
+    var uid_buf = try xdg.dbuf(alloc, 16_usize); errdefer uid_buf.destroy(alloc);
+    try xdg.push_u64_dec(alloc, &mut uid_buf, expected_uid.widen.[u64]());
+    let uid_fd = try open_subdir_nofollow_strict(&root_fd, uid_buf.as_slice()); errdefer uid_fd.close();
+    try check_private_owner(&uid_fd, expected_uid);
+    uid_fd.close(); uid_buf.destroy(alloc); root_fd.close(); return;
+}
+
+fn ensure_sub_dir_at(parent: *fs.DirFd, name: *[u8], expected_uid: u32) -> !xdg.XdgError {
+    parent.mkdir_at(name, MODE_DIR_0700) catch |e| {
+        match e { .AlreadyExists => {} _ => { try xdg.raise_io_err(e); return .IoFailure; } }
+    };
+    let sub = try open_subdir_nofollow_strict(parent, name); errdefer sub.close();
+    try check_private_owner(&sub, expected_uid);
+    sub.close(); return;
+}
+
+/// Ensures `trash_dir`, `trash_dir/files`, and `trash_dir/info` exist with mode `0700`,
+/// owned by `geteuid()`, and none of them are symlinks.
+pub fn ensure_trash_layout(fs_cap: *FsCap, alloc: *mut AllocCap, trash_dir: *[u8]) -> !xdg.XdgError {
+    let uid = process.geteuid();
+    try xdg.mkdir_all_mode_bytes(fs_cap, alloc, trash_dir, MODE_DIR_0700);
+    let dfd = try open_dir_nofollow_strict(fs_cap, trash_dir); errdefer dfd.close();
+    try check_private_owner(&dfd, uid);
+    try ensure_sub_dir_at(&dfd, "files".as_bytes(), uid);
+    try ensure_sub_dir_at(&dfd, "info".as_bytes(), uid);
+    dfd.close(); return;
+}
+
+pub fn home_trash_dir(alloc: *mut AllocCap, dirs: *bd.BaseDirs, out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    try xdg.join_path(alloc, dirs.data_home.as_slice(), "Trash".as_bytes(), out); return;
+}
+
+pub fn mount_trash_dir_uid(alloc: *mut AllocCap, mount_root: *[u8], uid: u32, out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    var rel = try xdg.dbuf(alloc, 24_usize); errdefer rel.destroy(alloc);
+    try xdg.push_s(alloc, &mut rel, ".Trash-".as_bytes()); try xdg.push_u64_dec(alloc, &mut rel, uid.widen.[u64]());
+    try xdg.join_path(alloc, mount_root, rel.as_slice(), out); rel.destroy(alloc); return;
+}
+
+fn create_trashinfo_excl(info_dir: *fs.DirFd, info_filename: *[u8], content: *[u8]) -> !xdg.XdgError {
+    let flags = fs.OPEN_WRONLY | fs.OPEN_CREAT | fs.OPEN_EXCL | fs.open_flag_nofollow();
+    var f = info_dir.open_file_at(info_filename, flags, MODE_FILE_0600) catch |e| { try xdg.raise_io_err(e); return .IoFailure; };
+    var failed = false; var err_val: xdg.XdgError = .IoFailure;
+    f.write_all(content) catch |e| { failed = true; err_val = xdg.map_io_err(e); };
+    if !failed { f.sync_all() catch |e| { failed = true; err_val = xdg.map_io_err(e); }; }
+    f.close();
+    if failed { _ = info_dir.unlink_at(info_filename, false) catch {}; try xdg.raise_xdg_err(err_val); return .IoFailure; }
+    return;
+}
+
+/// Atomically moves `src_path` into a verified `trash_dir` (`files/` + `info/<name>.trashinfo`).
+pub fn move_to_trash_in_dir(
+    fs_cap: *FsCap,
+    alloc: *mut AllocCap,
+    trash_dir: *[u8],
+    src_path: *[u8],
+    now_unix: i64,
+) -> TrashReceipt ! xdg.XdgError {
+    if src_path.len < 2_usize || src_path[0_usize] != b'/' || xdg.has_nul(src_path) || xdg.path_has_parent_segment(src_path) {
+        return .InvalidInput;
+    }
+    var trimmed_end = src_path.len;
+    while trimmed_end > 1_usize && src_path[trimmed_end - 1_usize] == b'/' { trimmed_end = trimmed_end - 1_usize; }
+    if trimmed_end <= 1_usize { return .InvalidInput; }
+    let clean_src = src_path.sub(0_usize, trimmed_end) catch { return .InvalidInput; };
+    let last_slash = xdg.rfind_byte(clean_src, b'/') orelse return .InvalidInput;
+    let basename = clean_src.sub(last_slash +% 1_usize, clean_src.len) catch { return .InvalidInput; };
+    if basename.len == 0_usize || fs.is_dot_entry(basename) { return .InvalidInput; }
+
+    try ensure_trash_layout(fs_cap, alloc, trash_dir);
+    var info_content = try xdg.dbuf(alloc, clean_src.len +% 64_usize); errdefer info_content.destroy(alloc);
+    try format_trashinfo(alloc, clean_src, now_unix, &mut info_content);
+
+    let root_fd = try open_dir_nofollow_strict(fs_cap, trash_dir); errdefer root_fd.close();
+    let info_fd = try open_subdir_nofollow_strict(&root_fd, "info".as_bytes()); errdefer info_fd.close();
+
+    var cand_name = try xdg.dbuf(alloc, basename.len +% 16_usize); errdefer cand_name.destroy(alloc);
+    var info_fname = try xdg.dbuf(alloc, basename.len +% 32_usize); errdefer info_fname.destroy(alloc);
+    var files_dest = try xdg.dbuf(alloc, trash_dir.len +% basename.len +% 32_usize); errdefer files_dest.destroy(alloc);
+    var files_dir = try xdg.dbuf(alloc, trash_dir.len +% 12_usize); errdefer files_dir.destroy(alloc);
+    try xdg.join_path(alloc, trash_dir, "files".as_bytes(), &mut files_dir);
+
+    var moved = false;
+    var attempt: u64 = 0_u64;
+    while attempt < 1024_u64 {
+        cand_name.clear();
+        try xdg.push_s(alloc, &mut cand_name, basename);
+        if attempt > 0_u64 {
+            try xdg.push_b(alloc, &mut cand_name, b'.');
+            try xdg.push_u64_dec(alloc, &mut cand_name, attempt +% 1_u64);
+        }
+        info_fname.clear();
+        try xdg.push_s(alloc, &mut info_fname, cand_name.as_slice());
+        try xdg.push_s(alloc, &mut info_fname, ".trashinfo".as_bytes());
+
+        var info_exists = false;
+        create_trashinfo_excl(&info_fd, info_fname.as_slice(), info_content.as_slice()) catch |e| {
+            match e { .AlreadyExists => { info_exists = true; } _ => { try xdg.raise_xdg_err(e); return .IoFailure; } }
+        };
+        if info_exists { attempt = attempt +% 1_u64; continue; }
+
+        try xdg.join_path(alloc, files_dir.as_slice(), cand_name.as_slice(), &mut files_dest);
+        var dest_exists = false; var move_failed = false; var move_err: xdg.XdgError = .IoFailure;
+        fs.rename_noreplace_bytes_ex(fs_cap, clean_src, files_dest.as_slice()) catch |le| {
+            match le { .AlreadyExists => { dest_exists = true; } _ => { move_failed = true; move_err = xdg.map_linux_fs_err(le); } }
+        };
+        if dest_exists { _ = info_fd.unlink_at(info_fname.as_slice(), false) catch {}; attempt = attempt +% 1_u64; continue; }
+        if move_failed { _ = info_fd.unlink_at(info_fname.as_slice(), false) catch {}; try xdg.raise_xdg_err(move_err); return .IoFailure; }
+        moved = true; break;
+    }
+    if !moved { return .AlreadyExists; }
+
+    var td_copy = try xdg.dbuf(alloc, trash_dir.len); errdefer td_copy.destroy(alloc);
+    try xdg.push_s(alloc, &mut td_copy, trash_dir);
+    var info_dir_p = try xdg.dbuf(alloc, trash_dir.len +% 12_usize); errdefer info_dir_p.destroy(alloc);
+    try xdg.join_path(alloc, trash_dir, "info".as_bytes(), &mut info_dir_p);
+    var info_full = try xdg.dbuf(alloc, info_dir_p.len() +% info_fname.len() +% 2_usize); errdefer info_full.destroy(alloc);
+    try xdg.join_path(alloc, info_dir_p.as_slice(), info_fname.as_slice(), &mut info_full);
+    var orig_copy = try xdg.dbuf(alloc, clean_src.len); errdefer orig_copy.destroy(alloc);
+    try xdg.push_s(alloc, &mut orig_copy, clean_src);
+
+    info_dir_p.destroy(alloc); files_dir.destroy(alloc); info_fname.destroy(alloc);
+    info_fd.close(); root_fd.close(); info_content.destroy(alloc);
+    return TrashReceipt.{ trash_dir: td_copy, trash_name: cand_name, info_path: info_full, files_path: files_dest, original_path: orig_copy };
+}
+
+pub fn move_to_trash(fs_cap: *FsCap, alloc: *mut AllocCap, src_path: *[u8], now_unix: i64) -> TrashReceipt ! xdg.XdgError {
+    let dirs = try bd.BaseDirs.from_env(alloc); errdefer dirs.destroy(alloc);
+    var tdir = try xdg.dbuf(alloc, dirs.data_home.len() +% 8_usize); errdefer tdir.destroy(alloc);
+    try home_trash_dir(alloc, &dirs, &mut tdir);
+    let receipt = try move_to_trash_in_dir(fs_cap, alloc, tdir.as_slice(), src_path, now_unix);
+    tdir.destroy(alloc); dirs.destroy(alloc);
+    return receipt;
+}
+
+fn read_file_at_bounded(dir: *fs.DirFd, alloc: *mut AllocCap, name: *[u8], max_bytes: usize) -> col.DynBuf[u8] ! xdg.XdgError {
+    let flags = fs.OPEN_RDONLY | fs.OPEN_NONBLOCK | fs.open_flag_nofollow();
+    var file = dir.open_file_at(name, flags, 0_u32) catch |e| { try xdg.raise_io_err(e); return .IoFailure; };
+    errdefer file.close();
+    let st = file.stat_ex() catch |e| { try xdg.raise_io_err(e); return .IoFailure; };
+    if !st.is_file { return .InvalidInput; }
+    var out = try xdg.dbuf(alloc, 256_usize); errdefer out.destroy(alloc);
+    var chunk: [4096]u8 = [0_u8; 4096];
+    loop {
+        let n = file.read(&mut chunk) catch |e| { try xdg.raise_io_err(e); return .IoFailure; };
+        if n == 0_usize { break; }
+        if out.len() +% n > max_bytes { return .Malformed; }
+        let sub = chunk.sub(0_usize, n) catch { return .IoFailure; };
+        try xdg.push_s(alloc, &mut out, sub);
+    }
+    file.close(); return out;
+}
+
+fn trash_mount_root_span(trash_dir: *[u8]) -> ?xdg.ByteSpan @noalloc {
+    if trash_dir.len == 0_usize || trash_dir[0_usize] != b'/' { return null; }
+    var end = trash_dir.len;
+    while end > 1_usize && trash_dir[end - 1_usize] == b'/' { end = end - 1_usize; }
+    let clean = trash_dir.sub(0_usize, end) catch { return null; };
+    let p1 = xdg.rfind_byte(clean, b'/') orelse return null;
+    var root_end = if p1 == 0_usize { 1_usize } else { p1 };
+    if root_end > 1_usize {
+        let parent_dir = clean.sub(0_usize, root_end) catch { return null; };
+        if let p2 = xdg.rfind_byte(parent_dir, b'/') {
+            let base = parent_dir.sub(p2 +% 1_usize, parent_dir.len) catch { return null; };
+            if xdg.bytes_eq(base, ".Trash".as_bytes()) { root_end = if p2 == 0_usize { 1_usize } else { p2 }; }
+        }
+    }
+    return xdg.ByteSpan.{ start: 0_usize, end: root_end };
+}
+
+/// Restores `trash_name` from `trash_dir` back to its `.trashinfo` `Path=` without clobbering,
+/// keeping verified `DirFd` handles open across read, `renameat2`, and unlink (0 TOCTOU).
+pub fn restore_from_trash(fs_cap: *FsCap, alloc: *mut AllocCap, trash_dir: *[u8], trash_name: *[u8]) -> col.DynBuf[u8] ! xdg.XdgError {
+    if trash_name.len == 0_usize || xdg.has_nul(trash_name) || fs.is_dot_entry(trash_name) { return .InvalidInput; }
+    if xdg.find_byte(trash_name, b'/') < trash_name.len { return .SecurityViolation; }
+    let root_fd = try open_dir_nofollow_strict(fs_cap, trash_dir); errdefer root_fd.close();
+    try check_private_owner(&root_fd, process.geteuid());
+    let info_fd = try open_subdir_nofollow_strict(&root_fd, "info".as_bytes()); errdefer info_fd.close();
+    let files_fd = try open_subdir_nofollow_strict(&root_fd, "files".as_bytes()); errdefer files_fd.close();
+
+    var info_fname = try xdg.dbuf(alloc, trash_name.len +% 12_usize); errdefer info_fname.destroy(alloc);
+    try xdg.push_s(alloc, &mut info_fname, trash_name); try xdg.push_s(alloc, &mut info_fname, ".trashinfo".as_bytes());
+    let info_data = try read_file_at_bounded(&info_fd, alloc, info_fname.as_slice(), MAX_TRASHINFO_BYTES); errdefer info_data.destroy(alloc);
+    let info = try parse_trashinfo(alloc, info_data.as_slice()); errdefer info.destroy(alloc);
+
+    let dest_s = info.path_bytes.as_slice();
+    if dest_s.len == 0_usize || xdg.has_nul(dest_s) || xdg.path_has_parent_segment(dest_s) { return .SecurityViolation; }
+    var resolved = try xdg.dbuf(alloc, trash_dir.len +% dest_s.len +% 2_usize); errdefer resolved.destroy(alloc);
+    if dest_s[0_usize] == b'/' {
+        try xdg.push_s(alloc, &mut resolved, dest_s);
+    } else {
+        let mspan = trash_mount_root_span(trash_dir) orelse return .InvalidInput;
+        try xdg.join_path(alloc, xdg.slice_span(trash_dir, mspan), dest_s, &mut resolved);
+        if xdg.path_has_parent_segment(resolved.as_slice()) { return .SecurityViolation; }
+    }
+    let rs = resolved.as_slice();
+    var dend = rs.len;
+    while dend > 1_usize && rs[dend - 1_usize] == b'/' { dend = dend - 1_usize; }
+    if dend <= 1_usize { return .Malformed; }
+    let clean_d = rs.sub(0_usize, dend) catch { return .Malformed; };
+    let dslash = xdg.rfind_byte(clean_d, b'/') orelse return .Malformed;
+    let dest_parent = if dslash == 0_usize { "/".as_bytes() } else { clean_d.sub(0_usize, dslash) catch { return .Malformed; } };
+    let dest_name = clean_d.sub(dslash +% 1_usize, clean_d.len) catch { return .Malformed; };
+    if dest_name.len == 0_usize || fs.is_dot_entry(dest_name) { return .SecurityViolation; }
+
+    let dest_dfd = fs.DirFd.open_bytes(fs_cap, dest_parent, false) catch |e| { try xdg.raise_io_err(e); return .IoFailure; };
+    errdefer dest_dfd.close();
+    files_fd.rename_noreplace_compat(trash_name, &dest_dfd, dest_name) catch |le| { try xdg.raise_linux_fs_err(le); return .IoFailure; };
+    _ = info_fd.unlink_at(info_fname.as_slice(), false) catch {};
+    dest_dfd.close(); files_fd.close(); info_fd.close(); root_fd.close();
+    info.destroy(alloc); info_data.destroy(alloc); info_fname.destroy(alloc);
+    return resolved;
+}

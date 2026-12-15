@@ -1,0 +1,921 @@
+module eon_dbus.lib;
+
+import core.col;
+import core.hal;
+import std.env;
+import std.net;
+import std.process;
+import eon_dbus.wire as wire;
+import eon_dbus.msg as msg;
+import eon_dbus.auth as auth;
+import eon_dbus.std_ifaces as ifaces;
+import eon_dbus.server as srv;
+
+// ============================================================================
+// Pure-Eon D-Bus Wire Protocol v1 Client & Service Connection (`eon_dbus.lib`)
+// Supports System/Session bus address resolution (`unix:path=` & `unix:abstract=`),
+// SASL EXTERNAL auth + `Hello`, non-blocking client & server message I/O,
+// and mandatory post-flush `core.hal.secure_zero` for secret calls.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`.
+// ============================================================================
+
+pub const DEFAULT_SYSTEM_BUS_ADDR: *str = "unix:path=/run/dbus/system_bus_socket";
+pub const DEFAULT_TIMEOUT_MS: i32       = 5000_i32;
+pub const MAX_PENDING_BYTES: usize      = 33_554_432_usize; // 32 MiB defensive pending cap
+
+pub enum BusKind : u8 {
+    System  = 0,
+    Session = 1,
+}
+
+pub linear struct DbusAddr {
+    pub sock_path: col.DynBuf[u8]; // Ready for `UnixStream.connect_path` (leading 0x00 if abstract)
+    pub guid: col.DynBuf[u8];      // Optional server GUID (empty if absent)
+    pub is_abstract: bool;
+}
+
+impl DbusAddr {
+    pub fn destroy(self: DbusAddr, alloc: *mut AllocCap) {
+        let DbusAddr.{ sock_path, guid, is_abstract } = self;
+        _ = is_abstract;
+        sock_path.destroy(alloc);
+        guid.destroy(alloc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// D-Bus Address Parser (`unix:path=...`, `unix:abstract=...`, `;` & `%XX`)
+// ---------------------------------------------------------------------------
+
+@inline
+fn hex_digit_val(b: u8) -> u8 @noalloc {
+    if b >= b'0' && b <= b'9' { return b - b'0'; }
+    if b >= b'a' && b <= b'f' { return (b - b'a') +% 10_u8; }
+    if b >= b'A' && b <= b'F' { return (b - b'A') +% 10_u8; }
+    return 0xFF_u8;
+}
+
+fn percent_decode_into(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    allow_nul: bool,
+    out: *mut col.DynBuf[u8],
+) -> !wire.DbusError {
+    var i: usize = 0_usize;
+    while i < src.len {
+        let b = src[i];
+        if b == b'%' {
+            if src.len < 3_usize || i > src.len - 3_usize {
+                return .InvalidAddress;
+            }
+            let hi = hex_digit_val(src[i +% 1_usize]);
+            let lo = hex_digit_val(src[i +% 2_usize]);
+            if hi == 0xFF_u8 || lo == 0xFF_u8 {
+                return .InvalidAddress;
+            }
+            let decoded = (hi <<% 4_u8) | lo;
+            if decoded == 0_u8 && !allow_nul {
+                return .InvalidAddress;
+            }
+            out.push(alloc, decoded) catch {
+                return .OutOfMemory;
+            };
+            i = i +% 3_usize;
+        } else {
+            if b == 0_u8 && !allow_nul {
+                return .InvalidAddress;
+            }
+            out.push(alloc, b) catch {
+                return .OutOfMemory;
+            };
+            i = i +% 1_usize;
+        }
+    }
+    return;
+}
+
+fn parse_unix_entry(alloc: *mut AllocCap, params: *[u8]) -> DbusAddr ! wire.DbusError {
+    var path_buf = col.DynBuf.[u8].init(alloc, 64_usize) catch {
+        return .OutOfMemory;
+    };
+    errdefer path_buf.destroy(alloc);
+    var guid_buf = col.DynBuf.[u8].init(alloc, 36_usize) catch {
+        return .OutOfMemory;
+    };
+    errdefer guid_buf.destroy(alloc);
+
+    var has_path = false;
+    var has_abstract = false;
+    var pos: usize = 0_usize;
+
+    while pos <= params.len {
+        var end = pos;
+        while end < params.len && params[end] != b',' {
+            end = end +% 1_usize;
+        }
+        if end > pos {
+            var eq = pos;
+            while eq < end && params[eq] != b'=' {
+                eq = eq +% 1_usize;
+            }
+            if eq == pos || eq >= end {
+                return .InvalidAddress;
+            }
+            let key = params.sub(pos, eq) catch { return .InvalidAddress; };
+            let val = params.sub(eq +% 1_usize, end) catch { return .InvalidAddress; };
+            if wire.bytes_eq(key, "path".as_bytes()) {
+                if has_path || has_abstract || val.len == 0_usize {
+                    return .InvalidAddress;
+                }
+                try percent_decode_into(alloc, val, false, &mut path_buf);
+                has_path = true;
+            } else if wire.bytes_eq(key, "abstract".as_bytes()) {
+                if has_path || has_abstract || val.len == 0_usize {
+                    return .InvalidAddress;
+                }
+                path_buf.push(alloc, 0_u8) catch { return .OutOfMemory; };
+                try percent_decode_into(alloc, val, true, &mut path_buf);
+                has_abstract = true;
+            } else if wire.bytes_eq(key, "guid".as_bytes()) {
+                guid_buf.clear();
+                try percent_decode_into(alloc, val, false, &mut guid_buf);
+            }
+        }
+        if end >= params.len {
+            break;
+        }
+        pos = end +% 1_usize;
+    }
+
+    if !has_path && !has_abstract {
+        return .UnsupportedAddress;
+    }
+    if has_abstract {
+        if path_buf.len() < 2_usize || path_buf.len() > 108_usize {
+            return .InvalidAddress;
+        }
+    } else {
+        if path_buf.len() == 0_usize || path_buf.len() > 107_usize {
+            return .InvalidAddress;
+        }
+    }
+    return DbusAddr.{
+        sock_path: path_buf,
+        guid: guid_buf,
+        is_abstract: has_abstract,
+    };
+}
+
+/// Parses a D-Bus address string (supports `;`-separated lists, `unix:path=`,
+/// `unix:abstract=`, `,guid=...`, and `%XX` percent-escapes).
+pub fn parse_dbus_addr(alloc: *mut AllocCap, addr: *[u8]) -> DbusAddr ! wire.DbusError {
+    if addr.len == 0_usize {
+        return .InvalidAddress;
+    }
+    var saw_any = false;
+    var last_invalid = false;
+    var pos: usize = 0_usize;
+
+    while pos < addr.len {
+        var end = pos;
+        while end < addr.len && addr[end] != b';' {
+            end = end +% 1_usize;
+        }
+        if end > pos {
+            saw_any = true;
+            var colon = pos;
+            while colon < end && addr[colon] != b':' {
+                colon = colon +% 1_usize;
+            }
+            if colon <= pos || colon >= end {
+                last_invalid = true;
+            } else {
+                let transport = addr.sub(pos, colon) catch { return .InvalidAddress; };
+                let rest = addr.sub(colon +% 1_usize, end) catch { return .InvalidAddress; };
+                if wire.bytes_eq(transport, "unix".as_bytes()) {
+                    let parsed = parse_unix_entry(alloc, rest) catch {
+                        last_invalid = true;
+                        pos = end +% 1_usize;
+                        continue;
+                    };
+                    return parsed;
+                } else {
+                    last_invalid = false;
+                }
+            }
+        }
+        if end >= addr.len {
+            break;
+        }
+        pos = end +% 1_usize;
+    }
+
+    if !saw_any || last_invalid {
+        return .InvalidAddress;
+    }
+    return .UnsupportedAddress;
+}
+
+/// Resolves the socket address for `BusKind.System` or `BusKind.Session` from environment.
+pub fn resolve_bus_addr(alloc: *mut AllocCap, bus: BusKind) -> DbusAddr ! wire.DbusError {
+    var env_val = col.DynBuf.[u8].init(alloc, 128_usize) catch {
+        return .OutOfMemory;
+    };
+    defer env_val.destroy(alloc);
+
+    match bus {
+        .System => {
+            let found = env.getenv_bytes(alloc, "DBUS_SYSTEM_BUS_ADDRESS".as_bytes(), &mut env_val) catch {
+                return .OutOfMemory;
+            };
+            if found && env_val.len() > 0_usize {
+                return try parse_dbus_addr(alloc, env_val.as_slice());
+            }
+            return try parse_dbus_addr(alloc, "unix:path=/run/dbus/system_bus_socket".as_bytes());
+        }
+        .Session => {
+            let found = env.getenv_bytes(alloc, "DBUS_SESSION_BUS_ADDRESS".as_bytes(), &mut env_val) catch {
+                return .OutOfMemory;
+            };
+            if found && env_val.len() > 0_usize {
+                return try parse_dbus_addr(alloc, env_val.as_slice());
+            }
+            // Fallback: `$XDG_RUNTIME_DIR/bus` on systemd user sessions.
+            let has_rt = env.xdg_runtime_dir_bytes(alloc, &mut env_val) catch {
+                return .OutOfMemory;
+            };
+            if has_rt && env_val.len() > 0_usize {
+                var full = col.DynBuf.[u8].init(alloc, env_val.len() +% 16_usize) catch {
+                    return .OutOfMemory;
+                };
+                defer full.destroy(alloc);
+                full.push_slice(alloc, "unix:path=".as_bytes()) catch { return .OutOfMemory; };
+                full.push_slice(alloc, env_val.as_slice()) catch { return .OutOfMemory; };
+                let s = env_val.as_slice();
+                let slen = s.len;
+                if slen > 0_usize && s[slen - 1_usize] != b'/' {
+                    full.push(alloc, b'/') catch { return .OutOfMemory; };
+                }
+                full.push_slice(alloc, "bus".as_bytes()) catch { return .OutOfMemory; };
+                return try parse_dbus_addr(alloc, full.as_slice());
+            }
+            return .AddressNotFound;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linear D-Bus Connection (`DbusConn`) — Client & Service
+// ---------------------------------------------------------------------------
+
+pub linear struct DbusConn {
+    sock: net.UnixStream;
+    next_serial: u32;
+    unique_name: col.DynBuf[u8];
+    server_guid: col.DynBuf[u8];
+    rx_buf: col.DynBuf[u8];
+    rx_head: usize;
+    tx_buf: col.DynBuf[u8];
+    tx_head: usize;
+    pending_frames: col.DynBuf[u8];
+    pending_head: usize;
+    max_msg_bytes: usize;
+}
+
+fn compact_buf_head(buf: *mut col.DynBuf[u8], head: *mut usize) @noalloc {
+    let h = head.*;
+    let n = buf.len();
+    if h == 0_usize {
+        return;
+    }
+    if h >= n {
+        buf.clear();
+        head.* = 0_usize;
+        return;
+    }
+    let rem = n - h;
+    let dst = buf.as_mut_slice();
+    var i: usize = 0_usize;
+    while i < rem {
+        let src_i = h +% i;
+        if i < dst.len && src_i < dst.len {
+            dst[i] = dst[src_i];
+        }
+        i = i +% 1_usize;
+    }
+    while buf.len() > rem {
+        _ = buf.pop();
+    }
+    head.* = 0_usize;
+}
+
+fn maybe_compact_buf(buf: *mut col.DynBuf[u8], head: *mut usize) @noalloc {
+    let h = head.*;
+    let n = buf.len();
+    if h >= n {
+        buf.clear();
+        head.* = 0_usize;
+        return;
+    }
+    if h >= 4096_usize && h *% 2_usize >= n {
+        compact_buf_head(buf, head);
+    }
+}
+
+impl DbusConn {
+    /// Connects to System or Session bus, completes SASL EXTERNAL auth + `Hello`,
+    /// and leaves the socket non-blocking (`O_NONBLOCK`) for `epoll` integration.
+    pub fn connect(
+        alloc: *mut AllocCap,
+        net_cap: *NetCap,
+        bus: BusKind,
+    ) -> DbusConn ! wire.DbusError {
+        let addr = try resolve_bus_addr(alloc, bus);
+        errdefer addr.destroy(alloc);
+        let conn = try DbusConn.connect_addr(alloc, net_cap, &addr);
+        addr.destroy(alloc);
+        return conn;
+    }
+
+    fn init_authenticated_conn(
+        alloc: *mut AllocCap,
+        addr: *DbusAddr,
+    ) -> DbusConn ! wire.DbusError {
+        var sock = net.UnixStream.connect_path(addr.sock_path.as_slice(), false) catch {
+            return .IoError;
+        };
+        errdefer sock.close();
+        sock.set_nonblock(true) catch {
+            return .IoError;
+        };
+
+        let uid = process.geteuid();
+        var guid_scratch: [128]u8 = [0_u8; 128];
+        var guid_len: usize = 0_usize;
+        try auth.authenticate_external(&mut sock, uid, DEFAULT_TIMEOUT_MS, &mut guid_scratch, &mut guid_len);
+
+        let unique_name = col.DynBuf.[u8].init(alloc, 32_usize) catch { return .OutOfMemory; };
+        errdefer unique_name.destroy(alloc);
+        var server_guid = col.DynBuf.[u8].init(alloc, 40_usize) catch { return .OutOfMemory; };
+        errdefer server_guid.destroy(alloc);
+        if guid_len > 0_usize {
+            let gsl = guid_scratch.sub(0_usize, guid_len) catch { return .AuthFailed; };
+            server_guid.push_slice(alloc, gsl) catch { return .OutOfMemory; };
+        }
+        let rx_buf = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return .OutOfMemory; };
+        errdefer rx_buf.destroy(alloc);
+        let tx_buf = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return .OutOfMemory; };
+        errdefer tx_buf.destroy(alloc);
+        let pending_frames = col.DynBuf.[u8].init(alloc, 512_usize) catch { return .OutOfMemory; };
+
+        return DbusConn.{
+            sock: sock,
+            next_serial: 1_u32,
+            unique_name: unique_name,
+            server_guid: server_guid,
+            rx_buf: rx_buf,
+            rx_head: 0_usize,
+            tx_buf: tx_buf,
+            tx_head: 0_usize,
+            pending_frames: pending_frames,
+            pending_head: 0_usize,
+            max_msg_bytes: wire.MAX_MSG_BYTES,
+        };
+    }
+
+    fn send_owned_call(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        m: msg.DbusMessage,
+    ) -> u32 ! wire.DbusError {
+        defer m.destroy(alloc);
+        return try self.send_call(alloc, &m);
+    }
+
+    /// Connects to a pre-parsed `DbusAddr`, authenticates via SASL EXTERNAL,
+    /// executes `org.freedesktop.DBus.Hello()`, and populates `unique_name`.
+    pub fn connect_addr(
+        alloc: *mut AllocCap,
+        _net_cap: *NetCap,
+        addr: *DbusAddr,
+    ) -> DbusConn ! wire.DbusError {
+        var conn = try DbusConn.init_authenticated_conn(alloc, addr);
+        errdefer conn.destroy(alloc);
+
+        // Complete mandatory bus registration via `org.freedesktop.DBus.Hello()`.
+        let hello_call = try ifaces.build_hello(alloc);
+        let serial = try conn.send_owned_call(alloc, hello_call);
+
+        let hello_reply = try conn.wait_reply(alloc, serial, DEFAULT_TIMEOUT_MS);
+        defer hello_reply.destroy(alloc);
+        try ifaces.decode_hello_reply(alloc, &hello_reply, &mut conn.unique_name);
+        return conn;
+    }
+
+    pub fn raw_fd(self: *Self) -> i32 @noalloc {
+        return self.sock.raw_fd();
+    }
+
+    pub view fn unique_name(self: *Self) -> *[u8] @noalloc {
+        return self.unique_name.as_slice();
+    }
+
+    pub view fn server_guid(self: *Self) -> *[u8] @noalloc {
+        return self.server_guid.as_slice();
+    }
+
+    pub fn has_pending_tx(self: *Self) -> bool @noalloc {
+        return self.tx_head < self.tx_buf.len();
+    }
+
+    /// Exposes the current TX buffer backing slice (used by tests to verify 100% `0x00`
+    /// zeroization immediately after `send_call_secret`).
+    pub view fn tx_buf_slice(self: *Self) -> *[u8] @noalloc {
+        return self.tx_buf.as_slice();
+    }
+
+    pub fn set_max_msg_bytes(self: *mut Self, limit: usize) @noalloc {
+        if limit == 0_usize || limit > wire.MAX_MSG_BYTES {
+            self.max_msg_bytes = wire.MAX_MSG_BYTES;
+        } else {
+            self.max_msg_bytes = limit;
+        }
+    }
+
+    fn alloc_serial(self: *mut Self) -> u32 @noalloc {
+        let s = self.next_serial;
+        var next = s +% 1_u32;
+        if next == 0_u32 {
+            next = 1_u32;
+        }
+        self.next_serial = next;
+        return s;
+    }
+
+    /// Non-blocking TX drain. Returns `true` if `tx_buf` still has unsent bytes (keep `EPOLLOUT` armed).
+    pub fn flush_write(self: *mut Self) -> bool ! wire.DbusError {
+        while self.tx_head < self.tx_buf.len() {
+            let full = self.tx_buf.as_slice();
+            let rem = full.sub(self.tx_head, full.len) catch {
+                return .IoError;
+            };
+            let n = self.sock.write_nonblock(rem) catch {
+                return .IoError;
+            };
+            if n == 0_usize {
+                return true;
+            }
+            self.tx_head = self.tx_head +% n;
+        }
+        self.tx_buf.clear();
+        self.tx_head = 0_usize;
+        return false;
+    }
+
+    /// Blocks (bounded by `timeout_ms`) until all queued `tx_buf` bytes are written to the socket.
+    pub fn flush_all_blocking(self: *mut Self, timeout_ms: i32) -> !wire.DbusError {
+        var polls: usize = 0_usize;
+        while self.tx_head < self.tx_buf.len() {
+            let still_pending = try self.flush_write();
+            if !still_pending {
+                return;
+            }
+            if polls >= 64_usize {
+                return .TimedOut;
+            }
+            var pfd: [1]net.PollFd = [net.PollFd.{
+                fd: self.sock.raw_fd(),
+                events: net.POLLOUT,
+                revents: 0_i16,
+            }];
+            let prc = net.poll_fds(&mut pfd, timeout_ms) catch {
+                return .IoError;
+            };
+            if prc == 0_usize {
+                return .TimedOut;
+            }
+            let rev = pfd[0_usize].revents;
+            if (rev & (net.POLLERR | net.POLLHUP)) != 0_i16 && (rev & net.POLLOUT) == 0_i16 {
+                return .ConnectionClosed;
+            }
+            polls = polls +% 1_usize;
+        }
+        return;
+    }
+
+    /// Client/Server: serializes and enqueues a D-Bus message, attempting one immediate non-blocking flush.
+    /// Returns assigned `serial: u32`.
+    pub fn send_call(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        m: *msg.DbusMessage,
+    ) -> u32 ! wire.DbusError {
+        if self.tx_head >= self.tx_buf.len() {
+            self.tx_buf.clear();
+            self.tx_head = 0_usize;
+        }
+        let serial = self.alloc_serial();
+        try msg.serialize_message(alloc, m, serial, &mut self.tx_buf);
+        _ = try self.flush_write();
+        return serial;
+    }
+
+    /// Security-critical client send (e.g. UDisks2 `Encrypted.Unlock` LUKS passphrase):
+    /// flushes prior TX, serializes secret message directly into `tx_buf`, flushes ALL bytes
+    /// onto the socket with bounded retries on `EAGAIN`, and IMMEDIATELY executes
+    /// `core.hal.secure_zero` across the entire TX buffer slice on ALL exit paths!
+    pub fn send_call_secret(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        m: *msg.DbusMessage,
+    ) -> u32 ! wire.DbusError {
+        // Drain any pre-existing non-secret bytes first so `tx_buf` starts clean at offset 0.
+        try self.flush_all_blocking(DEFAULT_TIMEOUT_MS);
+        self.tx_buf.clear();
+        self.tx_head = 0_usize;
+
+        let serial = self.alloc_serial();
+        errdefer {
+            hal.secure_zero(self.tx_buf.as_mut_slice());
+            self.tx_head = self.tx_buf.len();
+        }
+
+        try msg.serialize_message(alloc, m, serial, &mut self.tx_buf);
+
+        // Flush all secret bytes without clearing `tx_buf` yet so `secure_zero` wipes every byte.
+        var polls: usize = 0_usize;
+        while self.tx_head < self.tx_buf.len() {
+            let full = self.tx_buf.as_slice();
+            let rem = full.sub(self.tx_head, full.len) catch {
+                return .IoError;
+            };
+            let n = self.sock.write_nonblock(rem) catch {
+                return .IoError;
+            };
+            if n > 0_usize {
+                self.tx_head = self.tx_head +% n;
+                continue;
+            }
+            if polls >= 64_usize {
+                return .TimedOut;
+            }
+            var pfd: [1]net.PollFd = [net.PollFd.{
+                fd: self.sock.raw_fd(),
+                events: net.POLLOUT,
+                revents: 0_i16,
+            }];
+            let prc = net.poll_fds(&mut pfd, 100_i32) catch {
+                return .IoError;
+            };
+            if prc == 0_usize {
+                polls = polls +% 1_usize;
+                continue;
+            }
+            let rev = pfd[0_usize].revents;
+            if (rev & (net.POLLERR | net.POLLHUP)) != 0_i16 && (rev & net.POLLOUT) == 0_i16 {
+                return .ConnectionClosed;
+            }
+            polls = polls +% 1_usize;
+        }
+
+        // MANDATORY ZEROIZATION: overwrite every serialized byte with 0x00 via non-eliminable barrier!
+        // Keep `tx_head == tx_buf.len()` so `has_pending_tx() == false` while callers/tests
+        // inspecting `tx_buf_slice()` observe all N serialized bytes overwritten to 0x00.
+        hal.secure_zero(self.tx_buf.as_mut_slice());
+        self.tx_head = self.tx_buf.len();
+        return serial;
+    }
+
+    /// Service: acquires a well-known bus name (`org.freedesktop.DBus.RequestName`).
+    /// Returns D-Bus reply code (`1` = PRIMARY_OWNER, `2` = IN_QUEUE, `3` = EXISTS, `4` = ALREADY_OWNER).
+    pub fn request_name(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        name: *[u8],
+        flags: u32,
+    ) -> u32 ! wire.DbusError {
+        let call = try ifaces.build_request_name(alloc, name, flags);
+        let serial = try self.send_owned_call(alloc, call);
+
+        let reply = try self.wait_reply(alloc, serial, DEFAULT_TIMEOUT_MS);
+        defer reply.destroy(alloc);
+        return try ifaces.decode_u32_reply(&reply);
+    }
+
+    /// Service: releases a well-known bus name (`org.freedesktop.DBus.ReleaseName`).
+    pub fn release_name(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        name: *[u8],
+    ) -> u32 ! wire.DbusError {
+        let call = try ifaces.build_release_name(alloc, name);
+        let serial = try self.send_owned_call(alloc, call);
+
+        let reply = try self.wait_reply(alloc, serial, DEFAULT_TIMEOUT_MS);
+        defer reply.destroy(alloc);
+        return try ifaces.decode_u32_reply(&reply);
+    }
+
+    /// Subscribes to bus signals matching `rule` (`org.freedesktop.DBus.AddMatch`).
+    pub fn add_match(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        rule: *[u8],
+    ) -> !wire.DbusError {
+        let call = try ifaces.build_add_match(alloc, rule);
+        let serial = try self.send_owned_call(alloc, call);
+
+        let reply = try self.wait_reply(alloc, serial, DEFAULT_TIMEOUT_MS);
+        defer reply.destroy(alloc);
+        if reply.msg_type == .Error {
+            return .RemoteError;
+        }
+        if reply.msg_type != .MethodReturn {
+            return .UnexpectedReply;
+        }
+        return;
+    }
+
+    /// Service: sends a `MethodReturn` reply matching an incoming `MethodCall`'s `(serial, sender)`.
+    pub fn send_reply(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        reply_serial: u32,
+        dest: *[u8],
+        sig: *[u8],
+        body: *[u8],
+    ) -> u32 ! wire.DbusError {
+        let m = try msg.DbusMessage.new_method_return(alloc, reply_serial, dest, sig, body);
+        errdefer m.destroy(alloc);
+        let serial = try self.send_call(alloc, &m);
+        m.destroy(alloc);
+        return serial;
+    }
+
+    /// Service: sends an `Error` reply matching an incoming `MethodCall`'s `(serial, sender)`.
+    pub fn send_error(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        reply_serial: u32,
+        dest: *[u8],
+        err_name: *[u8],
+        err_msg: *[u8],
+    ) -> u32 ! wire.DbusError {
+        let m = try msg.DbusMessage.new_error(alloc, reply_serial, dest, err_name, err_msg);
+        errdefer m.destroy(alloc);
+        let serial = try self.send_call(alloc, &m);
+        m.destroy(alloc);
+        return serial;
+    }
+
+    fn try_pop_frame_from(
+        alloc: *mut AllocCap,
+        buf: *mut col.DynBuf[u8],
+        head: *mut usize,
+        max_bytes: usize,
+    ) -> ?msg.DbusMessage ! wire.DbusError {
+        let h = head.*;
+        let total_buf = buf.len();
+        if h >= total_buf {
+            return null;
+        }
+        let avail = buf.as_slice().sub(h, total_buf) catch {
+            return .MalformedMessage;
+        };
+        let peek = try msg.peek_frame(avail, max_bytes);
+        if !peek.ready {
+            return null;
+        }
+        let frame = avail.sub(0_usize, peek.total_len) catch {
+            return .Truncated;
+        };
+        let parsed = try msg.parse_message(alloc, frame, max_bytes);
+        head.* = h +% peek.total_len;
+        maybe_compact_buf(buf, head);
+        return parsed;
+    }
+
+    /// Non-blocking drain + parse of one complete incoming message (replies, signals, or server MethodCalls).
+    /// Returns `null` on `EAGAIN` / partial frame.
+    pub fn poll_read(self: *mut Self, alloc: *mut AllocCap) -> ?msg.DbusMessage ! wire.DbusError {
+        // 1. Drain any FIFO messages previously deferred during synchronous `wait_reply`.
+        let from_pend = try DbusConn.try_pop_frame_from(
+            alloc,
+            &mut self.pending_frames,
+            &mut self.pending_head,
+            self.max_msg_bytes,
+        );
+        if let m = from_pend {
+            return m;
+        }
+
+        // 2. Check if `rx_buf` already holds a complete frame from a prior read batch.
+        let from_rx = try DbusConn.try_pop_frame_from(
+            alloc,
+            &mut self.rx_buf,
+            &mut self.rx_head,
+            self.max_msg_bytes,
+        );
+        if let m = from_rx {
+            return m;
+        }
+
+        // 3. Non-blocking read chunks from socket until a frame completes or EAGAIN.
+        var chunk: [4096]u8 = [0_u8; 4096];
+        var rounds: usize = 0_usize;
+        while rounds < 16_usize {
+            let res = self.sock.read_nonblock(&mut chunk) catch {
+                return .IoError;
+            };
+            if res.eof {
+                return .ConnectionClosed;
+            }
+            if res.would_block {
+                return null;
+            }
+            if res.n == 0_usize {
+                return null;
+            }
+            let cur_rx_len = self.rx_buf.len();
+            let unread = if cur_rx_len >= self.rx_head {
+                cur_rx_len - self.rx_head
+            } else {
+                0_usize
+            };
+            if unread +% res.n > self.max_msg_bytes +% 4096_usize {
+                return .MessageTooLarge;
+            }
+            let sl = chunk.sub(0_usize, res.n) catch {
+                return .IoError;
+            };
+            self.rx_buf.push_slice(alloc, sl) catch {
+                return .OutOfMemory;
+            };
+            let parsed = try DbusConn.try_pop_frame_from(
+                alloc,
+                &mut self.rx_buf,
+                &mut self.rx_head,
+                self.max_msg_bytes,
+            );
+            if let m = parsed {
+                return m;
+            }
+            rounds = rounds +% 1_usize;
+        }
+        return null;
+    }
+
+    /// Waits (bounded by `timeout_ms`) for the next incoming message (any type).
+    /// Useful for service dispatch loops without busy-spinning.
+    pub fn wait_message(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        timeout_ms: i32,
+    ) -> ?msg.DbusMessage ! wire.DbusError {
+        let first = try self.poll_read(alloc);
+        if let m = first {
+            return m;
+        }
+        var step_ms = timeout_ms;
+        if step_ms < 0_i32 {
+            step_ms = DEFAULT_TIMEOUT_MS;
+        }
+        var pfd: [1]net.PollFd = [net.PollFd.{
+            fd: self.sock.raw_fd(),
+            events: net.POLLIN,
+            revents: 0_i16,
+        }];
+        let prc = net.poll_fds(&mut pfd, step_ms) catch {
+            return .IoError;
+        };
+        if prc == 0_usize {
+            return null;
+        }
+        return try self.poll_read(alloc);
+    }
+
+    /// Waits (bounded by `timeout_ms`) for a `MethodReturn` or `Error` matching `serial`.
+    /// Any interleaved signals or incoming `MethodCall`s are safely preserved in FIFO `pending_frames`!
+    pub fn wait_reply(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        serial: u32,
+        timeout_ms: i32,
+    ) -> msg.DbusMessage ! wire.DbusError {
+        if serial == 0_u32 {
+            return .InvalidArgument;
+        }
+        try self.flush_all_blocking(timeout_ms);
+
+        var chunk: [4096]u8 = [0_u8; 4096];
+        var polls: usize = 0_usize;
+        let max_polls: usize = 128_usize;
+        let poll_slice_ms: i32 = if timeout_ms > 100_i32 { 100_i32 } else { timeout_ms };
+
+        loop {
+            // Drain all complete frames currently in `rx_buf`.
+            while self.rx_head < self.rx_buf.len() {
+                let total_rx = self.rx_buf.len();
+                let avail = self.rx_buf.as_slice().sub(self.rx_head, total_rx) catch {
+                    return .MalformedMessage;
+                };
+                let peek = try msg.peek_frame(avail, self.max_msg_bytes);
+                if !peek.ready {
+                    break;
+                }
+                let frame = avail.sub(0_usize, peek.total_len) catch {
+                    return .Truncated;
+                };
+                let parsed = try msg.parse_message(alloc, frame, self.max_msg_bytes);
+                let is_match = (parsed.msg_type == .MethodReturn || parsed.msg_type == .Error)
+                    && parsed.reply_serial == serial;
+                if is_match {
+                    self.rx_head = self.rx_head +% peek.total_len;
+                    maybe_compact_buf(&mut self.rx_buf, &mut self.rx_head);
+                    return parsed;
+                }
+                // Preserve non-matching signal or server call in FIFO `pending_frames`.
+                parsed.destroy(alloc);
+                let cur_pend_len = self.pending_frames.len();
+                let pend_live = if cur_pend_len >= self.pending_head {
+                    cur_pend_len - self.pending_head
+                } else {
+                    0_usize
+                };
+                if pend_live +% peek.total_len > MAX_PENDING_BYTES {
+                    return .MessageTooLarge;
+                }
+                let raw_frame = self.rx_buf.as_slice().sub(self.rx_head, self.rx_head +% peek.total_len) catch {
+                    return .MalformedMessage;
+                };
+                self.pending_frames.push_slice(alloc, raw_frame) catch {
+                    return .OutOfMemory;
+                };
+                self.rx_head = self.rx_head +% peek.total_len;
+                maybe_compact_buf(&mut self.rx_buf, &mut self.rx_head);
+            }
+
+            let res = self.sock.read_nonblock(&mut chunk) catch {
+                return .IoError;
+            };
+            if res.eof {
+                return .ConnectionClosed;
+            }
+            if !res.would_block && res.n > 0_usize {
+                let sl = chunk.sub(0_usize, res.n) catch {
+                    return .IoError;
+                };
+                self.rx_buf.push_slice(alloc, sl) catch {
+                    return .OutOfMemory;
+                };
+                continue;
+            }
+
+            if polls >= max_polls {
+                return .TimedOut;
+            }
+            var pfd: [1]net.PollFd = [net.PollFd.{
+                fd: self.sock.raw_fd(),
+                events: net.POLLIN,
+                revents: 0_i16,
+            }];
+            let prc = net.poll_fds(&mut pfd, poll_slice_ms) catch {
+                return .IoError;
+            };
+            polls = polls +% 1_usize;
+            if prc == 0_usize {
+                if timeout_ms <= 100_i32 || polls *% 100_usize >= timeout_ms.widen.[i64]().bitcast.[u64]().trunc.[usize]() {
+                    return .TimedOut;
+                }
+            }
+        }
+    }
+
+    pub fn destroy(self: DbusConn, alloc: *mut AllocCap) {
+        let DbusConn.{
+            sock, next_serial, unique_name, server_guid,
+            rx_buf, rx_head, tx_buf, tx_head, pending_frames, pending_head, max_msg_bytes,
+        } = self;
+        _ = next_serial;
+        _ = rx_head;
+        _ = tx_head;
+        _ = pending_head;
+        _ = max_msg_bytes;
+        var owned_tx = tx_buf;
+        hal.secure_zero(owned_tx.as_mut_slice());
+        owned_tx.destroy(alloc);
+        unique_name.destroy(alloc);
+        server_guid.destroy(alloc);
+        rx_buf.destroy(alloc);
+        pending_frames.destroy(alloc);
+        sock.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Facade Convenience Helpers
+// ---------------------------------------------------------------------------
+
+pub fn match_service_call(m: *msg.DbusMessage) -> srv.ServiceCallKind @noalloc {
+    return srv.match_service_call(m);
+}

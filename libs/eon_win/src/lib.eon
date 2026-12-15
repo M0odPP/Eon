@@ -1,5 +1,7 @@
 module eon_win.lib;
 
+import core.col;
+import core.str;
 import eon_win.events;
 import eon_win.platform.wayland;
 import eon_win.platform.x11;
@@ -25,6 +27,24 @@ pub enum BackendKind : u8 {
     NoStdFb = 7,
 }
 
+const MAX_HEADLESS_EXT_FDS: usize = 16_usize;
+
+struct HeadlessExtFdSlot {
+    fd: i32;
+    tag: u64;
+    events: u32;
+    active: bool;
+}
+
+fn empty_headless_ext_fd() -> HeadlessExtFdSlot {
+    return HeadlessExtFdSlot.{
+        fd: -1_i32,
+        tag: 0_u64,
+        events: 0_u32,
+        active: false,
+    };
+}
+
 /// Safe unified cross-platform window handle (call `.init_in_place(&opts)` and `.close()`).
 pub struct PlatformWindow {
     pub backend: BackendKind;
@@ -33,6 +53,22 @@ pub struct PlatformWindow {
     pub scale_factor: f32;
     pub should_close: bool;
     pub cursor: events.CursorShape;
+    pub cursor_locked: bool;
+    pub is_fullscreen: bool;
+    pub maximized: bool;
+    decor_mode: events.DecorationMode;
+    last_headless_serial: u32;
+    headless_clip_mask: u16;
+    headless_primary_mask: u16;
+    headless_dnd_mask: u16;
+    headless_ime_active: bool;
+    pub headless_foreign_parent_attached: bool;
+    pub headless_foreign_parent_modal: bool;
+    headless_ext_fds: [16]HeadlessExtFdSlot;
+    headless_rx_fallback: bool;
+    headless_rx: wayland.OwnedByteBuf;
+    pub mouse_delta_x: f32;
+    pub mouse_delta_y: f32;
     pub queue: events.EventQueue;
     pub clipboard: events.ClipboardBuf;
 
@@ -55,6 +91,22 @@ impl PlatformWindow {
             scale_factor: 1.0_f32,
             should_close: false,
             cursor: .Default,
+            cursor_locked: false,
+            is_fullscreen: false,
+            maximized: false,
+            decor_mode: .ClientSide,
+            last_headless_serial: 0_u32,
+            headless_clip_mask: 0_u16,
+            headless_primary_mask: 0_u16,
+            headless_dnd_mask: 0_u16,
+            headless_ime_active: false,
+            headless_foreign_parent_attached: false,
+            headless_foreign_parent_modal: false,
+            headless_ext_fds: [empty_headless_ext_fd(); 16],
+            headless_rx_fallback: false,
+            headless_rx: wayland.OwnedByteBuf.empty(),
+            mouse_delta_x: 0.0_f32,
+            mouse_delta_y: 0.0_f32,
             queue: events.EventQueue.new(),
             clipboard: events.ClipboardBuf.new(),
             wl: wayland.WaylandWindow.empty(),
@@ -73,6 +125,22 @@ impl PlatformWindow {
         self.height = opts.height;
         self.scale_factor = 1.0_f32;
         self.should_close = false;
+        self.maximized = false;
+        self.decor_mode = .ClientSide;
+        self.last_headless_serial = 0_u32;
+        self.headless_clip_mask = 0_u16;
+        self.headless_primary_mask = 0_u16;
+        self.headless_dnd_mask = 0_u16;
+        self.headless_ime_active = false;
+        self.headless_foreign_parent_attached = false;
+        self.headless_foreign_parent_modal = false;
+        var hfi: usize = 0_usize;
+        while hfi < MAX_HEADLESS_EXT_FDS {
+            self.headless_ext_fds[hfi] = empty_headless_ext_fd();
+            hfi = hfi +% 1_usize;
+        }
+        self.headless_rx_fallback = false;
+        self.headless_rx.free();
         self.queue.clear();
 
         if opts.headless {
@@ -88,6 +156,9 @@ impl PlatformWindow {
                 self.width = self.wl.st.width;
                 self.height = self.wl.st.height;
                 self.scale_factor = self.wl.st.scale_factor;
+                self.decor_mode = self.wl.st.decoration_mode;
+                self.maximized = self.wl.st.is_maximized;
+                self.is_fullscreen = self.wl.st.is_fullscreen;
                 return true;
             }
             if self.x11_win.open_into(opts) {
@@ -95,6 +166,7 @@ impl PlatformWindow {
                 self.width = self.x11_win.width;
                 self.height = self.x11_win.height;
                 self.scale_factor = 1.0_f32;
+                self.decor_mode = .ServerSide;
                 return true;
             }
             // Graceful fallback to headless when no display server is active
@@ -107,6 +179,7 @@ impl PlatformWindow {
                 self.width = self.w32.state.width;
                 self.height = self.w32.state.height;
                 self.scale_factor = self.w32.state.scale_factor;
+                self.decor_mode = .ServerSide;
                 return true;
             }
             self.backend = .Headless;
@@ -118,6 +191,7 @@ impl PlatformWindow {
                 self.width = self.mac.width;
                 self.height = self.mac.height;
                 self.scale_factor = self.mac.scale_factor;
+                self.decor_mode = .ServerSide;
                 return true;
             }
             self.backend = .Headless;
@@ -165,33 +239,65 @@ impl PlatformWindow {
             .MacOS => { return self.mac.surface_info(); }
             .Android => { return self.and.surface_info(); }
             .IOS => { return self.ios_win.surface_info(); }
-            _ => { return self.fb.surface_info(); }
+            _ => {
+                var info = self.fb.surface_info();
+                info.scale_factor = self.scale_factor;
+                return info;
+            }
         }
+    }
+
+    fn sync_wayland_state(self: *mut Self) {
+        self.width = self.wl.st.width;
+        self.height = self.wl.st.height;
+        self.scale_factor = self.wl.st.scale_factor;
+        self.decor_mode = self.wl.st.decoration_mode;
+        self.maximized = self.wl.st.is_maximized;
+        self.is_fullscreen = self.wl.st.is_fullscreen;
+        self.mouse_delta_x = self.mouse_delta_x + self.wl.st.rel_dx;
+        self.mouse_delta_y = self.mouse_delta_y + self.wl.st.rel_dy;
+        self.wl.st.rel_dx = 0.0_f32;
+        self.wl.st.rel_dy = 0.0_f32;
+        if self.wl.st.should_close { self.should_close = true; }
+    }
+
+    fn sync_x11_state(self: *mut Self) {
+        self.width = self.x11_win.width;
+        self.height = self.x11_win.height;
+        self.mouse_delta_x = self.mouse_delta_x + self.x11_win.rel_dx;
+        self.mouse_delta_y = self.mouse_delta_y + self.x11_win.rel_dy;
+        self.x11_win.rel_dx = 0.0_f32;
+        self.x11_win.rel_dy = 0.0_f32;
+        if self.x11_win.should_close { self.should_close = true; }
     }
 
     pub fn poll_events(self: *mut Self) {
         match self.backend {
             .Wayland => {
                 self.wl.poll_events(&mut self.queue);
-                self.width = self.wl.st.width;
-                self.height = self.wl.st.height;
-                if self.wl.st.should_close { self.should_close = true; }
+                self.sync_wayland_state();
             }
             .X11 => {
                 self.x11_win.poll_events(&mut self.queue);
-                self.width = self.x11_win.width;
-                self.height = self.x11_win.height;
-                if self.x11_win.should_close { self.should_close = true; }
+                self.sync_x11_state();
             }
             .Win32 => {
                 self.w32.poll_events(&mut self.queue);
                 self.width = self.w32.state.width;
                 self.height = self.w32.state.height;
                 self.scale_factor = self.w32.state.scale_factor;
+                self.mouse_delta_x = self.mouse_delta_x + self.w32.state.rel_dx;
+                self.mouse_delta_y = self.mouse_delta_y + self.w32.state.rel_dy;
+                self.w32.state.rel_dx = 0.0_f32;
+                self.w32.state.rel_dy = 0.0_f32;
                 if self.w32.state.should_close { self.should_close = true; }
             }
             .MacOS => {
                 self.mac.poll_events(&mut self.queue);
+                self.mouse_delta_x = self.mouse_delta_x + self.mac.rel_dx;
+                self.mouse_delta_y = self.mouse_delta_y + self.mac.rel_dy;
+                self.mac.rel_dx = 0.0_f32;
+                self.mac.rel_dy = 0.0_f32;
                 if self.mac.should_close { self.should_close = true; }
             }
             .Android => {
@@ -206,6 +312,289 @@ impl PlatformWindow {
         }
     }
 
+    /// Event-driven wait for OS window / external FD events (`0` = non-blocking poll, `-1` = block indefinitely).
+    pub fn wait_events_timeout(self: *mut Self, timeout_ms: i32) {
+        match self.backend {
+            .Wayland => {
+                self.wl.wait_events_timeout_ms(&mut self.queue, timeout_ms);
+                self.sync_wayland_state();
+            }
+            .X11 => {
+                self.x11_win.wait_events_timeout_ms(&mut self.queue, timeout_ms);
+                self.sync_x11_state();
+            }
+            .Headless => {}
+            _ => {
+                self.poll_events();
+            }
+        }
+    }
+
+    /// Canonical alias for `wait_events_timeout(timeout_ms)` (`-1` blocks in `epoll_pwait` at `0.0%` idle CPU).
+    pub fn wait_events(self: *mut Self, timeout_ms: i32) {
+        self.wait_events_timeout(timeout_ms);
+    }
+
+    /// True when the active backend natively delivers monitor-synchronized `FrameReady` callbacks
+    /// (e.g. Wayland `wl_surface.frame`).
+    pub fn has_native_frame_pacing(self: *Self) -> bool @noalloc {
+        return self.backend == .Wayland;
+    }
+
+    /// Request a compositor-synchronized frame callback (`wl_surface.frame` on Wayland).
+    /// When `commit_now` is `false`, the callback is armed on the surface to commit atomically
+    /// with the immediately following swapchain/SHM present; when `true`, the surface is committed
+    /// immediately so an idle app wakes on the next monitor VBlank.
+    pub fn request_frame(self: *mut Self, commit_now: bool) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.request_frame(commit_now); }
+            _ => { return false; }
+        }
+    }
+
+    /// True while a compositor frame callback is in flight waiting for `.FrameReady`.
+    pub fn is_frame_pending(self: *Self) -> bool @noalloc {
+        match self.backend {
+            .Wayland => { return self.wl.is_frame_pending(); }
+            _ => { return false; }
+        }
+    }
+
+    /// Current monitor refresh rate in millihertz (e.g. `240000` for 240Hz, `143998` for 144Hz),
+    /// or `0` if the backend does not report output refresh rates.
+    pub fn refresh_rate_mhz(self: *Self) -> u32 @noalloc {
+        match self.backend {
+            .Wayland => { return self.wl.refresh_rate_mhz(); }
+            _ => { return 0_u32; }
+        }
+    }
+
+    /// Most recent Wayland/headless implicit-grab input serial (button press, key press, or touch down).
+    pub fn last_input_serial(self: *Self) -> u32 {
+        match self.backend {
+            .Wayland => { return self.wl.last_input_serial(); }
+            .Headless => { return self.last_headless_serial; }
+            _ => { return 0_u32; }
+        }
+    }
+
+    pub fn repeat_rate_hz(self: *Self) -> i32 {
+        match self.backend {
+            .Wayland => { return self.wl.repeat_rate_hz(); }
+            _ => { return 25_i32; }
+        }
+    }
+
+    pub fn repeat_delay_ms(self: *Self) -> i32 {
+        match self.backend {
+            .Wayland => { return self.wl.repeat_delay_ms(); }
+            _ => { return 400_i32; }
+        }
+    }
+
+    /// Create a native OS popup (`xdg_popup` on Wayland). Returns `0_u32` safely on unsupported
+    /// backends (`Headless`, `X11`, `Win32`, `MacOS`, `Android`, `IOS`, `NoStdFb`) so callers
+    /// activate their in-window overlay fallback seamlessly.
+    pub fn create_popup(self: *mut Self, spec: events.PopupSpec) -> u32 {
+        match self.backend {
+            .Wayland => { return self.wl.create_popup(spec); }
+            _ => { return 0_u32; }
+        }
+    }
+
+    pub fn destroy_popup(self: *mut Self, popup_id: u32) {
+        match self.backend {
+            .Wayland => { self.wl.destroy_popup(popup_id); }
+            _ => {}
+        }
+    }
+
+    pub fn destroy_all_popups(self: *mut Self) {
+        match self.backend {
+            .Wayland => { self.wl.destroy_all_popups(); }
+            _ => {}
+        }
+    }
+
+    pub fn register_external_fd(self: *mut Self, fd: i32, ev_mask: u32, tag: u64) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.register_external_fd(fd, ev_mask, tag); }
+            .X11 => { return self.x11_win.register_external_fd(fd, ev_mask, tag); }
+            .Headless => {
+                if fd < 0_i32 { return false; }
+                var i: usize = 0_usize;
+                while i < MAX_HEADLESS_EXT_FDS {
+                    if self.headless_ext_fds[i].active && self.headless_ext_fds[i].fd == fd {
+                        self.headless_ext_fds[i].events = ev_mask;
+                        self.headless_ext_fds[i].tag = tag;
+                        return true;
+                    }
+                    i = i +% 1_usize;
+                }
+                i = 0_usize;
+                while i < MAX_HEADLESS_EXT_FDS {
+                    if !self.headless_ext_fds[i].active {
+                        self.headless_ext_fds[i] = HeadlessExtFdSlot.{
+                            fd: fd,
+                            tag: tag,
+                            events: ev_mask,
+                            active: true,
+                        };
+                        return true;
+                    }
+                    i = i +% 1_usize;
+                }
+                return false;
+            }
+            _ => { return false; }
+        }
+    }
+
+    pub fn modify_external_fd(self: *mut Self, fd: i32, ev_mask: u32, tag: u64) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.modify_external_fd(fd, ev_mask, tag); }
+            .X11 => { return self.x11_win.modify_external_fd(fd, ev_mask, tag); }
+            .Headless => {
+                if fd < 0_i32 { return false; }
+                var i: usize = 0_usize;
+                while i < MAX_HEADLESS_EXT_FDS {
+                    if self.headless_ext_fds[i].active && self.headless_ext_fds[i].fd == fd {
+                        self.headless_ext_fds[i].events = ev_mask;
+                        self.headless_ext_fds[i].tag = tag;
+                        return true;
+                    }
+                    i = i +% 1_usize;
+                }
+                return false;
+            }
+            _ => { return false; }
+        }
+    }
+
+    pub fn unregister_external_fd(self: *mut Self, fd: i32) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.unregister_external_fd(fd); }
+            .X11 => { return self.x11_win.unregister_external_fd(fd); }
+            .Headless => {
+                if fd < 0_i32 { return false; }
+                var i: usize = 0_usize;
+                while i < MAX_HEADLESS_EXT_FDS {
+                    if self.headless_ext_fds[i].active && self.headless_ext_fds[i].fd == fd {
+                        self.headless_ext_fds[i] = empty_headless_ext_fd();
+                        return true;
+                    }
+                    i = i +% 1_usize;
+                }
+                return false;
+            }
+            _ => { return false; }
+        }
+    }
+
+    /// Attach a foreign parent surface handle (Wayland `zxdg_importer_v2` / `v1` + optional
+    /// `xdg_wm_dialog_v1` modal hint; Headless validates handle and records attachment state).
+    pub fn attach_foreign_parent(self: *mut Self, handle: *[u8], is_modal: bool) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.attach_foreign_parent(handle, is_modal); }
+            .Headless => {
+                var cbuf: [512]u8 = [0_u8; 512];
+                let eff_len = events.parse_foreign_parent_handle(handle, &mut cbuf);
+                if eff_len == 0_usize {
+                    return false;
+                }
+                self.headless_foreign_parent_attached = true;
+                self.headless_foreign_parent_modal = is_modal;
+                return true;
+            }
+            _ => { return false; }
+        }
+    }
+
+    pub fn decoration_mode(self: *Self) -> events.DecorationMode {
+        return self.decor_mode;
+    }
+
+    pub fn request_decoration_mode(self: *mut Self, mode: events.DecorationMode) {
+        match self.backend {
+            .Wayland => { self.wl.request_decoration_mode(mode); }
+            .Headless => { self.set_headless_decoration_mode(mode); }
+            _ => {}
+        }
+    }
+
+    pub fn is_maximized(self: *Self) -> bool {
+        return self.maximized;
+    }
+
+    pub fn has_surface_effects(self: *Self) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.has_surface_effects(); }
+            _ => { return false; }
+        }
+    }
+
+    pub fn set_blur_rects(self: *mut Self, rects: *[events.BlurRect]) {
+        match self.backend {
+            .Wayland => { self.wl.apply_blur_rects(rects); }
+            _ => {}
+        }
+    }
+
+    pub fn start_window_move(self: *mut Self) {
+        match self.backend {
+            .Wayland => { self.wl.start_move(); }
+            _ => {}
+        }
+    }
+
+    pub fn start_window_resize(self: *mut Self, edge: events.ResizeEdge) {
+        match self.backend {
+            .Wayland => { self.wl.start_resize(edge); }
+            _ => {}
+        }
+    }
+
+    pub fn show_window_menu(self: *mut Self, x: i32, y: i32) {
+        match self.backend {
+            .Wayland => { self.wl.show_window_menu(x, y); }
+            _ => {}
+        }
+    }
+
+    pub fn set_minimized(self: *mut Self) {
+        match self.backend {
+            .Wayland => { self.wl.set_minimized(); }
+            _ => {}
+        }
+    }
+
+    pub fn toggle_maximized(self: *mut Self) {
+        match self.backend {
+            .Wayland => {
+                self.wl.toggle_maximized();
+                self.maximized = self.wl.st.is_maximized;
+            }
+            .Headless => {
+                self.maximized = !self.maximized;
+            }
+            _ => {}
+        }
+    }
+
+    /// Deterministic headless QA override for fractional DPI scale (`1.0x`/`1.25x`/`1.5x`/`1.75x`/`2.0x`).
+    pub fn set_headless_scale_factor(self: *mut Self, scale: f32) {
+        if scale > 0.0_f32 {
+            self.scale_factor = scale;
+            self.queue.push(.ScaleFactorChanged(scale));
+        }
+    }
+
+    /// Deterministic headless QA override for CSD/SSD window chrome mode.
+    pub fn set_headless_decoration_mode(self: *mut Self, mode: events.DecorationMode) {
+        self.decor_mode = mode;
+        self.queue.push(.DecorationModeChanged(mode));
+    }
+
     pub fn next_event(self: *mut Self) -> ?events.PlatformEvent {
         return self.queue.pop();
     }
@@ -213,11 +602,48 @@ impl PlatformWindow {
     /// Programmatic event injection for deterministic headless/golden UI tests.
     pub fn inject_event(self: *mut Self, ev: events.PlatformEvent) {
         match ev {
+            .MouseDown(mb) => {
+                if mb.serial != 0_u32 {
+                    self.last_headless_serial = mb.serial;
+                }
+            }
+            .KeyDown(ke) => {
+                if ke.serial != 0_u32 {
+                    self.last_headless_serial = ke.serial;
+                }
+            }
             .Resized(sz) => {
                 self.width = sz.width;
                 self.height = sz.height;
                 self.fb.width = sz.width;
                 self.fb.height = sz.height;
+            }
+            .ScaleFactorChanged(sc) => {
+                if sc > 0.0_f32 {
+                    self.scale_factor = sc;
+                }
+            }
+            .DecorationModeChanged(m) => {
+                self.decor_mode = m;
+            }
+            .ClipboardOfferChanged(co) => {
+                if co.is_primary {
+                    self.headless_primary_mask = co.mime_mask;
+                } else {
+                    self.headless_clip_mask = co.mime_mask;
+                }
+            }
+            .DragOfferEnter(de) => {
+                self.headless_dnd_mask = de.mime_mask;
+                if de.serial != 0_u32 {
+                    self.last_headless_serial = de.serial;
+                }
+            }
+            .DragOfferLeave => {
+                self.headless_dnd_mask = 0_u16;
+            }
+            .ForeignParentDestroyed(_) => {
+                self.headless_foreign_parent_attached = false;
             }
             .CloseRequested => {
                 self.should_close = true;
@@ -227,16 +653,76 @@ impl PlatformWindow {
         self.queue.push(ev);
     }
 
+    pub fn inject_mouse_move(self: *mut Self, x: f32, y: f32, mods: events.Modifiers) {
+        self.inject_event(.MouseMove(events.MouseMoveEvent.{ x: x, y: y, mods: mods }));
+    }
+
+    pub fn inject_mouse_button(
+        self: *mut Self,
+        btn: events.MouseButton,
+        down: bool,
+        click_count: u8,
+        x: f32,
+        y: f32,
+        mods: events.Modifiers,
+        serial: u32,
+    ) {
+        let ev = events.MouseButtonEvent.make(btn, x, y, click_count, mods, serial);
+        if down {
+            self.inject_event(.MouseDown(ev));
+        } else {
+            self.inject_event(.MouseUp(ev));
+        }
+    }
+
+    pub fn inject_scroll(self: *mut Self, dx: f32, dy: f32, x: f32, y: f32, mods: events.Modifiers) {
+        self.inject_event(.MouseWheel(events.MouseWheelEvent.make(dx, dy, x, y, mods, false)));
+    }
+
+    pub fn inject_scroll_continuous(self: *mut Self, dx: f32, dy: f32, x: f32, y: f32, mods: events.Modifiers) {
+        self.inject_event(.MouseWheel(events.MouseWheelEvent.make(dx, dy, x, y, mods, true)));
+    }
+
+    pub fn inject_key_ext(
+        self: *mut Self,
+        key: events.Key,
+        physical_key: events.Key,
+        down: bool,
+        repeat: bool,
+        mods: events.Modifiers,
+        caps_lock: bool,
+        serial: u32,
+    ) {
+        let ev = events.KeyEvent.make(key, physical_key, 0_u32, repeat, mods, serial, caps_lock);
+        if down {
+            self.inject_event(.KeyDown(ev));
+        } else {
+            self.inject_event(.KeyUp(ev));
+        }
+    }
+
+    pub fn inject_text_utf8(self: *mut Self, bytes: *[u8]) {
+        var pos: usize = 0_usize;
+        while pos < bytes.len {
+            let dec = str.decode_utf8_char(bytes, pos);
+            let step = if dec.len > 0_usize { dec.len } else { 1_usize };
+            if dec.valid && dec.cp != 0_u32 {
+                self.inject_event(.TextInput(dec.cp));
+            }
+            pos = pos +% step;
+        }
+    }
+
     pub fn inject_click(self: *mut Self, x: f32, y: f32) {
         let m = events.Modifiers.none();
-        self.inject_event(.MouseMove(events.MouseMoveEvent.{ x: x, y: y, mods: m }));
-        self.inject_event(.MouseDown(events.MouseButtonEvent.{ button: .Left, x: x, y: y, click_count: 1_u8, mods: m }));
-        self.inject_event(.MouseUp(events.MouseButtonEvent.{ button: .Left, x: x, y: y, click_count: 0_u8, mods: m }));
+        self.inject_mouse_move(x, y, m);
+        self.inject_mouse_button(.Left, true, 1_u8, x, y, m, 0_u32);
+        self.inject_mouse_button(.Left, false, 0_u8, x, y, m, 0_u32);
     }
 
     pub fn inject_key(self: *mut Self, key: events.Key, mods: events.Modifiers) {
-        self.inject_event(.KeyDown(events.KeyEvent.{ key: key, scancode: 0_u32, repeat: false, mods: mods }));
-        self.inject_event(.KeyUp(events.KeyEvent.{ key: key, scancode: 0_u32, repeat: false, mods: mods }));
+        self.inject_key_ext(key, key, true, false, mods, false, 0_u32);
+        self.inject_key_ext(key, key, false, false, mods, false, 0_u32);
     }
 
     pub fn inject_text(self: *mut Self, text: *str) {
@@ -245,11 +731,11 @@ impl PlatformWindow {
         while i < bs.len {
             let b = bs[i];
             let k = events.key_from_ascii(b);
-            self.inject_event(.KeyDown(events.KeyEvent.{ key: k, scancode: 0_u32, repeat: false, mods: events.Modifiers.none() }));
+            self.inject_key_ext(k, k, true, false, events.Modifiers.none(), false, 0_u32);
             if b >= 0x20_u8 && b <= 0x7E_u8 {
                 self.inject_event(.TextInput(b.widen.[u32]()));
             }
-            self.inject_event(.KeyUp(events.KeyEvent.{ key: k, scancode: 0_u32, repeat: false, mods: events.Modifiers.none() }));
+            self.inject_key_ext(k, k, false, false, events.Modifiers.none(), false, 0_u32);
             i = i +% 1_usize;
         }
     }
@@ -267,10 +753,44 @@ impl PlatformWindow {
     pub fn set_cursor(self: *mut Self, shape: events.CursorShape) {
         self.cursor = shape;
         match self.backend {
+            .Wayland => { self.wl.set_cursor(shape); }
             .Win32 => { self.w32.set_cursor(shape); }
             .MacOS => { self.mac.set_cursor(shape); }
             _ => {}
         }
+    }
+
+    pub fn set_cursor_locked(self: *mut Self, locked: bool) {
+        self.cursor_locked = locked;
+        self.mouse_delta_x = 0.0_f32;
+        self.mouse_delta_y = 0.0_f32;
+        match self.backend {
+            .Wayland => { self.wl.set_cursor_locked(locked); }
+            .X11 => { self.x11_win.set_cursor_locked(locked); }
+            .Win32 => { self.w32.set_cursor_locked(locked); }
+            .MacOS => { self.mac.set_cursor_locked(locked); }
+            _ => {}
+        }
+    }
+
+    pub fn set_fullscreen(self: *mut Self, fs: bool) {
+        self.is_fullscreen = fs;
+        match self.backend {
+            .Wayland => { self.wl.set_fullscreen(fs); }
+            _ => {}
+        }
+    }
+
+    pub fn drain_mouse_delta(self: *mut Self) -> events.MouseDeltaEvent {
+        let d = events.MouseDeltaEvent.{ dx: self.mouse_delta_x, dy: self.mouse_delta_y };
+        self.mouse_delta_x = 0.0_f32;
+        self.mouse_delta_y = 0.0_f32;
+        return d;
+    }
+
+    pub fn inject_mouse_delta(self: *mut Self, dx: f32, dy: f32) {
+        self.mouse_delta_x = self.mouse_delta_x + dx;
+        self.mouse_delta_y = self.mouse_delta_y + dy;
     }
 
     pub fn request_redraw(self: *mut Self) {
@@ -284,10 +804,23 @@ impl PlatformWindow {
     pub fn clipboard_set(self: *mut Self, text: *[u8]) -> bool {
         self.clipboard.set_bytes(text);
         match self.backend {
+            .Wayland => {
+                return self.wl.set_clipboard_multi(
+                    events.MIME_TEXT_PLAIN,
+                    "".as_bytes(),
+                    "".as_bytes(),
+                    "".as_bytes(),
+                    text,
+                    0_u32,
+                );
+            }
             .Win32 => { return self.w32.clipboard_set(text); }
             .MacOS => { return self.mac.clipboard_set(text); }
             .IOS => { return self.ios_win.clipboard_set(text); }
-            _ => { return true; }
+            _ => {
+                self.headless_clip_mask = if text.len > 0_usize { events.MIME_TEXT_PLAIN } else { 0_u16 };
+                return true;
+            }
         }
     }
 
@@ -306,6 +839,380 @@ impl PlatformWindow {
         }
         dst.set_bytes(self.clipboard.as_bytes());
         return dst.len > 0_usize;
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase 3 Track E3: Multi-MIME Clipboard, Primary Selection, Drag-and-Drop,
+    // IME v3, XDG Activation & Deterministic Headless QA Injection
+    // ------------------------------------------------------------------------
+
+    pub fn clipboard_set_multi(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        mimes_mask: u16,
+        rix_bin: *[u8],
+        gnome_uri: *[u8],
+        uri_list: *[u8],
+        plain_utf8: *[u8],
+        serial: u32,
+    ) -> bool {
+        _ = alloc;
+        if plain_utf8.len > 0_usize {
+            self.clipboard.set_bytes(plain_utf8);
+        }
+        match self.backend {
+            .Wayland => {
+                return self.wl.set_clipboard_multi(mimes_mask, rix_bin, gnome_uri, uri_list, plain_utf8, serial);
+            }
+            .Headless => {
+                self.headless_clip_mask = mimes_mask;
+                return mimes_mask != 0_u16;
+            }
+            .Win32 => {
+                if plain_utf8.len > 0_usize { return self.w32.clipboard_set(plain_utf8); }
+                return false;
+            }
+            .MacOS => {
+                if plain_utf8.len > 0_usize { return self.mac.clipboard_set(plain_utf8); }
+                return false;
+            }
+            .IOS => {
+                if plain_utf8.len > 0_usize { return self.ios_win.clipboard_set(plain_utf8); }
+                return false;
+            }
+            _ => {
+                self.headless_clip_mask = mimes_mask;
+                return mimes_mask != 0_u16;
+            }
+        }
+    }
+
+    pub fn clipboard_clear(self: *mut Self, is_primary: bool) {
+        if !is_primary {
+            self.clipboard.clear();
+        }
+        match self.backend {
+            .Wayland => { self.wl.clear_clipboard(is_primary); }
+            _ => {
+                if is_primary {
+                    self.headless_primary_mask = 0_u16;
+                } else {
+                    self.headless_clip_mask = 0_u16;
+                }
+            }
+        }
+    }
+
+    pub fn set_primary_selection(self: *mut Self, utf8_bytes: *[u8], serial: u32) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.set_primary_selection(utf8_bytes, serial); }
+            .Headless => {
+                self.headless_primary_mask = if utf8_bytes.len > 0_usize { events.MIME_TEXT_PLAIN } else { 0_u16 };
+                return true;
+            }
+            _ => { return false; }
+        }
+    }
+
+    pub fn request_primary_selection(self: *mut Self, req_id: u32) -> bool {
+        return self.clipboard_request_mime(events.MIME_TEXT_PLAIN, true, req_id);
+    }
+
+    pub fn clipboard_request_mime(self: *mut Self, mime_bit: u16, is_primary: bool, req_id: u32) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.request_clipboard_mime(mime_bit, is_primary, req_id); }
+            .Headless => {
+                let mask = if is_primary { self.headless_primary_mask } else { self.headless_clip_mask };
+                return (mask & mime_bit) != 0_u16;
+            }
+            _ => { return false; }
+        }
+    }
+
+    pub fn clipboard_offer_mask(self: *Self, is_primary: bool) -> u16 {
+        match self.backend {
+            .Wayland => { return self.wl.clipboard_offer_mask(is_primary); }
+            _ => {
+                if is_primary { return self.headless_primary_mask; }
+                return self.headless_clip_mask;
+            }
+        }
+    }
+
+    /// Borrow the last completed `ClipboardReadReady` transfer payload (`0` copies, up to `32 MiB`).
+    pub view fn received_transfer_bytes(self: *Self) -> *[u8] {
+        match self.backend {
+            .Wayland => { return self.wl.received_bytes(); }
+            _ => {
+                if self.headless_rx_fallback {
+                    return self.clipboard.as_bytes();
+                }
+                return self.headless_rx.as_slice();
+            }
+        }
+    }
+
+    pub fn clear_received_transfer(self: *mut Self) {
+        self.headless_rx.free();
+        self.headless_rx_fallback = false;
+        match self.backend {
+            .Wayland => { self.wl.clear_received_bytes(); }
+            _ => {}
+        }
+    }
+
+    pub fn take_received_data(self: *mut Self, alloc: *mut AllocCap) -> col.DynBuf[u8] ! OutOfMemory {
+        let src_len = self.received_transfer_bytes().len;
+        var out = try col.DynBuf.[u8].init(alloc, if src_len > 0_usize { src_len } else { 4_usize });
+        errdefer out.destroy(alloc);
+        if src_len > 0_usize {
+            try out.push_slice(alloc, self.received_transfer_bytes());
+        }
+        self.clear_received_transfer();
+        return out;
+    }
+
+    pub fn start_drag(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        actions_mask: u8,
+        mimes_mask: u16,
+        rix_bin: *[u8],
+        gnome_uri: *[u8],
+        uri_list: *[u8],
+        plain_utf8: *[u8],
+        icon_rgba: *[u8],
+        phys_w: u32,
+        phys_h: u32,
+        log_w: u32,
+        log_h: u32,
+        hot_x: i32,
+        hot_y: i32,
+        serial: u32,
+    ) -> bool {
+        _ = alloc;
+        match self.backend {
+            .Wayland => {
+                return self.wl.start_drag(
+                    actions_mask,
+                    mimes_mask,
+                    rix_bin,
+                    gnome_uri,
+                    uri_list,
+                    plain_utf8,
+                    icon_rgba,
+                    phys_w,
+                    phys_h,
+                    log_w,
+                    log_h,
+                    hot_x,
+                    hot_y,
+                    serial,
+                );
+            }
+            .Headless => {
+                return actions_mask != 0_u8 && mimes_mask != 0_u16;
+            }
+            _ => { return false; }
+        }
+    }
+
+    pub fn update_drag_icon(
+        self: *mut Self,
+        icon_rgba: *[u8],
+        phys_w: u32,
+        phys_h: u32,
+        log_w: u32,
+        log_h: u32,
+        hot_x: i32,
+        hot_y: i32,
+    ) -> bool {
+        match self.backend {
+            .Wayland => {
+                return self.wl.update_drag_icon(icon_rgba, phys_w, phys_h, log_w, log_h, hot_x, hot_y);
+            }
+            .Headless => {
+                if phys_w == 0_u32 || phys_h == 0_u32 || phys_w > 16384_u32 || phys_h > 16384_u32 {
+                    return false;
+                }
+                let stride_u64 = phys_w.widen.[u64]() * 4_u64;
+                let need_u64 = stride_u64 * phys_h.widen.[u64]();
+                if stride_u64 > 0x7FFFFFFF_u64 || need_u64 == 0_u64 || need_u64 > 33554432_u64 {
+                    return false;
+                }
+                return icon_rgba.len.widen.[u64]() >= need_u64;
+            }
+            _ => { return false; }
+        }
+    }
+
+    pub fn dnd_accept(self: *mut Self, serial: u32, mime_bit: u16) {
+        match self.backend {
+            .Wayland => { self.wl.dnd_accept(serial, mime_bit); }
+            _ => {}
+        }
+    }
+
+    pub fn dnd_set_actions(self: *mut Self, supported_mask: u8, preferred: events.DndAction) {
+        match self.backend {
+            .Wayland => { self.wl.dnd_set_actions(supported_mask, preferred); }
+            _ => {}
+        }
+    }
+
+    pub fn dnd_receive(self: *mut Self, mime_bit: u16, req_id: u32) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.dnd_receive(mime_bit, req_id); }
+            .Headless => { return (self.headless_dnd_mask & mime_bit) != 0_u16; }
+            _ => { return false; }
+        }
+    }
+
+    pub fn dnd_finish(self: *mut Self) {
+        match self.backend {
+            .Wayland => { self.wl.dnd_finish(); }
+            _ => { self.headless_dnd_mask = 0_u16; }
+        }
+    }
+
+    pub fn ime_set_active(self: *mut Self, enabled: bool) {
+        self.headless_ime_active = enabled;
+        match self.backend {
+            .Wayland => { self.wl.ime_set_active(enabled); }
+            _ => {}
+        }
+    }
+
+    pub fn ime_set_cursor_rect(self: *mut Self, x: i32, y: i32, w: i32, h: i32) {
+        match self.backend {
+            .Wayland => { self.wl.ime_set_cursor_rect(x, y, w, h); }
+            _ => {}
+        }
+    }
+
+    pub fn activate_with_token(self: *mut Self, token: *[u8]) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.activate_with_token(token); }
+            .Headless => { return token.len > 0_usize; }
+            _ => { return false; }
+        }
+    }
+
+    pub fn request_activation_token(self: *mut Self, serial: u32) -> bool {
+        match self.backend {
+            .Wayland => { return self.wl.request_activation_token(serial); }
+            .Headless => {
+                self.inject_event(.ActivationTokenReady(events.ActivationTokenReadyEvent.from_bytes("headless-token".as_bytes())));
+                return true;
+            }
+            _ => { return false; }
+        }
+    }
+
+    // --- Deterministic Headless QA Injection Helpers ---
+
+    pub fn inject_dnd_enter(self: *mut Self, x: f32, y: f32, serial: u32, actions_mask: u8, mime_mask: u16) {
+        self.inject_event(.DragOfferEnter(events.DragOfferEnterEvent.{
+            x: x,
+            y: y,
+            serial: serial,
+            actions_mask: actions_mask,
+            mime_mask: mime_mask,
+        }));
+    }
+
+    pub fn inject_dnd_motion(self: *mut Self, x: f32, y: f32) {
+        self.inject_event(.DragOfferMotion(events.DragOfferMotionEvent.{ x: x, y: y }));
+    }
+
+    pub fn inject_dnd_leave(self: *mut Self) {
+        self.inject_event(.DragOfferLeave);
+    }
+
+    pub fn inject_dnd_drop(self: *mut Self, x: f32, y: f32, chosen_action: events.DndAction) {
+        self.inject_event(.DragOfferDrop(events.DragOfferDropEvent.{
+            x: x,
+            y: y,
+            chosen_action: chosen_action,
+        }));
+    }
+
+    pub fn inject_clipboard_offer(self: *mut Self, is_primary: bool, mime_mask: u16) {
+        self.inject_event(.ClipboardOfferChanged(events.ClipboardOfferChangedEvent.{
+            is_primary: is_primary,
+            mime_mask: mime_mask,
+        }));
+    }
+
+    pub fn inject_clipboard_read_ready(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        req_id: u32,
+        is_primary: bool,
+        is_dnd: bool,
+        ok: bool,
+        mime_bit: u16,
+        bytes: *[u8],
+    ) {
+        _ = alloc;
+        var stored_len: usize = 0_usize;
+        self.headless_rx_fallback = false;
+        let eff_ok: bool = if ok && bytes.len > 0_usize {
+            comptime if @target_os() == .Linux {
+                if self.headless_rx.set_bytes(bytes, wayland.MAX_CLIPBOARD_BYTES) {
+                    stored_len = self.headless_rx.len;
+                    true
+                } else {
+                    self.headless_rx.free();
+                    false
+                }
+            } else {
+                self.clipboard.set_bytes(bytes);
+                self.headless_rx_fallback = true;
+                stored_len = self.clipboard.len;
+                true
+            }
+        } else {
+            self.headless_rx.free();
+            ok
+        };
+        self.inject_event(.ClipboardReadReady(events.ClipboardReadReadyEvent.{
+            request_id: req_id,
+            is_primary: is_primary,
+            is_dnd: is_dnd,
+            ok: eff_ok,
+            mime_bit: mime_bit,
+            byte_len: stored_len,
+        }));
+    }
+
+    pub fn inject_clipboard_cancelled(self: *mut Self, is_primary: bool) {
+        self.inject_event(.ClipboardSourceCancelled(events.ClipboardSourceCancelledEvent.{
+            is_primary: is_primary,
+        }));
+    }
+
+    pub fn inject_ime_preedit(self: *mut Self, text: *[u8], cursor_begin: i32, cursor_end: i32) {
+        self.inject_event(.ImePreedit(events.ImePreeditEvent.from_bytes(text, cursor_begin, cursor_end)));
+    }
+
+    pub fn inject_ime_commit(self: *mut Self, text: *[u8]) {
+        self.inject_event(.ImeCommit(events.ImeCommitEvent.from_bytes(text)));
+    }
+
+    /// Push `PlatformEvent.ForeignParentDestroyed(0_u32)` for deterministic Headless QA (T6).
+    pub fn qa_inject_foreign_parent_destroyed(self: *mut Self) {
+        self.headless_foreign_parent_attached = false;
+        self.inject_event(.ForeignParentDestroyed(0_u32));
+    }
+
+    /// Push `PlatformEvent.ExternalFdReady` for deterministic Headless QA.
+    pub fn qa_inject_external_fd_ready(self: *mut Self, fd: i32, tag: u64, ev_mask: u32) {
+        self.inject_event(.ExternalFdReady(events.ExternalFdEvent.{
+            fd: fd,
+            tag: tag,
+            events: ev_mask,
+        }));
     }
 
     /// Present a software RGBA8 framebuffer directly via the active OS window (wl_shm / GDI StretchDIBits / Android / nostd LFB).
@@ -327,6 +1234,19 @@ impl PlatformWindow {
     }
 
     pub fn close(self: *mut Self) {
+        self.headless_rx.free();
+        self.headless_rx_fallback = false;
+        self.headless_clip_mask = 0_u16;
+        self.headless_primary_mask = 0_u16;
+        self.headless_dnd_mask = 0_u16;
+        self.headless_ime_active = false;
+        self.headless_foreign_parent_attached = false;
+        self.headless_foreign_parent_modal = false;
+        var hfi: usize = 0_usize;
+        while hfi < MAX_HEADLESS_EXT_FDS {
+            self.headless_ext_fds[hfi] = empty_headless_ext_fd();
+            hfi = hfi +% 1_usize;
+        }
         match self.backend {
             .Wayland => { self.wl.close(); }
             .X11 => { self.x11_win.close(); }
@@ -337,6 +1257,11 @@ impl PlatformWindow {
             _ => {}
         }
         self.should_close = true;
+    }
+
+    pub fn destroy(self: *mut Self, alloc: *mut AllocCap) {
+        _ = alloc;
+        self.close();
     }
 }
 

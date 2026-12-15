@@ -1,0 +1,318 @@
+module eon_img.qoi;
+
+import core.col;
+
+// ============================================================================
+// Pure-Eon QOI (`qoif`) Lossless Image Decoder & Encoder (`src/qoi.eon`)
+// 0 `@hal`, 0 `raw`, 0 C deps, strict `DecodeLimits` enforcement.
+// ============================================================================
+
+pub error QoiError {
+    InvalidMagic,
+    Truncated,
+    CorruptData,
+    InvalidDimensions,
+    LimitExceeded,
+    OutOfMemory,
+}
+
+pub struct QoiHeader {
+    pub width: u32;
+    pub height: u32;
+    pub channels: u8;
+    pub colorspace: u8;
+}
+
+pub linear struct QoiDecoded {
+    pub width: u32;
+    pub height: u32;
+    pub has_alpha: bool;
+    pub rgba: col.DynBuf[u8];
+}
+
+impl QoiDecoded {
+    pub fn destroy(self: QoiDecoded, alloc: *mut AllocCap) {
+        let QoiDecoded.{ width: _, height: _, has_alpha: _, rgba } = self;
+        rgba.destroy(alloc);
+    }
+}
+
+@inline
+fn rd_be_u32(b: *[u8], off: usize) -> u32 @noalloc {
+    if b.len < 4_usize || off > b.len - 4_usize { return 0_u32; }
+    return (b[off].widen.[u32]() <<% 24_u32)
+        | (b[off + 1_usize].widen.[u32]() <<% 16_u32)
+        | (b[off + 2_usize].widen.[u32]() <<% 8_u32)
+        | b[off + 3_usize].widen.[u32]();
+}
+
+@inline
+fn qoi_hash(r: u8, g: u8, b: u8, a: u8) -> usize @noalloc {
+    let h = (r.widen.[u32]() *% 3_u32 +% g.widen.[u32]() *% 5_u32 +% b.widen.[u32]() *% 7_u32 +% a.widen.[u32]() *% 11_u32) & 63_u32;
+    return h.widen.[usize]();
+}
+
+/// Fast `@noalloc` QOI header probe.
+pub fn probe_qoi(bytes: *[u8]) -> QoiHeader ! QoiError @noalloc {
+    if bytes.len < 14_usize {
+        return .Truncated;
+    }
+    if bytes[0_usize] != b'q' || bytes[1_usize] != b'o' || bytes[2_usize] != b'i' || bytes[3_usize] != b'f' {
+        return .InvalidMagic;
+    }
+    let w = rd_be_u32(bytes, 4_usize);
+    let h = rd_be_u32(bytes, 8_usize);
+    let ch = bytes[12_usize];
+    let cs = bytes[13_usize];
+    if w == 0_u32 || h == 0_u32 {
+        return .InvalidDimensions;
+    }
+    if (ch != 3_u8 && ch != 4_u8) || cs > 1_u8 {
+        return .CorruptData;
+    }
+    return QoiHeader.{ width: w, height: h, channels: ch, colorspace: cs };
+}
+
+/// Decodes a QOI byte stream into straight RGBA8 with strict limits enforced before allocation.
+pub fn decode_qoi_rgba8(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    max_w: u32,
+    max_h: u32,
+    max_rgba_bytes: usize,
+) -> QoiDecoded ! QoiError {
+    let hdr = try probe_qoi(bytes);
+    if bytes.len < 22_usize {
+        return .Truncated;
+    }
+    let end_off = bytes.len - 8_usize;
+    if bytes[end_off] != 0_u8 || bytes[end_off + 1_usize] != 0_u8
+        || bytes[end_off + 2_usize] != 0_u8 || bytes[end_off + 3_usize] != 0_u8
+        || bytes[end_off + 4_usize] != 0_u8 || bytes[end_off + 5_usize] != 0_u8
+        || bytes[end_off + 6_usize] != 0_u8 || bytes[end_off + 7_usize] != 1_u8
+    {
+        return .Truncated;
+    }
+    if hdr.width == 0_u32 || hdr.height == 0_u32 {
+        return .InvalidDimensions;
+    }
+    if hdr.width > max_w || hdr.height > max_h || hdr.width > 16384_u32 || hdr.height > 16384_u32 {
+        return .LimitExceeded;
+    }
+    let cap_u64: u64 = if max_rgba_bytes.widen.[u64]() <= 0x3FFFFFFF_u64 {
+        max_rgba_bytes.widen.[u64]()
+    } else {
+        0x3FFFFFFF_u64
+    };
+    let px_u64 = hdr.width.widen.[u64]() * hdr.height.widen.[u64]();
+    if px_u64 == 0_u64 || px_u64 > (cap_u64 / 4_u64) {
+        return .LimitExceeded;
+    }
+    let rgba_u64 = px_u64 * 4_u64;
+    let rgba_bytes = rgba_u64.trunc.[usize]();
+
+    var rgba = col.DynBuf.[u8].init(alloc, rgba_bytes) catch { return .OutOfMemory; };
+    errdefer rgba.destroy(alloc);
+    var zi: usize = 0_usize;
+    while zi < rgba_bytes {
+        rgba.push(alloc, 0_u8) catch { return .OutOfMemory; };
+        zi = zi +% 1_usize;
+    }
+
+    var idx_r: [64]u8 = [0_u8; 64];
+    var idx_g: [64]u8 = [0_u8; 64];
+    var idx_b: [64]u8 = [0_u8; 64];
+    var idx_a: [64]u8 = [0_u8; 64];
+    var r: u8 = 0_u8;
+    var g: u8 = 0_u8;
+    var b: u8 = 0_u8;
+    var a: u8 = 255_u8;
+    var run: u32 = 0_u32;
+
+    let chunks_end = bytes.len - 8_usize;
+    var p: usize = 14_usize;
+    let out = rgba.as_mut_slice();
+    var px_off: usize = 0_usize;
+
+    while px_off < rgba_bytes {
+        if run > 0_u32 {
+            run = run - 1_u32;
+        } else if p < chunks_end {
+            let b1 = bytes[p];
+            p = p +% 1_usize;
+            if b1 == 0xFE_u8 {
+                if chunks_end - p < 3_usize { return .Truncated; }
+                r = bytes[p];
+                g = bytes[p + 1_usize];
+                b = bytes[p + 2_usize];
+                p = p +% 3_usize;
+            } else if b1 == 0xFF_u8 {
+                if chunks_end - p < 4_usize { return .Truncated; }
+                r = bytes[p];
+                g = bytes[p + 1_usize];
+                b = bytes[p + 2_usize];
+                a = bytes[p + 3_usize];
+                p = p +% 4_usize;
+            } else {
+                let tag = b1 & 0xC0_u8;
+                if tag == 0x00_u8 {
+                    let i = (b1 & 0x3F_u8).widen.[usize]();
+                    r = idx_r[i];
+                    g = idx_g[i];
+                    b = idx_b[i];
+                    a = idx_a[i];
+                } else if tag == 0x40_u8 {
+                    r = r +% (((b1 >> 4_u8) & 3_u8) -% 2_u8);
+                    g = g +% (((b1 >> 2_u8) & 3_u8) -% 2_u8);
+                    b = b +% ((b1 & 3_u8) -% 2_u8);
+                } else if tag == 0x80_u8 {
+                    if p >= chunks_end { return .Truncated; }
+                    let b2 = bytes[p];
+                    p = p +% 1_usize;
+                    let vg = (b1 & 0x3F_u8) -% 32_u8;
+                    r = r +% vg -% 8_u8 +% ((b2 >> 4_u8) & 0x0F_u8);
+                    g = g +% vg;
+                    b = b +% vg -% 8_u8 +% (b2 & 0x0F_u8);
+                } else {
+                    run = (b1 & 0x3F_u8).widen.[u32]();
+                }
+            }
+            let hi = qoi_hash(r, g, b, a) & 63_usize;
+            idx_r[hi] = r;
+            idx_g[hi] = g;
+            idx_b[hi] = b;
+            idx_a[hi] = a;
+        } else {
+            return .Truncated;
+        }
+        if out.len >= 4_usize && px_off <= out.len - 4_usize {
+            out[px_off] = r;
+            out[px_off + 1_usize] = g;
+            out[px_off + 2_usize] = b;
+            out[px_off + 3_usize] = a;
+        }
+        px_off = px_off +% 4_usize;
+    }
+
+    return QoiDecoded.{
+        width: hdr.width,
+        height: hdr.height,
+        has_alpha: hdr.channels == 4_u8,
+        rgba: rgba,
+    };
+}
+
+/// Encodes straight RGBA8 pixels into a lossless QOI stream.
+pub fn encode_qoi_rgba8(
+    alloc: *mut AllocCap,
+    rgba: *[u8],
+    w: u32,
+    h: u32,
+) -> col.DynBuf[u8] ! QoiError {
+    if w == 0_u32 || h == 0_u32 || w > 16384_u32 || h > 16384_u32 {
+        return .InvalidDimensions;
+    }
+    let px_u64 = w.widen.[u64]() * h.widen.[u64]();
+    if px_u64 == 0_u64 || px_u64 > (rgba.len.widen.[u64]() / 4_u64) || px_u64 > (0x3FFFFFFF_u64 / 4_u64) {
+        return .InvalidDimensions;
+    }
+    let need_u64 = px_u64 * 4_u64;
+    let total_bytes = need_u64.trunc.[usize]();
+
+    var out = col.DynBuf.[u8].init(alloc, total_bytes +% 64_usize) catch { return .OutOfMemory; };
+    errdefer out.destroy(alloc);
+
+    out.push_slice(alloc, "qoif".as_bytes()) catch { return .OutOfMemory; };
+    out.push(alloc, ((w >> 24_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((w >> 16_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((w >> 8_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, (w & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((h >> 24_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((h >> 16_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((h >> 8_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, (h & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, 4_u8) catch { return .OutOfMemory; };
+    out.push(alloc, 0_u8) catch { return .OutOfMemory; };
+
+    var idx_r: [64]u8 = [0_u8; 64];
+    var idx_g: [64]u8 = [0_u8; 64];
+    var idx_b: [64]u8 = [0_u8; 64];
+    var idx_a: [64]u8 = [0_u8; 64];
+    var pr: u8 = 0_u8;
+    var pg: u8 = 0_u8;
+    var pb: u8 = 0_u8;
+    var pa: u8 = 255_u8;
+    var run: u32 = 0_u32;
+
+    if total_bytes < 4_usize || rgba.len < total_bytes {
+        return .InvalidDimensions;
+    }
+    let last_px = total_bytes - 4_usize;
+    var p: usize = 0_usize;
+    while p <= last_px && rgba.len >= 4_usize && p <= rgba.len - 4_usize {
+        let r = rgba[p];
+        let g = rgba[p + 1_usize];
+        let b = rgba[p + 2_usize];
+        let a = rgba[p + 3_usize];
+
+        if r == pr && g == pg && b == pb && a == pa {
+            run = run +% 1_u32;
+            if run == 62_u32 || p == last_px {
+                out.push(alloc, (0xC0_u32 | (run -% 1_u32)).trunc.[u8]()) catch { return .OutOfMemory; };
+                run = 0_u32;
+            }
+        } else {
+            if run > 0_u32 {
+                out.push(alloc, (0xC0_u32 | (run - 1_u32)).trunc.[u8]()) catch { return .OutOfMemory; };
+                run = 0_u32;
+            }
+            let hi = qoi_hash(r, g, b, a) & 63_usize;
+            if idx_r[hi] == r && idx_g[hi] == g && idx_b[hi] == b && idx_a[hi] == a {
+                out.push(alloc, hi.trunc.[u8]()) catch { return .OutOfMemory; };
+            } else {
+                idx_r[hi] = r;
+                idx_g[hi] = g;
+                idx_b[hi] = b;
+                idx_a[hi] = a;
+
+                if a == pa {
+                    let vr = (r -% pr).bitcast.[i8]();
+                    let vg = (g -% pg).bitcast.[i8]();
+                    let vb = (b -% pb).bitcast.[i8]();
+                    let vgr = vr -% vg;
+                    let vgb = vb -% vg;
+                    if vr >= -2_i8 && vr <= 1_i8 && vg >= -2_i8 && vg <= 1_i8 && vb >= -2_i8 && vb <= 1_i8 {
+                        let byte = 0x40_u8
+                            | (((vr +% 2_i8).bitcast.[u8]()) <<% 4_u8)
+                            | (((vg +% 2_i8).bitcast.[u8]()) <<% 2_u8)
+                            | ((vb +% 2_i8).bitcast.[u8]());
+                        out.push(alloc, byte) catch { return .OutOfMemory; };
+                    } else if vgr >= -8_i8 && vgr <= 7_i8 && vg >= -32_i8 && vg <= 31_i8 && vgb >= -8_i8 && vgb <= 7_i8 {
+                        let b1 = 0x80_u8 | ((vg +% 32_i8).bitcast.[u8]());
+                        let b2 = (((vgr +% 8_i8).bitcast.[u8]()) <<% 4_u8) | ((vgb +% 8_i8).bitcast.[u8]());
+                        out.push(alloc, b1) catch { return .OutOfMemory; };
+                        out.push(alloc, b2) catch { return .OutOfMemory; };
+                    } else {
+                        out.push(alloc, 0xFE_u8) catch { return .OutOfMemory; };
+                        out.push(alloc, r) catch { return .OutOfMemory; };
+                        out.push(alloc, g) catch { return .OutOfMemory; };
+                        out.push(alloc, b) catch { return .OutOfMemory; };
+                    }
+                } else {
+                    out.push(alloc, 0xFF_u8) catch { return .OutOfMemory; };
+                    out.push(alloc, r) catch { return .OutOfMemory; };
+                    out.push(alloc, g) catch { return .OutOfMemory; };
+                    out.push(alloc, b) catch { return .OutOfMemory; };
+                    out.push(alloc, a) catch { return .OutOfMemory; };
+                }
+            }
+        }
+
+        pr = r; pg = g; pb = b; pa = a;
+        p = p +% 4_usize;
+    }
+
+    let end_marker: [8]u8 = [0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 1_u8];
+    out.push_slice(alloc, &end_marker) catch { return .OutOfMemory; };
+    return out;
+}

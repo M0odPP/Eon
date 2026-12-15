@@ -1,0 +1,1186 @@
+module eon_svg.parser;
+
+import core.col;
+import core.color;
+import core.math_vec;
+import eon_svg.path;
+
+// ============================================================================
+// Pure-Eon Zero-Copy Streaming XML/SVG Parser (`libs/eon_svg/src/parser.eon`)
+// 100% freestanding `core/`-only, 0 `@hal`/`raw`, 0 external entities!
+// Hard security limits: MAX_SVG_BYTES=16MiB, MAX_DEPTH=32, MAX_COMMANDS=16384.
+// ============================================================================
+
+pub error ParseErr {
+    InvalidXml,
+    InvalidPath,
+    InvalidNumber,
+    ComplexityLimitExceeded,
+    DepthLimitExceeded,
+    OutOfMemory,
+}
+
+pub struct ParsedViewBox {
+    pub min_x: f32;
+    pub min_y: f32;
+    pub width: f32;
+    pub height: f32;
+}
+
+const COLOR_NONE: u8 = 0_u8;
+const COLOR_LITERAL: u8 = 1_u8;
+const COLOR_CURRENT: u8 = 2_u8;
+const COLOR_SECONDARY: u8 = 3_u8;
+
+struct ColorVal {
+    kind: u8;
+    rgba: color.Rgba;
+    ok: bool;
+}
+
+struct GroupState {
+    fill: color.Rgba;
+    has_fill: bool;
+    fill_tint_mode: u8;
+    stroke: color.Rgba;
+    has_stroke: bool;
+    stroke_tint_mode: u8;
+    stroke_width: f32;
+    line_cap: u8;
+    line_join: u8;
+    fill_rule: u8;
+    miter_limit: f32;
+    opacity: f32;
+    fill_opacity: f32;
+    stroke_opacity: f32;
+    is_secondary: bool;
+    hidden: bool;
+    xform: path.Transform2D;
+}
+
+fn default_group_state() -> GroupState {
+    return GroupState.{
+        fill: color.Rgba.black(),
+        has_fill: true,
+        fill_tint_mode: path.TINT_LITERAL,
+        stroke: color.Rgba.transparent(),
+        has_stroke: false,
+        stroke_tint_mode: path.TINT_LITERAL,
+        stroke_width: 1.0_f32,
+        line_cap: path.LINE_CAP_BUTT,
+        line_join: path.LINE_JOIN_MITER,
+        fill_rule: path.FILL_RULE_NONZERO,
+        miter_limit: 4.0_f32,
+        opacity: 1.0_f32,
+        fill_opacity: 1.0_f32,
+        stroke_opacity: 1.0_f32,
+        is_secondary: false,
+        hidden: false,
+        xform: path.Transform2D.identity(),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Byte-Slice & ASCII Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+fn ascii_lower(b: u8) -> u8 @noalloc {
+    return if b >= b'A' && b <= b'Z' { b +% 32_u8 } else { b };
+}
+
+fn eq_bytes(a: *[u8], b: *[u8]) -> bool @noalloc {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn eq_ci(a: *[u8], b: *[u8]) -> bool @noalloc {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn starts_with_ci(a: *[u8], prefix: *[u8]) -> bool @noalloc {
+    if a.len < prefix.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < prefix.len {
+        if ascii_lower(a[i]) != ascii_lower(prefix[i]) {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn fnv1a_bytes(s: *[u8]) -> u64 @noalloc {
+    var h: u64 = 0xCBF29CE484222325_u64;
+    var i: usize = 0_usize;
+    while i < s.len {
+        h = (h ^ s[i].widen.[u64]()) *% 0x100000001B3_u64;
+        i = i +% 1_usize;
+    }
+    return h;
+}
+
+view fn slice_sub(s: *[u8], lo: usize, hi: usize) -> *[u8] @noalloc {
+    if lo >= hi || lo >= s.len {
+        return s.sub(0_usize, 0_usize) catch { return s; };
+    }
+    let end = if hi > s.len { s.len } else { hi };
+    return s.sub(lo, end) catch { return s; };
+}
+
+view fn trim_wsp(s: *[u8]) -> *[u8] @noalloc {
+    var lo: usize = 0_usize;
+    var hi = s.len;
+    while lo < hi && path.is_wsp(s[lo]) {
+        lo = lo +% 1_usize;
+    }
+    while hi > lo && path.is_wsp(s[hi - 1_usize]) {
+        hi = hi - 1_usize;
+    }
+    return slice_sub(s, lo, hi);
+}
+
+fn is_name_char(b: u8) -> bool @noalloc {
+    return (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'-' || b == b'_' || b == b':' || b == b'.';
+}
+
+fn hex_nibble(b: u8) -> i32 @noalloc {
+    if b >= b'0' && b <= b'9' { return (b - b'0').widen.[i32](); }
+    if b >= b'a' && b <= b'f' { return (b - b'a').widen.[i32]() +% 10_i32; }
+    if b >= b'A' && b <= b'F' { return (b - b'A').widen.[i32]() +% 10_i32; }
+    return -1_i32;
+}
+
+// ---------------------------------------------------------------------------
+// Number, Length, Color & Transform Attribute Parsers
+// ---------------------------------------------------------------------------
+
+struct ParsedLen {
+    val: f32;
+    ok: bool;
+}
+
+fn parse_length(input: *[u8]) -> ParsedLen @noalloc {
+    let s = trim_wsp(input);
+    if s.len == 0_usize {
+        return ParsedLen.{ val: 0.0_f32, ok: false };
+    }
+    var pos: usize = 0_usize;
+    let n = path.parse_number_at(s, &mut pos);
+    if !n.ok {
+        return ParsedLen.{ val: 0.0_f32, ok: false };
+    }
+    path.skip_wsp(s, &mut pos);
+    var res = n.val;
+    if pos < s.len {
+        let unit = slice_sub(s, pos, s.len);
+        if eq_ci(unit, "px".as_bytes()) || eq_ci(unit, "em".as_bytes()) || eq_ci(unit, "%".as_bytes()) {
+            res = n.val;
+        } else if eq_ci(unit, "pt".as_bytes()) {
+            res = n.val * 1.3333333_f32;
+        } else if eq_ci(unit, "pc".as_bytes()) {
+            res = n.val * 16.0_f32;
+        } else if eq_ci(unit, "in".as_bytes()) {
+            res = n.val * 96.0_f32;
+        } else if eq_ci(unit, "cm".as_bytes()) {
+            res = n.val * 37.795276_f32;
+        } else if eq_ci(unit, "mm".as_bytes()) {
+            res = n.val * 3.7795276_f32;
+        } else {
+            return ParsedLen.{ val: 0.0_f32, ok: false };
+        }
+    }
+    if !path.is_finite_f32(res) {
+        return ParsedLen.{ val: 0.0_f32, ok: false };
+    }
+    return ParsedLen.{ val: res, ok: true };
+}
+
+fn parse_opacity(input: *[u8]) -> ParsedLen {
+    let s = trim_wsp(input);
+    if s.len == 0_usize {
+        return ParsedLen.{ val: 0.0_f32, ok: false };
+    }
+    var pos: usize = 0_usize;
+    let n = path.parse_number_at(s, &mut pos);
+    if !n.ok {
+        return ParsedLen.{ val: 0.0_f32, ok: false };
+    }
+    path.skip_wsp(s, &mut pos);
+    var v = n.val;
+    if pos < s.len {
+        let unit = slice_sub(s, pos, s.len);
+        if eq_bytes(unit, "%".as_bytes()) {
+            v = v * 0.01_f32;
+        } else {
+            return ParsedLen.{ val: 0.0_f32, ok: false };
+        }
+    }
+    if !path.is_finite_f32(v) {
+        return ParsedLen.{ val: 0.0_f32, ok: false };
+    }
+    return ParsedLen.{ val: math_vec.clamp_f32(v, 0.0_f32, 1.0_f32), ok: true };
+}
+
+fn parse_rgb_channel(s: *[u8], pos: *mut usize) -> ParsedLen {
+    let n = path.parse_number_at(s, pos);
+    if !n.ok {
+        return ParsedLen.{ val: 0.0_f32, ok: false };
+    }
+    let i = pos.*;
+    if i < s.len && s[i] == b'%' {
+        pos.* = i +% 1_usize;
+        return ParsedLen.{ val: math_vec.clamp_f32(n.val * 0.01_f32, 0.0_f32, 1.0_f32), ok: true };
+    }
+    return ParsedLen.{ val: math_vec.clamp_f32(n.val / 255.0_f32, 0.0_f32, 1.0_f32), ok: true };
+}
+
+fn parse_named_color(s: *[u8]) -> ColorVal {
+    if eq_ci(s, "black".as_bytes())   { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x000000_u32), ok: true }; }
+    if eq_ci(s, "white".as_bytes())   { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xFFFFFF_u32), ok: true }; }
+    if eq_ci(s, "red".as_bytes())     { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xFF0000_u32), ok: true }; }
+    if eq_ci(s, "green".as_bytes())   { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x008000_u32), ok: true }; }
+    if eq_ci(s, "lime".as_bytes())    { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x00FF00_u32), ok: true }; }
+    if eq_ci(s, "blue".as_bytes())    { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x0000FF_u32), ok: true }; }
+    if eq_ci(s, "yellow".as_bytes())  { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xFFFF00_u32), ok: true }; }
+    if eq_ci(s, "cyan".as_bytes()) || eq_ci(s, "aqua".as_bytes()) {
+        return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x00FFFF_u32), ok: true };
+    }
+    if eq_ci(s, "magenta".as_bytes()) || eq_ci(s, "fuchsia".as_bytes()) {
+        return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xFF00FF_u32), ok: true };
+    }
+    if eq_ci(s, "gray".as_bytes()) || eq_ci(s, "grey".as_bytes()) {
+        return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x808080_u32), ok: true };
+    }
+    if eq_ci(s, "silver".as_bytes())  { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xC0C0C0_u32), ok: true }; }
+    if eq_ci(s, "orange".as_bytes())  { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xFFA500_u32), ok: true }; }
+    if eq_ci(s, "purple".as_bytes())  { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x800080_u32), ok: true }; }
+    if eq_ci(s, "pink".as_bytes())    { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xFFC0CB_u32), ok: true }; }
+    if eq_ci(s, "brown".as_bytes())   { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xA52A2A_u32), ok: true }; }
+    if eq_ci(s, "navy".as_bytes())    { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x000080_u32), ok: true }; }
+    if eq_ci(s, "teal".as_bytes())    { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x008080_u32), ok: true }; }
+    if eq_ci(s, "maroon".as_bytes())  { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x800000_u32), ok: true }; }
+    if eq_ci(s, "olive".as_bytes())   { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x808000_u32), ok: true }; }
+    if eq_ci(s, "indigo".as_bytes())  { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0x4B0082_u32), ok: true }; }
+    if eq_ci(s, "violet".as_bytes())  { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xEE82EE_u32), ok: true }; }
+    if eq_ci(s, "gold".as_bytes())    { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xFFD700_u32), ok: true }; }
+    if eq_ci(s, "coral".as_bytes())   { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xFF7F50_u32), ok: true }; }
+    if eq_ci(s, "crimson".as_bytes()) { return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.from_hex_rgb(0xDC143C_u32), ok: true }; }
+    return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: false };
+}
+
+fn parse_color(input: *[u8]) -> ColorVal {
+    let s = trim_wsp(input);
+    if s.len == 0_usize {
+        return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: false };
+    }
+    if eq_ci(s, "none".as_bytes()) {
+        return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: true };
+    }
+    if eq_ci(s, "transparent".as_bytes()) {
+        return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.transparent(), ok: true };
+    }
+    if eq_ci(s, "currentcolor".as_bytes()) {
+        return ColorVal.{ kind: COLOR_CURRENT, rgba: color.Rgba.white(), ok: true };
+    }
+    if eq_ci(s, "secondary".as_bytes()) {
+        return ColorVal.{ kind: COLOR_SECONDARY, rgba: color.Rgba.white(), ok: true };
+    }
+    if starts_with_ci(s, "url(".as_bytes()) {
+        return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: true };
+    }
+
+    // Hex colors: #RGB, #RGBA, #RRGGBB, #RRGGBBAA
+    if s[0_usize] == b'#' {
+        let hex_len = s.len - 1_usize;
+        if hex_len == 3_usize || hex_len == 4_usize {
+            let r = hex_nibble(s[1_usize]);
+            let g = hex_nibble(s[2_usize]);
+            let b = hex_nibble(s[3_usize]);
+            let a = if hex_len == 4_usize { hex_nibble(s[4_usize]) } else { 15_i32 };
+            if r < 0_i32 || g < 0_i32 || b < 0_i32 || a < 0_i32 {
+                return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: false };
+            }
+            let c = color.Rgba.from_u8(
+                (r *% 17_i32).trunc.[u8](),
+                (g *% 17_i32).trunc.[u8](),
+                (b *% 17_i32).trunc.[u8](),
+                (a *% 17_i32).trunc.[u8](),
+            );
+            return ColorVal.{ kind: COLOR_LITERAL, rgba: c, ok: true };
+        }
+        if hex_len == 6_usize || hex_len == 8_usize {
+            let r0 = hex_nibble(s[1_usize]); let r1 = hex_nibble(s[2_usize]);
+            let g0 = hex_nibble(s[3_usize]); let g1 = hex_nibble(s[4_usize]);
+            let b0 = hex_nibble(s[5_usize]); let b1 = hex_nibble(s[6_usize]);
+            var a0: i32 = 15_i32;
+            var a1: i32 = 15_i32;
+            if hex_len == 8_usize {
+                a0 = hex_nibble(s[7_usize]);
+                a1 = hex_nibble(s[8_usize]);
+            }
+            if r0 < 0_i32 || r1 < 0_i32 || g0 < 0_i32 || g1 < 0_i32
+                || b0 < 0_i32 || b1 < 0_i32 || a0 < 0_i32 || a1 < 0_i32 {
+                return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: false };
+            }
+            let c = color.Rgba.from_u8(
+                ((r0 <<% 4_i32) | r1).trunc.[u8](),
+                ((g0 <<% 4_i32) | g1).trunc.[u8](),
+                ((b0 <<% 4_i32) | b1).trunc.[u8](),
+                ((a0 <<% 4_i32) | a1).trunc.[u8](),
+            );
+            return ColorVal.{ kind: COLOR_LITERAL, rgba: c, ok: true };
+        }
+        return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: false };
+    }
+
+    // rgb(...) / rgba(...)
+    if starts_with_ci(s, "rgb(".as_bytes()) || starts_with_ci(s, "rgba(".as_bytes()) {
+        var pos: usize = if starts_with_ci(s, "rgba(".as_bytes()) { 5_usize } else { 4_usize };
+        let cr = parse_rgb_channel(s, &mut pos);
+        let cg = parse_rgb_channel(s, &mut pos);
+        let cb = parse_rgb_channel(s, &mut pos);
+        if !cr.ok || !cg.ok || !cb.ok {
+            return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: false };
+        }
+        var ca: f32 = 1.0_f32;
+        path.skip_wsp(s, &mut pos);
+        if pos < s.len && (s[pos] == b',' || s[pos] == b'/') {
+            pos = pos +% 1_usize;
+            let an = path.parse_number_at(s, &mut pos);
+            if !an.ok {
+                return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: false };
+            }
+            if pos < s.len && s[pos] == b'%' {
+                pos = pos +% 1_usize;
+                ca = math_vec.clamp_f32(an.val * 0.01_f32, 0.0_f32, 1.0_f32);
+            } else {
+                ca = math_vec.clamp_f32(an.val, 0.0_f32, 1.0_f32);
+            }
+        }
+        path.skip_wsp(s, &mut pos);
+        if pos >= s.len || s[pos] != b')' {
+            return ColorVal.{ kind: COLOR_NONE, rgba: color.Rgba.transparent(), ok: false };
+        }
+        return ColorVal.{ kind: COLOR_LITERAL, rgba: color.Rgba.new(cr.val, cg.val, cb.val, ca), ok: true };
+    }
+
+    return parse_named_color(s);
+}
+
+struct ParsedXform {
+    m: path.Transform2D;
+    ok: bool;
+}
+
+fn parse_transform(input: *[u8]) -> ParsedXform @noalloc {
+    var acc = path.Transform2D.identity();
+    var pos: usize = 0_usize;
+    while pos < input.len {
+        path.skip_wsp_comma(input, &mut pos);
+        if pos >= input.len {
+            break;
+        }
+        let name_start = pos;
+        while pos < input.len && ((input[pos] >= b'a' && input[pos] <= b'z') || (input[pos] >= b'A' && input[pos] <= b'Z')) {
+            pos = pos +% 1_usize;
+        }
+        let name = slice_sub(input, name_start, pos);
+        path.skip_wsp(input, &mut pos);
+        if name.len == 0_usize || pos >= input.len || input[pos] != b'(' {
+            return ParsedXform.{ m: acc, ok: false };
+        }
+        pos = pos +% 1_usize;
+
+        var args: [6]f32 = [0.0_f32; 6];
+        var argc: usize = 0_usize;
+        var closed_paren = false;
+        while pos < input.len {
+            path.skip_wsp(input, &mut pos);
+            if pos < input.len && input[pos] == b')' {
+                pos = pos +% 1_usize;
+                closed_paren = true;
+                break;
+            }
+            if argc >= 6_usize {
+                return ParsedXform.{ m: acc, ok: false };
+            }
+            let n = path.parse_number_at(input, &mut pos);
+            if !n.ok {
+                return ParsedXform.{ m: acc, ok: false };
+            }
+            args[argc] = n.val;
+            argc = argc +% 1_usize;
+        }
+        if !closed_paren {
+            return ParsedXform.{ m: acc, ok: false };
+        }
+
+        if eq_ci(name, "translate".as_bytes()) {
+            if argc < 1_usize || argc > 2_usize { return ParsedXform.{ m: acc, ok: false }; }
+            let ty = if argc == 2_usize { args[1_usize] } else { 0.0_f32 };
+            let t = path.Transform2D.translate(args[0_usize], ty);
+            acc = acc.mul(&t);
+        } else if eq_ci(name, "scale".as_bytes()) {
+            if argc < 1_usize || argc > 2_usize { return ParsedXform.{ m: acc, ok: false }; }
+            let sy = if argc == 2_usize { args[1_usize] } else { args[0_usize] };
+            let t = path.Transform2D.scale(args[0_usize], sy);
+            acc = acc.mul(&t);
+        } else if eq_ci(name, "rotate".as_bytes()) {
+            if argc == 1_usize {
+                let t = path.Transform2D.rotate_deg(args[0_usize]);
+                acc = acc.mul(&t);
+            } else if argc == 3_usize {
+                let cx = args[1_usize];
+                let cy = args[2_usize];
+                let t1 = path.Transform2D.translate(cx, cy);
+                let t2 = path.Transform2D.rotate_deg(args[0_usize]);
+                let t3 = path.Transform2D.translate(-cx, -cy);
+                acc = acc.mul(&t1);
+                acc = acc.mul(&t2);
+                acc = acc.mul(&t3);
+            } else {
+                return ParsedXform.{ m: acc, ok: false };
+            }
+        } else if eq_ci(name, "skewx".as_bytes()) {
+            if argc != 1_usize { return ParsedXform.{ m: acc, ok: false }; }
+            let t = path.Transform2D.skew_x_deg(args[0_usize]);
+            if !t.is_finite() { return ParsedXform.{ m: acc, ok: false }; }
+            acc = acc.mul(&t);
+        } else if eq_ci(name, "skewy".as_bytes()) {
+            if argc != 1_usize { return ParsedXform.{ m: acc, ok: false }; }
+            let t = path.Transform2D.skew_y_deg(args[0_usize]);
+            if !t.is_finite() { return ParsedXform.{ m: acc, ok: false }; }
+            acc = acc.mul(&t);
+        } else if eq_ci(name, "matrix".as_bytes()) {
+            if argc != 6_usize { return ParsedXform.{ m: acc, ok: false }; }
+            let t = path.Transform2D.{
+                a: args[0_usize], b: args[1_usize],
+                c: args[2_usize], d: args[3_usize],
+                e: args[4_usize], f: args[5_usize],
+            };
+            if !t.is_finite() { return ParsedXform.{ m: acc, ok: false }; }
+            acc = acc.mul(&t);
+        } else {
+            return ParsedXform.{ m: acc, ok: false };
+        }
+        if !acc.is_finite() {
+            return ParsedXform.{ m: acc, ok: false };
+        }
+    }
+    return ParsedXform.{ m: acc, ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Style Application (Shared Between XML Attributes & Inline `style="..."`)
+// ---------------------------------------------------------------------------
+
+fn apply_style_prop(st: *mut GroupState, elem_opacity: *mut f32, key: *[u8], val_raw: *[u8]) -> !ParseErr {
+    let val = trim_wsp(val_raw);
+    if eq_bytes(key, "fill".as_bytes()) {
+        let c = parse_color(val);
+        if c.ok {
+            if c.kind == COLOR_NONE {
+                st.has_fill = false;
+                st.fill = color.Rgba.transparent();
+                st.fill_tint_mode = path.TINT_LITERAL;
+            } else if c.kind == COLOR_CURRENT {
+                st.has_fill = true;
+                st.fill = color.Rgba.white();
+                st.fill_tint_mode = path.TINT_PRIMARY;
+            } else if c.kind == COLOR_SECONDARY {
+                st.has_fill = true;
+                st.fill = color.Rgba.white();
+                st.fill_tint_mode = path.TINT_SECONDARY;
+            } else {
+                st.has_fill = true;
+                st.fill = c.rgba;
+                st.fill_tint_mode = path.TINT_LITERAL;
+            }
+        }
+    } else if eq_bytes(key, "stroke".as_bytes()) {
+        let c = parse_color(val);
+        if c.ok {
+            if c.kind == COLOR_NONE {
+                st.has_stroke = false;
+                st.stroke = color.Rgba.transparent();
+                st.stroke_tint_mode = path.TINT_LITERAL;
+            } else if c.kind == COLOR_CURRENT {
+                st.has_stroke = true;
+                st.stroke = color.Rgba.white();
+                st.stroke_tint_mode = path.TINT_PRIMARY;
+            } else if c.kind == COLOR_SECONDARY {
+                st.has_stroke = true;
+                st.stroke = color.Rgba.white();
+                st.stroke_tint_mode = path.TINT_SECONDARY;
+            } else {
+                st.has_stroke = true;
+                st.stroke = c.rgba;
+                st.stroke_tint_mode = path.TINT_LITERAL;
+            }
+        }
+    } else if eq_bytes(key, "stroke-width".as_bytes()) {
+        let l = parse_length(val);
+        if !l.ok { return .InvalidNumber; }
+        st.stroke_width = math_vec.max_f32(0.0_f32, l.val);
+    } else if eq_bytes(key, "stroke-linecap".as_bytes()) {
+        if eq_ci(val, "round".as_bytes()) {
+            st.line_cap = path.LINE_CAP_ROUND;
+        } else if eq_ci(val, "square".as_bytes()) {
+            st.line_cap = path.LINE_CAP_SQUARE;
+        } else if eq_ci(val, "butt".as_bytes()) {
+            st.line_cap = path.LINE_CAP_BUTT;
+        }
+    } else if eq_bytes(key, "stroke-linejoin".as_bytes()) {
+        if eq_ci(val, "round".as_bytes()) {
+            st.line_join = path.LINE_JOIN_ROUND;
+        } else if eq_ci(val, "bevel".as_bytes()) {
+            st.line_join = path.LINE_JOIN_BEVEL;
+        } else if eq_ci(val, "miter".as_bytes()) {
+            st.line_join = path.LINE_JOIN_MITER;
+        }
+    } else if eq_bytes(key, "stroke-miterlimit".as_bytes()) {
+        let l = parse_length(val);
+        if !l.ok { return .InvalidNumber; }
+        st.miter_limit = math_vec.max_f32(1.0_f32, l.val);
+    } else if eq_bytes(key, "fill-rule".as_bytes()) {
+        if eq_ci(val, "evenodd".as_bytes()) {
+            st.fill_rule = path.FILL_RULE_EVENODD;
+        } else if eq_ci(val, "nonzero".as_bytes()) {
+            st.fill_rule = path.FILL_RULE_NONZERO;
+        }
+    } else if eq_bytes(key, "opacity".as_bytes()) {
+        let l = parse_opacity(val);
+        if !l.ok { return .InvalidNumber; }
+        elem_opacity.* = l.val;
+    } else if eq_bytes(key, "fill-opacity".as_bytes()) {
+        let l = parse_opacity(val);
+        if !l.ok { return .InvalidNumber; }
+        st.fill_opacity = l.val;
+    } else if eq_bytes(key, "stroke-opacity".as_bytes()) {
+        let l = parse_opacity(val);
+        if !l.ok { return .InvalidNumber; }
+        st.stroke_opacity = l.val;
+    } else if eq_bytes(key, "data-layer".as_bytes()) {
+        if eq_ci(val, "secondary".as_bytes()) {
+            st.is_secondary = true;
+        } else if eq_ci(val, "primary".as_bytes()) {
+            st.is_secondary = false;
+        }
+    } else if eq_bytes(key, "display".as_bytes()) {
+        if eq_ci(val, "none".as_bytes()) {
+            st.hidden = true;
+        }
+    } else if eq_bytes(key, "visibility".as_bytes()) {
+        if eq_ci(val, "hidden".as_bytes()) || eq_ci(val, "collapse".as_bytes()) {
+            st.hidden = true;
+        }
+    } else if eq_bytes(key, "transform".as_bytes()) {
+        let xf = parse_transform(val);
+        if !xf.ok { return .InvalidNumber; }
+        st.xform = st.xform.mul(&xf.m);
+        if !st.xform.is_finite() { return .InvalidNumber; }
+    }
+    return;
+}
+
+fn parse_inline_style(st: *mut GroupState, elem_opacity: *mut f32, css: *[u8]) -> !ParseErr {
+    var pos: usize = 0_usize;
+    while pos < css.len {
+        var semi = pos;
+        while semi < css.len && css[semi] != b';' {
+            semi = semi +% 1_usize;
+        }
+        let decl = slice_sub(css, pos, semi);
+        var colon: usize = 0_usize;
+        while colon < decl.len && decl[colon] != b':' {
+            colon = colon +% 1_usize;
+        }
+        if colon < decl.len {
+            let k = trim_wsp(slice_sub(decl, 0_usize, colon));
+            let v = trim_wsp(slice_sub(decl, colon +% 1_usize, decl.len));
+            if k.len > 0_usize && v.len > 0_usize {
+                try apply_style_prop(st, elem_opacity, k, v);
+            }
+        }
+        pos = if semi < css.len { semi +% 1_usize } else { css.len };
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Element Attribute Collection & Shape Emission
+// ---------------------------------------------------------------------------
+
+struct ElemAttrs {
+    has_d: bool;       d_lo: usize;     d_hi: usize;
+    has_pts: bool;     pts_lo: usize;   pts_hi: usize;
+    has_vb: bool;      vb_lo: usize;    vb_hi: usize;
+    has_style: bool;   style_lo: usize; style_hi: usize;
+    has_w_raw: bool;   w_lo: usize;     w_hi: usize;
+    has_h_raw: bool;   h_lo: usize;     h_hi: usize;
+    has_w: bool;       w: f32;
+    has_h: bool;       h: f32;
+    x: f32; y: f32;
+    rx: f32; ry: f32;  has_rx: bool; has_ry: bool;
+    cx: f32; cy: f32;  r: f32;
+    x1: f32; y1: f32;  x2: f32; y2: f32;
+}
+
+fn empty_attrs() -> ElemAttrs @noalloc {
+    return ElemAttrs.{
+        has_d: false, d_lo: 0_usize, d_hi: 0_usize,
+        has_pts: false, pts_lo: 0_usize, pts_hi: 0_usize,
+        has_vb: false, vb_lo: 0_usize, vb_hi: 0_usize,
+        has_style: false, style_lo: 0_usize, style_hi: 0_usize,
+        has_w_raw: false, w_lo: 0_usize, w_hi: 0_usize,
+        has_h_raw: false, h_lo: 0_usize, h_hi: 0_usize,
+        has_w: false, w: 0.0_f32,
+        has_h: false, h: 0.0_f32,
+        x: 0.0_f32, y: 0.0_f32,
+        rx: 0.0_f32, ry: 0.0_f32, has_rx: false, has_ry: false,
+        cx: 0.0_f32, cy: 0.0_f32, r: 0.0_f32,
+        x1: 0.0_f32, y1: 0.0_f32, x2: 0.0_f32, y2: 0.0_f32,
+    };
+}
+
+fn is_ignored_container(tag: *[u8]) -> bool @noalloc {
+    return eq_bytes(tag, "defs".as_bytes())
+        || eq_bytes(tag, "script".as_bytes())
+        || eq_bytes(tag, "style".as_bytes())
+        || eq_bytes(tag, "foreignObject".as_bytes())
+        || eq_bytes(tag, "title".as_bytes())
+        || eq_bytes(tag, "desc".as_bytes())
+        || eq_bytes(tag, "metadata".as_bytes())
+        || eq_bytes(tag, "clipPath".as_bytes())
+        || eq_bytes(tag, "mask".as_bytes())
+        || eq_bytes(tag, "filter".as_bytes())
+        || eq_bytes(tag, "linearGradient".as_bytes())
+        || eq_bytes(tag, "radialGradient".as_bytes());
+}
+
+fn rethrow_path_err(err: path.PathErr) -> !ParseErr @noalloc {
+    match err {
+        .InvalidPath => { return .InvalidPath; }
+        .InvalidNumber => { return .InvalidNumber; }
+        .ComplexityLimitExceeded => { return .ComplexityLimitExceeded; }
+        .OutOfMemory => { return .OutOfMemory; }
+    }
+}
+
+fn emit_shape(
+    alloc: *mut AllocCap,
+    shapes: *mut col.DynBuf[path.ShapeRec],
+    st: *GroupState,
+    cmd_start: usize,
+    cmd_end: usize,
+) -> !ParseErr {
+    if st.hidden || cmd_end <= cmd_start {
+        return;
+    }
+    if !st.has_fill && !st.has_stroke {
+        return;
+    }
+    if shapes.len() >= path.MAX_SHAPES {
+        return .ComplexityLimitExceeded;
+    }
+    let fill_mode = if st.is_secondary && st.has_fill {
+        path.TINT_SECONDARY
+    } else {
+        st.fill_tint_mode
+    };
+    let stroke_mode = if st.is_secondary && st.has_stroke {
+        path.TINT_SECONDARY
+    } else {
+        st.stroke_tint_mode
+    };
+    let rec = path.ShapeRec.{
+        fill: st.fill,
+        has_fill: st.has_fill,
+        stroke: st.stroke,
+        has_stroke: st.has_stroke,
+        stroke_width: st.stroke_width,
+        line_cap: st.line_cap,
+        line_join: st.line_join,
+        fill_rule: st.fill_rule,
+        opacity: st.opacity,
+        fill_opacity: st.fill_opacity,
+        stroke_opacity: st.stroke_opacity,
+        miter_limit: st.miter_limit,
+        fill_tint_mode: fill_mode,
+        stroke_tint_mode: stroke_mode,
+        xform: st.xform,
+        cmd_start: cmd_start.trunc.[u32](),
+        cmd_len: (cmd_end -% cmd_start).trunc.[u32](),
+    };
+    shapes.push(alloc, rec) catch {
+        return .OutOfMemory;
+    };
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Security Pre-Scan & Streaming XML Tokenizer
+// ---------------------------------------------------------------------------
+
+fn contains_entity_decl(xml: *[u8]) -> bool @noalloc {
+    // Reject `<!ENTITY` (case-insensitive) anywhere in the document to block XXE / Billion Laughs.
+    if xml.len < 8_usize {
+        return false;
+    }
+    let lim = xml.len - 8_usize;
+    var i: usize = 0_usize;
+    while i <= lim {
+        if xml[i] == b'<' && xml[i + 1_usize] == b'!' {
+            let sub = slice_sub(xml, i, i +% 8_usize);
+            if eq_ci(sub, "<!entity".as_bytes()) {
+                return true;
+            }
+        }
+        i = i +% 1_usize;
+    }
+    return false;
+}
+
+fn parse_viewbox_attr(s: *[u8]) -> ?ParsedViewBox @noalloc {
+    var pos: usize = 0_usize;
+    let a = path.parse_number_at(s, &mut pos);
+    let b = path.parse_number_at(s, &mut pos);
+    let c = path.parse_number_at(s, &mut pos);
+    let d = path.parse_number_at(s, &mut pos);
+    if !a.ok || !b.ok || !c.ok || !d.ok {
+        return null;
+    }
+    if !path.is_finite_f32(a.val) || !path.is_finite_f32(b.val)
+        || !path.is_finite_f32(c.val) || !path.is_finite_f32(d.val) {
+        return null;
+    }
+    if !(c.val > 0.0_f32) || !(d.val > 0.0_f32) {
+        return null;
+    }
+    return ParsedViewBox.{ min_x: a.val, min_y: b.val, width: c.val, height: d.val };
+}
+
+/// Parse complete SVG XML into flat SoA `shapes` and `cmds` buffers.
+pub fn parse_svg_xml(
+    alloc: *mut AllocCap,
+    xml: *[u8],
+    shapes: *mut col.DynBuf[path.ShapeRec],
+    cmds: *mut col.DynBuf[path.PathCmd],
+    total_cmds: *mut usize,
+) -> ParsedViewBox ! ParseErr {
+    if xml.len > path.MAX_SVG_BYTES {
+        return .ComplexityLimitExceeded;
+    }
+    if xml.len == 0_usize || contains_entity_decl(xml) {
+        return .InvalidXml;
+    }
+
+    var vb = ParsedViewBox.{ min_x: 0.0_f32, min_y: 0.0_f32, width: 24.0_f32, height: 24.0_f32 };
+    var saw_svg_root = false;
+
+    var state_stack: [33]GroupState = [default_group_state(); 33];
+    var tag_hashes: [33]u64 = [0_u64; 33];
+    var depth: usize = 0_usize;
+    var skip_depth: usize = 0_usize;
+
+    var pos: usize = 0_usize;
+    // Skip UTF-8 BOM if present
+    if xml.len >= 3_usize && xml[0_usize] == 0xEF_u8 && xml[1_usize] == 0xBB_u8 && xml[2_usize] == 0xBF_u8 {
+        pos = 3_usize;
+    }
+
+    while pos < xml.len {
+        // Advance to next '<'
+        while pos < xml.len && xml[pos] != b'<' {
+            pos = pos +% 1_usize;
+        }
+        if pos >= xml.len {
+            break;
+        }
+        // Must have at least one byte after '<'
+        if pos +% 1_usize >= xml.len {
+            return .InvalidXml;
+        }
+
+        let next_b = xml[pos +% 1_usize];
+
+        // Processing instruction `<?...?>`
+        if next_b == b'?' {
+            pos = pos +% 2_usize;
+            var found_end = false;
+            while pos +% 1_usize < xml.len {
+                if xml[pos] == b'?' && xml[pos +% 1_usize] == b'>' {
+                    pos = pos +% 2_usize;
+                    found_end = true;
+                    break;
+                }
+                pos = pos +% 1_usize;
+            }
+            if !found_end { return .InvalidXml; }
+            continue;
+        }
+
+        // Comment `<!--...-->`, CDATA `<![CDATA[...]]>`, or `<!DOCTYPE ...>`
+        if next_b == b'!' {
+            if pos +% 3_usize < xml.len && xml[pos +% 2_usize] == b'-' && xml[pos +% 3_usize] == b'-' {
+                pos = pos +% 4_usize;
+                var found_c = false;
+                while pos +% 2_usize < xml.len {
+                    if xml[pos] == b'-' && xml[pos +% 1_usize] == b'-' && xml[pos +% 2_usize] == b'>' {
+                        pos = pos +% 3_usize;
+                        found_c = true;
+                        break;
+                    }
+                    pos = pos +% 1_usize;
+                }
+                if !found_c { return .InvalidXml; }
+                continue;
+            }
+            if pos +% 8_usize < xml.len && eq_bytes(slice_sub(xml, pos, pos +% 9_usize), "<![CDATA[".as_bytes()) {
+                pos = pos +% 9_usize;
+                var found_cd = false;
+                while pos +% 2_usize < xml.len {
+                    if xml[pos] == b']' && xml[pos +% 1_usize] == b']' && xml[pos +% 2_usize] == b'>' {
+                        pos = pos +% 3_usize;
+                        found_cd = true;
+                        break;
+                    }
+                    pos = pos +% 1_usize;
+                }
+                if !found_cd { return .InvalidXml; }
+                continue;
+            }
+            // DOCTYPE (handle optional internal `[...]` subset safely)
+            pos = pos +% 2_usize;
+            var bracket_depth: u32 = 0_u32;
+            var found_dt = false;
+            while pos < xml.len {
+                if xml[pos] == b'[' {
+                    bracket_depth = bracket_depth +% 1_u32;
+                } else if xml[pos] == b']' && bracket_depth > 0_u32 {
+                    bracket_depth = bracket_depth -% 1_u32;
+                } else if xml[pos] == b'>' && bracket_depth == 0_u32 {
+                    pos = pos +% 1_usize;
+                    found_dt = true;
+                    break;
+                }
+                pos = pos +% 1_usize;
+            }
+            if !found_dt { return .InvalidXml; }
+            continue;
+        }
+
+        // Closing tag `</name>`
+        if next_b == b'/' {
+            pos = pos +% 2_usize;
+            path.skip_wsp(xml, &mut pos);
+            let t_start = pos;
+            while pos < xml.len && is_name_char(xml[pos]) {
+                pos = pos +% 1_usize;
+            }
+            let t_name = slice_sub(xml, t_start, pos);
+            path.skip_wsp(xml, &mut pos);
+            if t_name.len == 0_usize || pos >= xml.len || xml[pos] != b'>' {
+                return .InvalidXml;
+            }
+            pos = pos +% 1_usize;
+            if depth == 0_usize {
+                return .InvalidXml;
+            }
+            depth = depth - 1_usize;
+            if depth >= 33_usize || tag_hashes[depth] != fnv1a_bytes(t_name) {
+                return .InvalidXml;
+            }
+            if skip_depth > 0_usize && depth < skip_depth {
+                skip_depth = 0_usize;
+            }
+            continue;
+        }
+
+        // Opening or self-closing tag `<name attr="val" ...>`
+        pos = pos +% 1_usize;
+        let t_start = pos;
+        while pos < xml.len && is_name_char(xml[pos]) {
+            pos = pos +% 1_usize;
+        }
+        let tag_raw = slice_sub(xml, t_start, pos);
+        if tag_raw.len == 0_usize {
+            return .InvalidXml;
+        }
+        // Enforce strict nesting depth limit (MAX_DEPTH = 32)
+        if depth >= path.MAX_DEPTH.widen.[usize]() {
+            return .DepthLimitExceeded;
+        }
+
+        // Strip optional `svg:` namespace prefix for tag matching
+        var tag = tag_raw;
+        if tag_raw.len > 4_usize && eq_bytes(slice_sub(tag_raw, 0_usize, 4_usize), "svg:".as_bytes()) {
+            tag = slice_sub(tag_raw, 4_usize, tag_raw.len);
+        }
+
+        let is_root = depth == 0_usize;
+        if is_root {
+            if saw_svg_root || !eq_bytes(tag, "svg".as_bytes()) {
+                return .InvalidXml;
+            }
+            saw_svg_root = true;
+        }
+
+        var st = if depth == 0_usize { default_group_state() } else { state_stack[depth - 1_usize] };
+        let parent_opacity = st.opacity;
+        var elem_opacity: f32 = 1.0_f32;
+        var attrs = empty_attrs();
+        var self_closing = false;
+
+        let is_rect = !is_root && eq_bytes(tag, "rect".as_bytes());
+        let is_circle = !is_root && eq_bytes(tag, "circle".as_bytes());
+        let is_ellipse = !is_root && eq_bytes(tag, "ellipse".as_bytes());
+        let is_line = !is_root && eq_bytes(tag, "line".as_bytes());
+
+        // Parse attributes until `>` or `/>`
+        loop {
+            path.skip_wsp(xml, &mut pos);
+            if pos >= xml.len {
+                return .InvalidXml;
+            }
+            if xml[pos] == b'>' {
+                pos = pos +% 1_usize;
+                break;
+            }
+            if xml[pos] == b'/' {
+                if pos +% 1_usize >= xml.len || xml[pos +% 1_usize] != b'>' {
+                    return .InvalidXml;
+                }
+                self_closing = true;
+                pos = pos +% 2_usize;
+                break;
+            }
+            let a_start = pos;
+            while pos < xml.len && is_name_char(xml[pos]) {
+                pos = pos +% 1_usize;
+            }
+            let a_name = slice_sub(xml, a_start, pos);
+            if a_name.len == 0_usize {
+                return .InvalidXml;
+            }
+            path.skip_wsp(xml, &mut pos);
+            if pos >= xml.len || xml[pos] != b'=' {
+                return .InvalidXml;
+            }
+            pos = pos +% 1_usize;
+            path.skip_wsp(xml, &mut pos);
+            if pos >= xml.len || (xml[pos] != b'"' && xml[pos] != b'\'') {
+                return .InvalidXml;
+            }
+            let quote = xml[pos];
+            pos = pos +% 1_usize;
+            let v_start = pos;
+            while pos < xml.len && xml[pos] != quote {
+                pos = pos +% 1_usize;
+            }
+            if pos >= xml.len {
+                return .InvalidXml;
+            }
+            let v_end = pos;
+            pos = pos +% 1_usize;
+
+            if skip_depth == 0_usize {
+                let a_val = slice_sub(xml, v_start, v_end);
+                if eq_bytes(a_name, "style".as_bytes()) {
+                    // Defer CSS `style="..."` until after all presentation attributes
+                    attrs.has_style = true; attrs.style_lo = v_start; attrs.style_hi = v_end;
+                } else if eq_bytes(a_name, "d".as_bytes()) {
+                    attrs.has_d = true; attrs.d_lo = v_start; attrs.d_hi = v_end;
+                } else if eq_bytes(a_name, "points".as_bytes()) {
+                    attrs.has_pts = true; attrs.pts_lo = v_start; attrs.pts_hi = v_end;
+                } else if is_root && eq_bytes(a_name, "viewBox".as_bytes()) {
+                    attrs.has_vb = true; attrs.vb_lo = v_start; attrs.vb_hi = v_end;
+                } else if is_root && eq_bytes(a_name, "width".as_bytes()) {
+                    attrs.has_w_raw = true; attrs.w_lo = v_start; attrs.w_hi = v_end;
+                } else if is_root && eq_bytes(a_name, "height".as_bytes()) {
+                    attrs.has_h_raw = true; attrs.h_lo = v_start; attrs.h_hi = v_end;
+                } else if is_rect && eq_bytes(a_name, "x".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.x = l.val;
+                } else if is_rect && eq_bytes(a_name, "y".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.y = l.val;
+                } else if is_rect && eq_bytes(a_name, "width".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.w = l.val; attrs.has_w = true;
+                } else if is_rect && eq_bytes(a_name, "height".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.h = l.val; attrs.has_h = true;
+                } else if (is_rect || is_ellipse) && eq_bytes(a_name, "rx".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.rx = l.val; attrs.has_rx = true;
+                } else if (is_rect || is_ellipse) && eq_bytes(a_name, "ry".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.ry = l.val; attrs.has_ry = true;
+                } else if (is_circle || is_ellipse) && eq_bytes(a_name, "cx".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.cx = l.val;
+                } else if (is_circle || is_ellipse) && eq_bytes(a_name, "cy".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.cy = l.val;
+                } else if is_circle && eq_bytes(a_name, "r".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.r = l.val;
+                } else if is_line && eq_bytes(a_name, "x1".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.x1 = l.val;
+                } else if is_line && eq_bytes(a_name, "y1".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.y1 = l.val;
+                } else if is_line && eq_bytes(a_name, "x2".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.x2 = l.val;
+                } else if is_line && eq_bytes(a_name, "y2".as_bytes()) {
+                    let l = parse_length(a_val);
+                    if !l.ok { return .InvalidNumber; }
+                    attrs.y2 = l.val;
+                } else {
+                    try apply_style_prop(&mut st, &mut elem_opacity, a_name, a_val);
+                }
+            }
+        }
+
+        // Apply deferred CSS `style="..."` with higher specificity & compose opacity once
+        if skip_depth == 0_usize {
+            if attrs.has_style {
+                try parse_inline_style(&mut st, &mut elem_opacity, slice_sub(xml, attrs.style_lo, attrs.style_hi));
+            }
+            st.opacity = parent_opacity * elem_opacity;
+        }
+
+        // Process element semantics
+        if skip_depth == 0_usize {
+            if is_root {
+                if attrs.has_vb {
+                    let parsed_vb = parse_viewbox_attr(slice_sub(xml, attrs.vb_lo, attrs.vb_hi)) orelse {
+                        return .InvalidNumber;
+                    };
+                    vb = parsed_vb;
+                } else if attrs.has_w_raw && attrs.has_h_raw {
+                    let wl = parse_length(slice_sub(xml, attrs.w_lo, attrs.w_hi));
+                    let hl = parse_length(slice_sub(xml, attrs.h_lo, attrs.h_hi));
+                    if wl.ok && hl.ok && wl.val > 0.0_f32 && hl.val > 0.0_f32 {
+                        vb = ParsedViewBox.{ min_x: 0.0_f32, min_y: 0.0_f32, width: wl.val, height: hl.val };
+                    }
+                }
+            } else if eq_bytes(tag, "path".as_bytes()) {
+                if attrs.has_d && !st.hidden {
+                    let start_c = cmds.len();
+                    let d_slice = slice_sub(xml, attrs.d_lo, attrs.d_hi);
+                    path.parse_path_d(alloc, d_slice, cmds, total_cmds) catch |pe| {
+                        try rethrow_path_err(pe);
+                    };
+                    try emit_shape(alloc, shapes, &st, start_c, cmds.len());
+                }
+            } else if eq_bytes(tag, "rect".as_bytes()) {
+                if attrs.has_w && attrs.has_h && !st.hidden {
+                    let rx_v = if attrs.has_rx { attrs.rx } else if attrs.has_ry { attrs.ry } else { 0.0_f32 };
+                    let ry_v = if attrs.has_ry { attrs.ry } else if attrs.has_rx { attrs.rx } else { 0.0_f32 };
+                    let start_c = cmds.len();
+                    path.append_rect(alloc, cmds, total_cmds, attrs.x, attrs.y, attrs.w, attrs.h, rx_v, ry_v) catch |pe| {
+                        try rethrow_path_err(pe);
+                    };
+                    try emit_shape(alloc, shapes, &st, start_c, cmds.len());
+                }
+            } else if eq_bytes(tag, "circle".as_bytes()) {
+                if attrs.r > 0.0_f32 && !st.hidden {
+                    let start_c = cmds.len();
+                    path.append_ellipse(alloc, cmds, total_cmds, attrs.cx, attrs.cy, attrs.r, attrs.r) catch |pe| {
+                        try rethrow_path_err(pe);
+                    };
+                    try emit_shape(alloc, shapes, &st, start_c, cmds.len());
+                }
+            } else if eq_bytes(tag, "ellipse".as_bytes()) {
+                if attrs.has_rx && attrs.has_ry && attrs.rx > 0.0_f32 && attrs.ry > 0.0_f32 && !st.hidden {
+                    let start_c = cmds.len();
+                    path.append_ellipse(alloc, cmds, total_cmds, attrs.cx, attrs.cy, attrs.rx, attrs.ry) catch |pe| {
+                        try rethrow_path_err(pe);
+                    };
+                    try emit_shape(alloc, shapes, &st, start_c, cmds.len());
+                }
+            } else if eq_bytes(tag, "line".as_bytes()) {
+                if !st.hidden {
+                    let start_c = cmds.len();
+                    path.append_line(alloc, cmds, total_cmds, attrs.x1, attrs.y1, attrs.x2, attrs.y2) catch |pe| {
+                        try rethrow_path_err(pe);
+                    };
+                    try emit_shape(alloc, shapes, &st, start_c, cmds.len());
+                }
+            } else if eq_bytes(tag, "polyline".as_bytes()) {
+                if attrs.has_pts && !st.hidden {
+                    let start_c = cmds.len();
+                    let pts_slice = slice_sub(xml, attrs.pts_lo, attrs.pts_hi);
+                    path.append_points(alloc, cmds, total_cmds, pts_slice, false) catch |pe| {
+                        try rethrow_path_err(pe);
+                    };
+                    try emit_shape(alloc, shapes, &st, start_c, cmds.len());
+                }
+            } else if eq_bytes(tag, "polygon".as_bytes()) {
+                if attrs.has_pts && !st.hidden {
+                    let start_c = cmds.len();
+                    let pts_slice = slice_sub(xml, attrs.pts_lo, attrs.pts_hi);
+                    path.append_points(alloc, cmds, total_cmds, pts_slice, true) catch |pe| {
+                        try rethrow_path_err(pe);
+                    };
+                    try emit_shape(alloc, shapes, &st, start_c, cmds.len());
+                }
+            }
+        }
+
+        if !self_closing {
+            state_stack[depth] = st;
+            tag_hashes[depth] = fnv1a_bytes(tag_raw);
+            depth = depth +% 1_usize;
+            if skip_depth == 0_usize && is_ignored_container(tag) {
+                skip_depth = depth;
+            }
+        }
+    }
+
+    if !saw_svg_root || depth != 0_usize {
+        return .InvalidXml;
+    }
+    return vb;
+}

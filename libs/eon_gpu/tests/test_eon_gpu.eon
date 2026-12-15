@@ -1,0 +1,632 @@
+module eon_gpu_tests.main;
+
+import core.color;
+import core.math;
+import core.math_vec;
+import std.rt;
+import eon_win.events;
+import eon_win.lib as win_lib;
+import eon_gpu.atlas;
+import eon_gpu.scene;
+import eon_gpu.backends.soft;
+import eon_gpu.backends.vulkan as vk_backend;
+import eon_gpu.lib as gpu_lib;
+
+fn fail(msg: *str) -> i32 {
+    rt.eprint_str("FAIL [eon_gpu]: ");
+    rt.eprint_str(msg);
+    rt.eprint_nl();
+    return 1_i32;
+}
+
+@inline
+fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    return math.abs_f32(a - b) <= eps;
+}
+
+@inline
+fn px_eq(buf: *[u8], w: u32, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8, tol: i32) -> bool {
+    let off = (y.widen.[usize]() *% w.widen.[usize]() +% x.widen.[usize]()) *% 4_usize;
+    if buf.len < 4_usize || off > buf.len - 4_usize {
+        return false;
+    }
+    let dr = buf[off].widen.[i32]() - r.widen.[i32]();
+    let dg = buf[off + 1_usize].widen.[i32]() - g.widen.[i32]();
+    let db = buf[off + 2_usize].widen.[i32]() - b.widen.[i32]();
+    let da = buf[off + 3_usize].widen.[i32]() - a.widen.[i32]();
+    let adr = if dr < 0_i32 { -dr } else { dr };
+    let adg = if dg < 0_i32 { -dg } else { dg };
+    let adb = if db < 0_i32 { -db } else { db };
+    let ada = if da < 0_i32 { -da } else { da };
+    return adr <= tol && adg <= tol && adb <= tol && ada <= tol;
+}
+
+fn fill_solid_rgba(dst: *mut [u8], r: u8, g: u8, b: u8, a: u8) {
+    if dst.len < 4_usize { return; }
+    let lim = dst.len - 4_usize;
+    var i: usize = 0_usize;
+    while i <= lim {
+        dst[i] = r;
+        dst[i + 1_usize] = g;
+        dst[i + 2_usize] = b;
+        dst[i + 3_usize] = a;
+        i = i +% 4_usize;
+    }
+}
+
+/// Build a 4x4 quadrant-colored RGBA8 test texture:
+/// TL (0..1, 0..1) = RED   (240,  20,  20, 255)
+/// TR (2..3, 0..1) = GREEN ( 20, 240,  20, 255)
+/// BL (0..1, 2..3) = BLUE  ( 20,  20, 240, 255)
+/// BR (2..3, 2..3) = YEL   (240, 240,  20, 255)
+fn fill_quadrant_4x4(dst: *mut [u8]) {
+    if dst.len < 64_usize { return; }
+    var y: usize = 0_usize;
+    while y < 4_usize {
+        var x: usize = 0_usize;
+        while x < 4_usize {
+            let off = (y *% 4_usize +% x) *% 4_usize;
+            if off <= dst.len - 4_usize {
+                if y < 2_usize && x < 2_usize {
+                    dst[off] = 240_u8; dst[off + 1_usize] = 20_u8; dst[off + 2_usize] = 20_u8; dst[off + 3_usize] = 255_u8;
+                } else if y < 2_usize && x >= 2_usize {
+                    dst[off] = 20_u8; dst[off + 1_usize] = 240_u8; dst[off + 2_usize] = 20_u8; dst[off + 3_usize] = 255_u8;
+                } else if y >= 2_usize && x < 2_usize {
+                    dst[off] = 20_u8; dst[off + 1_usize] = 20_u8; dst[off + 2_usize] = 240_u8; dst[off + 3_usize] = 255_u8;
+                } else {
+                    dst[off] = 240_u8; dst[off + 1_usize] = 240_u8; dst[off + 2_usize] = 20_u8; dst[off + 3_usize] = 255_u8;
+                }
+            }
+            x = x +% 1_usize;
+        }
+        y = y +% 1_usize;
+    }
+}
+
+// ============================================================================
+// 1. Slot Mapping & PolySprite Rotation Flag Constants
+// ============================================================================
+
+fn test_slot_mapping_and_flags() -> bool {
+    comptime if atlas.MAX_POLY_ATLAS_PAGES != 4_usize { return false; }
+    comptime if atlas.FULLRES_ATLAS_BASE != 16_u32 { return false; }
+    comptime if atlas.MAX_FULLRES_SLOTS != 8_usize { return false; }
+    comptime if atlas.TOTAL_POLY_SLOTS != 12_usize { return false; }
+
+    var p: u32 = 0_u32;
+    while p < 4_u32 {
+        let s = atlas.atlas_id_to_slot(p);
+        if s != p.widen.[usize]() { return false; }
+        if atlas.slot_to_atlas_id(s) != p { return false; }
+        p = p +% 1_u32;
+    }
+    var f: u32 = 0_u32;
+    while f < 8_u32 {
+        let aid = 16_u32 +% f;
+        let s = atlas.atlas_id_to_slot(aid);
+        if s != 4_usize +% f.widen.[usize]() { return false; }
+        if atlas.slot_to_atlas_id(s) != aid { return false; }
+        f = f +% 1_u32;
+    }
+    // Out-of-range atlas_id safely clamps to slot 0
+    if atlas.atlas_id_to_slot(4_u32) != 0_usize { return false; }
+    if atlas.atlas_id_to_slot(15_u32) != 0_usize { return false; }
+    if atlas.atlas_id_to_slot(24_u32) != 0_usize { return false; }
+    if atlas.atlas_id_to_slot(999_u32) != 0_usize { return false; }
+
+    // Rotation flags & helpers
+    comptime if scene.POLY_FLAG_NEAREST != 1_u32 { return false; }
+    comptime if scene.POLY_FLAG_INVERT_RGB != 2_u32 { return false; }
+    comptime if scene.POLY_FLAG_ROT90 != 4_u32 { return false; }
+    comptime if scene.POLY_FLAG_ROT180 != 8_u32 { return false; }
+    comptime if scene.POLY_FLAG_ROT270 != 12_u32 { return false; }
+    comptime if scene.POLY_FLAG_ROT_MASK != 12_u32 { return false; }
+    comptime if scene.QUAD_FLAG_DASHED_BORDER != 4_u32 { return false; }
+
+    if scene.poly_rot_quarter_turns(0_u32) != 0_u32 { return false; }
+    if scene.poly_rot_quarter_turns(scene.POLY_FLAG_ROT90 | scene.POLY_FLAG_NEAREST) != 1_u32 { return false; }
+    if scene.poly_rot_quarter_turns(scene.POLY_FLAG_ROT180 | scene.POLY_FLAG_INVERT_RGB) != 2_u32 { return false; }
+    if scene.poly_rot_quarter_turns(scene.POLY_FLAG_ROT270 | scene.POLY_FLAG_NEAREST | scene.POLY_FLAG_INVERT_RGB) != 3_u32 { return false; }
+    if scene.poly_flags_from_rot(1_u32) != scene.POLY_FLAG_ROT90 { return false; }
+    if scene.poly_flags_from_rot(2_u32) != scene.POLY_FLAG_ROT180 { return false; }
+    if scene.poly_flags_from_rot(3_u32) != scene.POLY_FLAG_ROT270 { return false; }
+    return true;
+}
+
+// ============================================================================
+// 2. PolyAtlasPool: Lazy Init, Gutter Extrusion, Half-Texel UVs, Dirty Coalescing
+// ============================================================================
+
+fn test_pool_lazy_gutter_and_dirty(alloc: *mut AllocCap) -> bool {
+    var ap = atlas.PolyAtlasPool.init(alloc) catch { return false; };
+    defer ap.destroy(alloc);
+
+    // Zero pixel bytes allocated at startup
+    if ap.total_used_bytes() != 0_usize { return false; }
+    let (w0, h0) = ap.slot_dims(0_usize);
+    if w0 != 0_u32 || h0 != 0_u32 { return false; }
+    if ap.slot_generation(0_usize) != 0_u64 { return false; }
+    if !ap.slot_dirty(0_usize).is_empty() { return false; }
+
+    // Upload a 4x4 quadrant tile -> lazily allocates page 0 (512x512), pages 1..3 remain 0x0
+    var tile4: [64]u8 = [0_u8; 64];
+    fill_quadrant_4x4(&mut tile4);
+    let h1 = ap.alloc_and_upload_tile(alloc, 4_u32, 4_u32, &tile4) catch { return false; };
+    if !h1.is_valid() || !ap.is_handle_valid(&h1) { return false; }
+    if h1.atlas_id != 0_u32 || h1.w != 4_u32 || h1.h != 4_u32 { return false; }
+
+    let (pw0, ph0) = ap.slot_dims(0_usize);
+    let (pw1, ph1) = ap.slot_dims(1_usize);
+    if pw0 != 512_u32 || ph0 != 512_u32 { return false; }
+    if pw1 != 0_u32 || ph1 != 0_u32 { return false; }
+    if ap.total_used_bytes() != 512_usize *% 512_usize *% 4_usize { return false; }
+
+    // Verify half-texel inset UV clamping: (x + 0.5)/aw .. (x + w - 0.5)/aw
+    let inv_w = 1.0_f32 / 512.0_f32;
+    if !approx_f32(h1.uv_bounds[0_usize], (h1.x.to_float.[f32]() + 0.5_f32) * inv_w, 1.0e-6_f32) { return false; }
+    if !approx_f32(h1.uv_bounds[1_usize], (h1.y.to_float.[f32]() + 0.5_f32) * inv_w, 1.0e-6_f32) { return false; }
+    if !approx_f32(h1.uv_bounds[2_usize], ((h1.x +% 4_u32).to_float.[f32]() - 0.5_f32) * inv_w, 1.0e-6_f32) { return false; }
+    if !approx_f32(h1.uv_bounds[3_usize], ((h1.y +% 4_u32).to_float.[f32]() - 0.5_f32) * inv_w, 1.0e-6_f32) { return false; }
+
+    // Verify 1px edge-extruded gutter pixels (all 4 corners + 4 edges)
+    if h1.x < 1_u32 || h1.y < 1_u32 { return false; }
+    let p0_px = ap.slot_pixels(0_usize);
+    if !px_eq(p0_px, 512_u32, h1.x - 1_u32, h1.y - 1_u32, 240_u8, 20_u8, 20_u8, 255_u8, 0_i32) { return false; }
+    if !px_eq(p0_px, 512_u32, h1.x +% 4_u32, h1.y - 1_u32, 20_u8, 240_u8, 20_u8, 255_u8, 0_i32) { return false; }
+    if !px_eq(p0_px, 512_u32, h1.x - 1_u32, h1.y +% 4_u32, 20_u8, 20_u8, 240_u8, 255_u8, 0_i32) { return false; }
+    if !px_eq(p0_px, 512_u32, h1.x +% 4_u32, h1.y +% 4_u32, 240_u8, 240_u8, 20_u8, 255_u8, 0_i32) { return false; }
+    if !px_eq(p0_px, 512_u32, h1.x +% 2_u32, h1.y - 1_u32, 20_u8, 240_u8, 20_u8, 255_u8, 0_i32) { return false; }
+    if !px_eq(p0_px, 512_u32, h1.x +% 1_u32, h1.y +% 4_u32, 20_u8, 20_u8, 240_u8, 255_u8, 0_i32) { return false; }
+    if !px_eq(p0_px, 512_u32, h1.x - 1_u32, h1.y +% 2_u32, 20_u8, 20_u8, 240_u8, 255_u8, 0_i32) { return false; }
+    if !px_eq(p0_px, 512_u32, h1.x +% 4_u32, h1.y +% 2_u32, 240_u8, 240_u8, 20_u8, 255_u8, 0_i32) { return false; }
+
+    // Clear dirty and verify incremental coalesced dirty rect across two subsequent uploads
+    ap.clear_all_dirty();
+    if !ap.slot_dirty(0_usize).is_empty() { return false; }
+
+    let gen_before = ap.slot_generation(0_usize);
+    var tile8: [256]u8 = [0_u8; 256];
+    fill_solid_rgba(&mut tile8, 100_u8, 150_u8, 200_u8, 255_u8);
+    let h2 = ap.alloc_and_upload_tile(alloc, 8_u32, 8_u32, &tile8) catch { return false; };
+    let h3 = ap.alloc_and_upload_tile(alloc, 8_u32, 8_u32, &tile8) catch { return false; };
+    if h2.atlas_id != 0_u32 || h3.atlas_id != 0_u32 || h2.x < 1_u32 || h2.y < 1_u32 { return false; }
+    if ap.slot_generation(0_usize) != gen_before +% 2_u64 { return false; }
+
+    let dr = ap.slot_dirty(0_usize);
+    if dr.is_empty() { return false; }
+    // Coalesced bounding box covers both tiles + 1px gutters on all sides
+    if dr.x > h2.x - 1_u32 || dr.y > h2.y - 1_u32 { return false; }
+    if dr.x +% dr.w < h3.x +% h3.w +% 1_u32 { return false; }
+    if dr.y +% dr.h < h3.y +% h3.h +% 1_u32 { return false; }
+    // Strictly sub-rect (much smaller than 512x512!)
+    if dr.w >= 64_u32 || dr.h >= 32_u32 { return false; }
+
+    let view0 = ap.slot_view(0_usize);
+    if !view0.is_valid() || view0.atlas_id != 0_u32 || view0.width != 512_u32 || view0.dirty_w != dr.w {
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// 3. PolyAtlasPool: Multi-Page Spillover (Pages 0..3), Exhaustion & reset_page
+// ============================================================================
+
+fn test_pool_multipage_spillover_and_reset(alloc: *mut AllocCap) -> bool {
+    var ap = atlas.PolyAtlasPool.init_with_page0(alloc, 32_u32, 32_u32) catch { return false; };
+    defer ap.destroy(alloc);
+
+    if ap.total_used_bytes() != 32_usize *% 32_usize *% 4_usize { return false; }
+    let (w1_init, _) = ap.slot_dims(1_usize);
+    if w1_init != 0_u32 { return false; }
+
+    // Each 14x14 tile + 1px gutter each side = 16x16 -> exactly 4 tiles per 32x32 page -> 16 tiles across 4 pages
+    var tile14: [784]u8 = [0_u8; 784];
+    fill_solid_rgba(&mut tile14, 42_u8, 180_u8, 99_u8, 255_u8);
+
+    var first_p0 = atlas.PoolTileHandle.empty();
+    var first_p1 = atlas.PoolTileHandle.empty();
+    var idx: usize = 0_usize;
+    while idx < 16_usize {
+        let h = ap.alloc_and_upload_tile(alloc, 14_u32, 14_u32, &tile14) catch { return false; };
+        let expect_page = (idx / 4_usize).trunc.[u32]();
+        if h.atlas_id != expect_page { return false; }
+        if !ap.is_handle_valid(&h) { return false; }
+        if idx == 0_usize { first_p0 = h; }
+        else if idx == 4_usize { first_p1 = h; }
+        idx = idx +% 1_usize;
+    }
+
+    if ap.total_used_bytes() != 4_usize *% 32_usize *% 32_usize *% 4_usize { return false; }
+
+    // 17th tile MUST fail cleanly with OutOfMemory (all 4 pages full)
+    var overflow_failed = false;
+    let ov_h = ap.alloc_and_upload_tile(alloc, 14_u32, 14_u32, &tile14) catch {
+        overflow_failed = true;
+        atlas.PoolTileHandle.empty()
+    };
+    if !overflow_failed || ov_h.is_valid() { return false; }
+
+    // Bulk eviction via reset_page(0): invalidates page 0 handles while keeping page 1 live!
+    let p0_gen_before = ap.page_gen(0_usize);
+    let p0_upload_gen_before = ap.slot_generation(0_usize);
+    ap.reset_page(0_usize);
+    if ap.page_gen(0_usize) == p0_gen_before { return false; }
+    if ap.slot_generation(0_usize) == p0_upload_gen_before { return false; }
+    if ap.is_handle_valid(&first_p0) { return false; }
+    if !ap.is_handle_valid(&first_p1) { return false; }
+
+    // Next allocation succeeds immediately on recycled page 0 with bumped generation
+    let reused = ap.alloc_and_upload_tile(alloc, 14_u32, 14_u32, &tile14) catch { return false; };
+    if reused.atlas_id != 0_u32 || reused.gen == first_p0.gen || !ap.is_handle_valid(&reused) {
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// 4. PolyAtlasPool: Full-Res Slots (atlas_id 16..23), Clear & Generational Guard
+// ============================================================================
+
+fn test_pool_fullres_slots(alloc: *mut AllocCap) -> bool {
+    var ap = atlas.PolyAtlasPool.init(alloc) catch { return false; };
+    defer ap.destroy(alloc);
+
+    var img_a: [768]u8 = [0_u8; 768]; // 16x12 RGBA8
+    fill_solid_rgba(&mut img_a, 180_u8, 60_u8, 220_u8, 255_u8);
+    var img_b: [256]u8 = [0_u8; 256]; // 8x8 RGBA8
+    fill_solid_rgba(&mut img_b, 20_u8, 200_u8, 180_u8, 255_u8);
+
+    let h0 = ap.set_fullres_slot(alloc, 0_usize, 16_u32, 12_u32, &img_a) catch { return false; };
+    let h7 = ap.set_fullres_slot(alloc, 7_usize, 8_u32, 8_u32, &img_b) catch { return false; };
+    if h0.atlas_id != 16_u32 || h0.slot_idx != 0_u16 || !ap.is_handle_valid(&h0) { return false; }
+    if h7.atlas_id != 23_u32 || h7.slot_idx != 7_u16 || !ap.is_handle_valid(&h7) { return false; }
+
+    let (fw0, fh0) = ap.slot_dims(4_usize);
+    let (fw7, fh7) = ap.slot_dims(11_usize);
+    if fw0 != 16_u32 || fh0 != 12_u32 || fw7 != 8_u32 || fh7 != 8_u32 { return false; }
+    if ap.total_used_bytes() != 768_usize +% 256_usize { return false; }
+
+    // Half-texel inset UV check on full-res slot 0 (16x12)
+    if !approx_f32(h0.uv_bounds[0_usize], 0.5_f32 / 16.0_f32, 1.0e-6_f32) { return false; }
+    if !approx_f32(h0.uv_bounds[1_usize], 0.5_f32 / 12.0_f32, 1.0e-6_f32) { return false; }
+    if !approx_f32(h0.uv_bounds[2_usize], 15.5_f32 / 16.0_f32, 1.0e-6_f32) { return false; }
+    if !approx_f32(h0.uv_bounds[3_usize], 11.5_f32 / 12.0_f32, 1.0e-6_f32) { return false; }
+
+    // Dirty rect spans full slot (0, 0, 16, 12)
+    let dr0 = ap.slot_dirty(4_usize);
+    if dr0.x != 0_u32 || dr0.y != 0_u32 || dr0.w != 16_u32 || dr0.h != 12_u32 { return false; }
+
+    // Overwrite slot 0 invalidates h0 and bumps gen & generation
+    let gen0_before = ap.slot_generation(4_usize);
+    let h0_new = ap.set_fullres_slot(alloc, 0_usize, 8_u32, 8_u32, &img_b) catch { return false; };
+    if ap.is_handle_valid(&h0) { return false; }
+    if !ap.is_handle_valid(&h0_new) || h0_new.gen == h0.gen { return false; }
+    if ap.slot_generation(4_usize) <= gen0_before { return false; }
+    if ap.total_used_bytes() != 512_usize { return false; }
+
+    // Clear slot 0 releases pixels & bumps gen
+    let fgen_before = ap.fullres_gen(0_usize);
+    ap.clear_fullres_slot(alloc, 0_usize);
+    if ap.is_handle_valid(&h0_new) { return false; }
+    if ap.fullres_gen(0_usize) == fgen_before { return false; }
+    let (cw0, ch0) = ap.slot_dims(4_usize);
+    if cw0 != 0_u32 || ch0 != 0_u32 || ap.slot_pixels(4_usize).len != 0_usize { return false; }
+    if !ap.slot_dirty(4_usize).is_empty() { return false; }
+    if ap.total_used_bytes() != 256_usize { return false; }
+
+    // Out-of-bounds slot index 8 fails cleanly
+    var bad_slot_failed = false;
+    let bad_h = ap.set_fullres_slot(alloc, 8_usize, 8_u32, 8_u32, &img_b) catch {
+        bad_slot_failed = true;
+        atlas.PoolTileHandle.empty()
+    };
+    if !bad_slot_failed || bad_h.is_valid() { return false; }
+    return true;
+}
+
+// ============================================================================
+// 5. Software Rasterizer: Multi-Atlas Pool, Dashed Border, Nearest, Invert, Rot90/180/270
+// ============================================================================
+
+fn test_soft_pool_and_visual_flags(alloc: *mut AllocCap) -> bool {
+    var ap = atlas.PolyAtlasPool.init_with_page0(alloc, 32_u32, 32_u32) catch { return false; };
+    defer ap.destroy(alloc);
+
+    // Fill page 0 with 4 tiles (tile 0 is RED), then tile 4 spills onto page 1 (GREEN)
+    var red14: [784]u8 = [0_u8; 784];
+    fill_solid_rgba(&mut red14, 220_u8, 40_u8, 30_u8, 255_u8);
+    var green14: [784]u8 = [0_u8; 784];
+    fill_solid_rgba(&mut green14, 30_u8, 210_u8, 50_u8, 255_u8);
+
+    let h_page0 = ap.alloc_and_upload_tile(alloc, 14_u32, 14_u32, &red14) catch { return false; };
+    _ = ap.alloc_and_upload_tile(alloc, 14_u32, 14_u32, &red14) catch { return false; };
+    _ = ap.alloc_and_upload_tile(alloc, 14_u32, 14_u32, &red14) catch { return false; };
+    _ = ap.alloc_and_upload_tile(alloc, 14_u32, 14_u32, &red14) catch { return false; };
+    let h_page1 = ap.alloc_and_upload_tile(alloc, 14_u32, 14_u32, &green14) catch { return false; };
+    if h_page0.atlas_id != 0_u32 || h_page1.atlas_id != 1_u32 { return false; }
+
+    // Upload 4x4 quadrant texture to full-res slot 0 (atlas_id = 16)
+    var quad4: [64]u8 = [0_u8; 64];
+    fill_quadrant_4x4(&mut quad4);
+    let h_full16 = ap.set_fullres_slot(alloc, 0_usize, 4_u32, 4_u32, &quad4) catch { return false; };
+    if h_full16.atlas_id != 16_u32 { return false; }
+
+    var sc = scene.Scene.init(alloc) catch { return false; };
+    defer sc.destroy(alloc);
+
+    let fb_w: u32 = 64_u32;
+    let fb_h: u32 = 32_u32;
+    var fb: [8192]u8 = [0_u8; 8192];
+    let empty_r8: [0]u8 = [];
+    let white = color.Rgba.from_u8(255_u8, 255_u8, 255_u8, 255_u8);
+    let black = color.Rgba.from_u8(0_u8, 0_u8, 0_u8, 255_u8);
+    let clear = color.Rgba.from_u8(10_u8, 12_u8, 16_u8, 255_u8);
+    let zero_r = math_vec.Corners.zero();
+    let zero_e = math_vec.Edges.zero();
+
+    // (A) Single scene combining page 0, page 1, full-res slot 16, z-order overlay quad, and dashed border
+    sc.clear(clear);
+    sc.push_poly_sprite_ex(alloc, math_vec.Bounds.from_xywh(2.0_f32, 2.0_f32, 12.0_f32, 12.0_f32), h_page0.uv_bounds, white, zero_r, scene.POLY_FLAG_NEAREST, h_page0.atlas_id) catch { return false; };
+    // Interleaved blue quad covering right half of sprite 0 (higher painter's order!)
+    sc.push_rect(alloc, math_vec.Bounds.from_xywh(8.0_f32, 2.0_f32, 6.0_f32, 12.0_f32), color.Rgba.from_u8(30_u8, 60_u8, 230_u8, 255_u8), zero_r, color.Rgba.transparent(), zero_e) catch { return false; };
+    sc.push_poly_sprite_ex(alloc, math_vec.Bounds.from_xywh(18.0_f32, 2.0_f32, 12.0_f32, 12.0_f32), h_page1.uv_bounds, white, zero_r, scene.POLY_FLAG_NEAREST, h_page1.atlas_id) catch { return false; };
+    sc.push_poly_sprite_ex(alloc, math_vec.Bounds.from_xywh(34.0_f32, 2.0_f32, 16.0_f32, 16.0_f32), h_full16.uv_bounds, white, zero_r, scene.POLY_FLAG_NEAREST, h_full16.atlas_id) catch { return false; };
+    // Dashed border quad along bottom row (40x10, 2px white border, transparent fill)
+    sc.push_rect_with_flags(
+        alloc,
+        math_vec.Bounds.from_xywh(4.0_f32, 20.0_f32, 40.0_f32, 10.0_f32),
+        color.Rgba.transparent(),
+        zero_r,
+        white,
+        math_vec.Edges.all(2.0_f32),
+        scene.QUAD_FLAG_DASHED_BORDER,
+    ) catch { return false; };
+
+    soft.render_scene_pool(&mut fb, fb_w, fb_h, &sc, &empty_r8, 0_u32, 0_u32, &ap);
+
+    // Verify page 0 sprite (left half uncovered = RED, right half covered by z-order quad = BLUE)
+    if !px_eq(&fb, fb_w, 4_u32, 8_u32, 220_u8, 40_u8, 30_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 11_u32, 8_u32, 30_u8, 60_u8, 230_u8, 255_u8, 1_i32) { return false; }
+    // Verify page 1 sprite = GREEN
+    if !px_eq(&fb, fb_w, 24_u32, 8_u32, 30_u8, 210_u8, 50_u8, 255_u8, 1_i32) { return false; }
+    // Verify full-res slot 16 sprite = 4 distinct quadrants (TL=R, TR=G, BL=B, BR=Y)
+    if !px_eq(&fb, fb_w, 36_u32, 4_u32, 240_u8, 20_u8, 20_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 47_u32, 4_u32, 20_u8, 240_u8, 20_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 36_u32, 15_u32, 20_u8, 20_u8, 240_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 47_u32, 15_u32, 240_u8, 240_u8, 20_u8, 255_u8, 1_i32) { return false; }
+
+    // Verify QUAD_FLAG_DASHED_BORDER has both dash-on (>= 200) and dash-off (<= 40) pixels on top border (y=20)
+    var dash_on: u32 = 0_u32;
+    var dash_off: u32 = 0_u32;
+    var dx: u32 = 5_u32;
+    while dx < 43_u32 {
+        let off = (20_usize *% fb_w.widen.[usize]() +% dx.widen.[usize]()) *% 4_usize;
+        if off < 8192_usize {
+            let rv = fb[off];
+            if rv >= 200_u8 { dash_on = dash_on +% 1_u32; }
+            if rv <= 40_u8 { dash_off = dash_off +% 1_u32; }
+        }
+        dx = dx +% 1_u32;
+    }
+    if dash_on < 12_u32 || dash_off < 8_u32 { return false; }
+
+    // (B) POLY_FLAG_NEAREST + POLY_FLAG_INVERT_RGB pixel-exact & sharp seam check
+    sc.clear(black);
+    sc.push_poly_sprite_ex(
+        alloc,
+        math_vec.Bounds.from_xywh(0.0_f32, 0.0_f32, 16.0_f32, 16.0_f32),
+        h_full16.uv_bounds,
+        white,
+        zero_r,
+        scene.POLY_FLAG_NEAREST | scene.POLY_FLAG_INVERT_RGB,
+        h_full16.atlas_id,
+    ) catch { return false; };
+    soft.render_scene_pool(&mut fb, fb_w, fb_h, &sc, &empty_r8, 0_u32, 0_u32, &ap);
+    // Inverted TL (240,20,20) -> (15,235,235); TR (20,240,20) -> (235,15,235); BL -> (235,235,15); BR -> (15,15,235)
+    if !px_eq(&fb, fb_w, 2_u32, 2_u32, 15_u8, 235_u8, 235_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 13_u32, 2_u32, 235_u8, 15_u8, 235_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 2_u32, 13_u32, 235_u8, 235_u8, 15_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 13_u32, 13_u32, 15_u8, 15_u8, 235_u8, 255_u8, 1_i32) { return false; }
+    // Sharp nearest seam at x=7 vs x=8 (zero bilinear mixing!)
+    if !px_eq(&fb, fb_w, 7_u32, 2_u32, 15_u8, 235_u8, 235_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 8_u32, 2_u32, 235_u8, 15_u8, 235_u8, 255_u8, 1_i32) { return false; }
+
+    // (C) POLY_FLAG_ROT90 (90 deg CW): TL=BLUE, TR=RED, BR=GREEN, BL=YELLOW
+    sc.clear(black);
+    sc.push_poly_sprite_ex(
+        alloc,
+        math_vec.Bounds.from_xywh(0.0_f32, 0.0_f32, 16.0_f32, 16.0_f32),
+        h_full16.uv_bounds,
+        white,
+        zero_r,
+        scene.POLY_FLAG_NEAREST | scene.POLY_FLAG_ROT90,
+        h_full16.atlas_id,
+    ) catch { return false; };
+    soft.render_scene_pool(&mut fb, fb_w, fb_h, &sc, &empty_r8, 0_u32, 0_u32, &ap);
+    if !px_eq(&fb, fb_w, 2_u32, 2_u32, 20_u8, 20_u8, 240_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 13_u32, 2_u32, 240_u8, 20_u8, 20_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 13_u32, 13_u32, 20_u8, 240_u8, 20_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 2_u32, 13_u32, 240_u8, 240_u8, 20_u8, 255_u8, 1_i32) { return false; }
+
+    // (D) POLY_FLAG_ROT180 (180 deg): TL=YELLOW, TR=BLUE, BR=RED, BL=GREEN
+    sc.clear(black);
+    sc.push_poly_sprite_ex(
+        alloc,
+        math_vec.Bounds.from_xywh(0.0_f32, 0.0_f32, 16.0_f32, 16.0_f32),
+        h_full16.uv_bounds,
+        white,
+        zero_r,
+        scene.POLY_FLAG_NEAREST | scene.POLY_FLAG_ROT180,
+        h_full16.atlas_id,
+    ) catch { return false; };
+    soft.render_scene_pool(&mut fb, fb_w, fb_h, &sc, &empty_r8, 0_u32, 0_u32, &ap);
+    if !px_eq(&fb, fb_w, 2_u32, 2_u32, 240_u8, 240_u8, 20_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 13_u32, 2_u32, 20_u8, 20_u8, 240_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 13_u32, 13_u32, 240_u8, 20_u8, 20_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 2_u32, 13_u32, 20_u8, 240_u8, 20_u8, 255_u8, 1_i32) { return false; }
+
+    // (E) POLY_FLAG_ROT270 (270 deg CW): TL=GREEN, TR=YELLOW, BR=BLUE, BL=RED
+    sc.clear(black);
+    sc.push_poly_sprite_ex(
+        alloc,
+        math_vec.Bounds.from_xywh(0.0_f32, 0.0_f32, 16.0_f32, 16.0_f32),
+        h_full16.uv_bounds,
+        white,
+        zero_r,
+        scene.POLY_FLAG_NEAREST | scene.POLY_FLAG_ROT270,
+        h_full16.atlas_id,
+    ) catch { return false; };
+    soft.render_scene_pool(&mut fb, fb_w, fb_h, &sc, &empty_r8, 0_u32, 0_u32, &ap);
+    if !px_eq(&fb, fb_w, 2_u32, 2_u32, 20_u8, 240_u8, 20_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 13_u32, 2_u32, 240_u8, 240_u8, 20_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 13_u32, 13_u32, 20_u8, 20_u8, 240_u8, 255_u8, 1_i32) { return false; }
+    if !px_eq(&fb, fb_w, 2_u32, 13_u32, 240_u8, 20_u8, 20_u8, 255_u8, 1_i32) { return false; }
+
+    return true;
+}
+
+// ============================================================================
+// 6. Renderer Facade: render_scene_pool + Backwards-Compatible render_scene_meta
+// ============================================================================
+
+fn test_renderer_facade_pool_and_compat(alloc: *mut AllocCap) -> bool {
+    var win = win_lib.PlatformWindow.uninit();
+    let opts = events.WindowOptions.headless("GpuTest", 32_u32, 32_u32);
+    if !win.open_in_place(&opts) { return false; }
+    defer win.close();
+
+    var ren = gpu_lib.Renderer.uninit();
+    let surf = win.surface_info();
+    ren.init_in_place(&surf, true);
+    defer ren.destroy();
+    if ren.backend != .Software { return false; }
+
+    var ap = atlas.PolyAtlasPool.init(alloc) catch { return false; };
+    defer ap.destroy(alloc);
+    var tile: [64]u8 = [0_u8; 64];
+    fill_quadrant_4x4(&mut tile);
+    let hf = ap.set_fullres_slot(alloc, 2_usize, 4_u32, 4_u32, &tile) catch { return false; };
+    if hf.atlas_id != 18_u32 { return false; }
+
+    var sc = scene.Scene.init(alloc) catch { return false; };
+    defer sc.destroy(alloc);
+    let white = color.Rgba.from_u8(255_u8, 255_u8, 255_u8, 255_u8);
+    sc.clear(color.Rgba.from_u8(0_u8, 0_u8, 0_u8, 255_u8));
+    sc.push_poly_sprite_ex(
+        alloc,
+        math_vec.Bounds.from_xywh(0.0_f32, 0.0_f32, 16.0_f32, 16.0_f32),
+        hf.uv_bounds,
+        white,
+        math_vec.Corners.zero(),
+        scene.POLY_FLAG_NEAREST | scene.POLY_FLAG_ROT90,
+        hf.atlas_id,
+    ) catch { return false; };
+
+    var meta = scene.SceneBatchMeta.new(sc.clear_color, 32_u32, 32_u32, 1.0_f32);
+    var fb: [4096]u8 = [0_u8; 4096];
+    let empty_r8: [0]u8 = [];
+    if !ren.render_scene_pool(&mut win, &sc, &meta, &mut fb, &empty_r8, &ap) { return false; }
+    if ren.frame_count != 1_u64 { return false; }
+    // ROT90 on quadrant 4x4 -> TL = BLUE
+    if !px_eq(&fb, 32_u32, 2_u32, 2_u32, 20_u8, 20_u8, 240_u8, 255_u8, 1_i32) { return false; }
+
+    // Backwards-compatible legacy PolyAtlas + render_scene_meta
+    var legacy = atlas.PolyAtlas.init(alloc, 32_u32, 32_u32) catch { return false; };
+    defer legacy.destroy(alloc);
+    var solid_c: [64]u8 = [0_u8; 64];
+    fill_solid_rgba(&mut solid_c, 77_u8, 188_u8, 211_u8, 255_u8);
+    let lt = legacy.allocate(alloc, 4_u32, 4_u32, &solid_c) orelse return false;
+    sc.clear(color.Rgba.from_u8(0_u8, 0_u8, 0_u8, 255_u8));
+    sc.push_poly_sprite(alloc, math_vec.Bounds.from_xywh(0.0_f32, 0.0_f32, 8.0_f32, 8.0_f32), lt.uv, white, math_vec.Corners.zero()) catch { return false; };
+    meta.poly_atlas = legacy.as_atlas_slice();
+    let ldr = legacy.dirty_rect();
+    meta.poly_dirty_x = ldr.x;
+    meta.poly_dirty_y = ldr.y;
+    meta.poly_dirty_w = ldr.w;
+    meta.poly_dirty_h = ldr.h;
+    if !ren.render_scene_meta(&mut win, &sc, &meta, &mut fb, &empty_r8, legacy.as_pixels()) { return false; }
+    if ren.frame_count != 2_u64 { return false; }
+    if !px_eq(&fb, 32_u32, 4_u32, 4_u32, 77_u8, 188_u8, 211_u8, 255_u8, 1_i32) { return false; }
+    return true;
+}
+
+// ============================================================================
+// 7. Embedded SPIR-V Shader Verification (All 12 Entry Points)
+// ============================================================================
+
+fn check_spirv_magic(spv: *[u8]) -> bool {
+    if spv.len < 20_usize || (spv.len & 3_usize) != 0_usize {
+        return false;
+    }
+    let magic = spv[0_usize].widen.[u32]()
+        | (spv[1_usize].widen.[u32]() << 8_u32)
+        | (spv[2_usize].widen.[u32]() << 16_u32)
+        | (spv[3_usize].widen.[u32]() << 24_u32);
+    return magic == 0x07230203_u32;
+}
+
+fn test_spirv_shaders() -> bool {
+    // Reference `shaders` module to verify SPIR-V compilation of all 6 graphics pipelines
+    if !check_spirv_magic(@embed_gpu_spirv("quad_vs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("quad_fs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("shadow_vs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("shadow_fs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("underline_vs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("underline_fs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("mono_vs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("mono_fs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("poly_vs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("poly_fs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("path_vs")) { return false; }
+    if !check_spirv_magic(@embed_gpu_spirv("path_fs")) { return false; }
+    return true;
+}
+
+fn test_vulkan_selection_policies() -> bool {
+    // 1) Linux dev_t major/minor decomposition (e.g. /dev/dri/renderD128 -> major 226, minor 128)
+    let dev_r128: u64 = (226_u64 << 8_u64) | 128_u64;
+    if vk_backend.linux_dev_major(dev_r128) != 226_i64 || vk_backend.linux_dev_minor(dev_r128) != 128_i64 {
+        return false;
+    }
+    let dev_c1: u64 = (226_u64 << 8_u64) | 1_u64;
+    if vk_backend.linux_dev_major(dev_c1) != 226_i64 || vk_backend.linux_dev_minor(dev_c1) != 1_i64 {
+        return false;
+    }
+
+    // 2) Physical device scoring: exact Wayland DRM device match > discrete > integrated > virtual > other > CPU
+    let s_drm_igpu = vk_backend.score_physical_device(1_u32, true);
+    let s_dgpu = vk_backend.score_physical_device(2_u32, false);
+    let s_igpu = vk_backend.score_physical_device(1_u32, false);
+    let s_virt = vk_backend.score_physical_device(3_u32, false);
+    let s_other = vk_backend.score_physical_device(0_u32, false);
+    let s_cpu = vk_backend.score_physical_device(4_u32, false);
+    if !(s_drm_igpu > s_dgpu && s_dgpu > s_igpu && s_igpu > s_virt && s_virt > s_other && s_other > s_cpu) {
+        return false;
+    }
+
+    // 3) Present mode selection: Wayland prefers MAILBOX -> FIFO_RELAXED -> FIFO; non-Wayland prefers FIFO_RELAXED -> FIFO
+    let modes_all: [4]u32 = [0_u32, 1_u32, 2_u32, 3_u32];
+    if vk_backend.select_present_mode(true, &modes_all) != 1_u32 { return false; }
+    if vk_backend.select_present_mode(false, &modes_all) != 3_u32 { return false; }
+    let modes_no_mb: [2]u32 = [2_u32, 3_u32];
+    if vk_backend.select_present_mode(true, &modes_no_mb) != 3_u32 { return false; }
+    let modes_fifo: [1]u32 = [2_u32];
+    if vk_backend.select_present_mode(true, &modes_fifo) != 2_u32 { return false; }
+    if vk_backend.select_present_mode(false, &modes_fifo) != 2_u32 { return false; }
+    return true;
+}
+
+pub fn main(env: *mut Env) -> i32 {
+    if !test_slot_mapping_and_flags() { return fail("slot_mapping_and_flags"); }
+    if !test_pool_lazy_gutter_and_dirty(&mut env.alloc) { return fail("pool_lazy_gutter_and_dirty"); }
+    if !test_pool_multipage_spillover_and_reset(&mut env.alloc) { return fail("pool_multipage_spillover_and_reset"); }
+    if !test_pool_fullres_slots(&mut env.alloc) { return fail("pool_fullres_slots"); }
+    if !test_soft_pool_and_visual_flags(&mut env.alloc) { return fail("soft_pool_and_visual_flags"); }
+    if !test_renderer_facade_pool_and_compat(&mut env.alloc) { return fail("renderer_facade_pool_and_compat"); }
+    if !test_spirv_shaders() { return fail("spirv_shaders"); }
+    if !test_vulkan_selection_policies() { return fail("vulkan_selection_policies"); }
+    if env.alloc.live_allocs() != 0_usize { return fail("memory leak detected"); }
+    rt.print_str("PASS: eon_gpu unit tests (8/8 groups, 0 leaks)\n");
+    return 0_i32;
+}

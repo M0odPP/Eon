@@ -1,10 +1,12 @@
 module eon_ui.lib;
 
 import core.col;
+import core.color;
 import core.math_vec;
 import eon_win.events;
 import eon_win.lib as win_lib;
 import eon_gpu.scene;
+import eon_gpu.atlas as gpu_atlas;
 import eon_gpu.lib as gpu_lib;
 import eon_gpu.backends.soft;
 import eon_text.embedded_font;
@@ -15,6 +17,7 @@ import eon_text.lib as text_lib;
 import eon_ui.style;
 import eon_ui.layout;
 import eon_ui.input;
+import eon_ui.entity;
 import eon_ui.context;
 import eon_ui.div;
 import eon_ui.element;
@@ -40,6 +43,8 @@ pub view struct UiCanvas {
     pub mono: *ttf.TtfFont;
     pub sans_data: *[u8];
     pub mono_data: *[u8];
+    pub text_eng: ?*text_lib.TextEngine;
+    pub scale_factor: f32;
 }
 
 impl UiCanvas {
@@ -57,8 +62,22 @@ impl UiCanvas {
         );
     }
 
+    pub fn push_poly_sprite(self: *mut Self, parent: u32, d: div.Div, uv: f32x4, tint: color.Rgba) -> u32 {
+        return self.push(parent, d.poly_sprite(uv, tint));
+    }
+
+    pub fn push_mono_icon(self: *mut Self, parent: u32, d: div.Div, uv: f32x4, col: color.Rgba) -> u32 {
+        return self.push(parent, d.mono_icon(uv, col));
+    }
+
     pub fn measure_bytes(self: *Self, font_id: u16, bytes: *[u8], px_size: f32) -> shaper.TextMetrics {
-        if font_id == text_lib.FONT_UI_MONO {
+        if let te = self.text_eng {
+            return te.measure_bytes(font_id, bytes, px_size);
+        }
+        if font_id == text_lib.FONT_UI_MONO
+            || font_id == text_lib.FONT_UI_MONO_MEDIUM
+            || font_id == text_lib.FONT_UI_MONO_BOLD
+        {
             return shaper.measure_line(self.mono, self.mono_data, bytes, px_size);
         }
         return shaper.measure_line(self.sans, self.sans_data, bytes, px_size);
@@ -99,10 +118,13 @@ impl UiCanvas {
 pub struct AppConfig {
     pub title: [64]u8;
     pub title_len: usize;
+    pub app_id: [128]u8;
+    pub app_id_len: usize;
     pub width: u32;
     pub height: u32;
     pub headless: bool;
     pub force_software: bool;
+    pub client_side_decorations: bool;
     pub max_frames: u64; // 0 = run interactively until window close
     pub max_nodes: usize;
 }
@@ -120,12 +142,15 @@ impl AppConfig {
         return AppConfig.{
             title: tb,
             title_len: n,
+            app_id: [0_u8; 128],
+            app_id_len: 0_usize,
             width: width,
             height: height,
             headless: false,
             force_software: false,
+            client_side_decorations: false,
             max_frames: 0_u64,
-            max_nodes: 512_usize,
+            max_nodes: 4096_usize,
         };
     }
 
@@ -135,6 +160,31 @@ impl AppConfig {
         c.force_software = true;
         c.max_frames = 1_u64;
         return c;
+    }
+
+    pub fn set_app_id(self: *mut Self, id: *str) {
+        let bs = id.as_bytes();
+        var n: usize = 0_usize;
+        var i: usize = 0_usize;
+        while i < bs.len && n < 127_usize {
+            let b = bs[i];
+            if b != 0_u8 {
+                self.app_id[n] = b;
+                n = n +% 1_usize;
+            }
+            i = i +% 1_usize;
+        }
+        self.app_id_len = n;
+        var j = n;
+        while j < 128_usize {
+            self.app_id[j] = 0_u8;
+            j = j +% 1_usize;
+        }
+    }
+
+    pub fn with_app_id(mut self: AppConfig, id: *str) -> AppConfig {
+        self.set_app_id(id);
+        return self;
     }
 
     pub fn to_window_options(self: *Self) -> events.WindowOptions {
@@ -151,9 +201,98 @@ impl AppConfig {
         }
         o.title[n] = 0_u8;
         o.title_len = n;
+        let aid_n = if self.app_id_len <= 127_usize { self.app_id_len } else { 127_usize };
+        o.set_app_id(self.app_id[0_usize..aid_n]);
+        o.client_side_decorations = self.client_side_decorations;
         return o;
     }
 }
+
+/// Internal linear bundle of all heap-backed `UiHost` subsystems (~1.7 KiB total).
+/// Constructing this in a helper keeps `UiHost.init` free of multi-`try` large-struct
+/// temporaries so stack frames stay small even with `MAX_HITBOXES = 2048` and `max_nodes = 4096+`.
+linear struct UiHostHeapParts {
+    text: text_lib.TextEngine;
+    poly_atlas: gpu_atlas.PolyAtlas;
+    scene: scene.Scene;
+    entities: entity.EntityGraph;
+    tree: element.UiTree;
+    hitboxes: col.DynBuf[input.Hitbox];
+    soft_fb: col.DynBuf[u8];
+}
+
+fn prepopulate_ui_tree(alloc: *mut AllocCap, tree: *mut element.UiTree, max_n: usize) -> !OutOfMemory {
+    var i: usize = 0_usize;
+    while i < max_n {
+        try tree.nodes.push(alloc, layout.LayoutNode.empty());
+        try tree.styles.push(alloc, style.Style.default());
+        try tree.elems.push(alloc, element.ElemMeta.empty());
+        try tree.rects.push(alloc, math_vec.Bounds.zero());
+        try tree.order_buf.push(alloc, 0_u32);
+        try tree.prepaint.push(alloc, element.PrepaintItem.empty());
+        i = i +% 1_usize;
+    }
+    let text_cap = if max_n *% 32_usize > 16384_usize { max_n *% 32_usize } else { 16384_usize };
+    try tree.text_pool.reserve_exact(alloc, text_cap);
+    var ti: usize = 0_usize;
+    while ti < text_cap {
+        try tree.text_pool.push(alloc, 0_u8);
+        ti = ti +% 1_usize;
+    }
+    return;
+}
+
+fn init_zero_fb(alloc: *mut AllocCap, fb_bytes: usize) -> col.DynBuf[u8] ! OutOfMemory {
+    var soft_fb = try col.DynBuf.[u8].init(alloc, fb_bytes);
+    errdefer soft_fb.destroy(alloc);
+    var bi: usize = 0_usize;
+    while bi < fb_bytes {
+        try soft_fb.push(alloc, 0_u8);
+        bi = bi +% 1_usize;
+    }
+    return soft_fb;
+}
+
+fn init_hitboxes_buf(alloc: *mut AllocCap) -> col.DynBuf[input.Hitbox] ! OutOfMemory {
+    var hbs = try col.DynBuf.[input.Hitbox].init(alloc, input.MAX_HITBOXES);
+    errdefer hbs.destroy(alloc);
+    var i: usize = 0_usize;
+    while i < input.MAX_HITBOXES {
+        try hbs.push(alloc, input.Hitbox.empty());
+        i = i +% 1_usize;
+    }
+    return hbs;
+}
+
+fn init_host_heap_parts(alloc: *mut AllocCap, width: u32, height: u32, max_n: usize) -> UiHostHeapParts ! OutOfMemory {
+    let text = try text_lib.TextEngine.init(alloc, 1024_u32, 1024_u32);
+    errdefer text.destroy(alloc);
+    let poly_atlas = try gpu_atlas.PolyAtlas.empty(alloc);
+    errdefer poly_atlas.destroy(alloc);
+    let sc = try scene.Scene.init(alloc);
+    errdefer sc.destroy(alloc);
+    let entities = try entity.EntityGraph.init(alloc, 32_usize);
+    errdefer entities.destroy(alloc);
+    var tree = try element.UiTree.init(alloc, max_n);
+    errdefer tree.destroy(alloc);
+    try prepopulate_ui_tree(alloc, &mut tree, max_n);
+    let hitboxes = try init_hitboxes_buf(alloc);
+    errdefer hitboxes.destroy(alloc);
+    let fb_bytes = width.widen.[usize]() *% height.widen.[usize]() *% 4_usize;
+    let soft_fb = try init_zero_fb(alloc, fb_bytes);
+    return UiHostHeapParts.{
+        text: text,
+        poly_atlas: poly_atlas,
+        scene: sc,
+        entities: entities,
+        tree: tree,
+        hitboxes: hitboxes,
+        soft_fb: soft_fb,
+    };
+}
+
+/// Maximum number of forwarded platform system events retained per `UiHost.poll_events()` tick.
+pub const SYS_EVENT_CAP: usize = 64_usize;
 
 /// Hosted multi-backend UI runtime owning window, GPU/soft renderer, TrueType engine,
 /// GPUI `Scene`, reusable slice-backed `UiTree` (0 allocs/frame after warmup), and `AppContext`.
@@ -161,69 +300,78 @@ pub linear struct UiHost {
     pub win: win_lib.PlatformWindow;
     pub renderer: gpu_lib.Renderer;
     pub text: text_lib.TextEngine;
+    pub poly_atlas: gpu_atlas.PolyAtlas;
     pub scene: scene.Scene;
     pub app: context.AppContext;
     pub tree: element.UiTree;
+    pub hitboxes: col.DynBuf[input.Hitbox];
     pub soft_fb: col.DynBuf[u8];
     pub fb_w: u32;
     pub fb_h: u32;
+    pub scale_factor: f32;
+    pub decoration_mode: events.DecorationMode;
+    sys_events: [64]events.PlatformEvent;
+    pub sys_event_len: usize;
     pub max_nodes: usize;
     pub last_frame_ns: u64;
     pub frames_rendered: u64;
 }
 
 impl UiHost {
+    @noinline
     pub fn init(alloc: *mut AllocCap, cfg: *AppConfig) -> UiHost ! OutOfMemory {
         let max_n = if cfg.max_nodes < 256_usize { 256_usize } else { cfg.max_nodes };
-        let text = try text_lib.TextEngine.init(alloc, 512_u32, 512_u32);
-        errdefer text.destroy(alloc);
-        let sc = try scene.Scene.init(alloc);
-        errdefer sc.destroy(alloc);
-        let app = try context.AppContext.init(alloc, cfg.width, cfg.height);
-        errdefer app.destroy(alloc);
-        var tree = try element.UiTree.init(alloc, max_n);
-        errdefer tree.destroy(alloc);
-
-        // Pre-populate fixed reusable node & text storage for zero-alloc `UiCanvas` frames
-        var i: usize = 0_usize;
-        while i < max_n {
-            try tree.nodes.push(alloc, layout.LayoutNode.empty());
-            try tree.styles.push(alloc, style.Style.default());
-            try tree.elems.push(alloc, element.ElemMeta.empty());
-            try tree.rects.push(alloc, math_vec.Bounds.zero());
-            try tree.order_buf.push(alloc, 0_u32);
-            try tree.prepaint.push(alloc, element.PrepaintItem.empty());
-            i = i +% 1_usize;
-        }
-        var ti: usize = 0_usize;
-        while ti < 16384_usize {
-            try tree.text_pool.push(alloc, 0_u8);
-            ti = ti +% 1_usize;
-        }
-
-        let fb_bytes = cfg.width.widen.[usize]() *% cfg.height.widen.[usize]() *% 4_usize;
-        var soft_fb = try col.DynBuf.[u8].init(alloc, fb_bytes);
-        errdefer soft_fb.destroy(alloc);
-        var bi: usize = 0_usize;
-        while bi < fb_bytes {
-            try soft_fb.push(alloc, 0_u8);
-            bi = bi +% 1_usize;
-        }
-
+        let parts = try init_host_heap_parts(alloc, cfg.width, cfg.height, max_n);
+        let UiHostHeapParts.{ text, poly_atlas, scene: sc, entities, tree, hitboxes, soft_fb } = parts;
         return UiHost.{
             win: win_lib.PlatformWindow.uninit(),
             renderer: gpu_lib.Renderer.uninit(),
             text: text,
+            poly_atlas: poly_atlas,
             scene: sc,
-            app: app,
+            app: context.AppContext.from_parts(cfg.width, cfg.height, entities),
             tree: tree,
+            hitboxes: hitboxes,
             soft_fb: soft_fb,
             fb_w: cfg.width,
             fb_h: cfg.height,
+            scale_factor: 1.0_f32,
+            decoration_mode: .ServerSide,
+            sys_events: [.RedrawRequested; 64],
+            sys_event_len: 0_usize,
             max_nodes: max_n,
             last_frame_ns: 0_u64,
             frames_rendered: 0_u64,
         };
+    }
+
+    /// Borrow all active hitboxes recorded during the last frame (up to `MAX_HITBOXES` = 2048).
+    pub view fn hitboxes_slice(self: *Self) -> *[input.Hitbox] {
+        let all = self.hitboxes.as_slice();
+        let n = self.app.core.input.hitbox_len;
+        if n <= all.len {
+            return all[0_usize..n];
+        }
+        return all;
+    }
+
+    /// Pre-allocate or resize the host's RGBA8 `PolyAtlas` for duotone SVG icons & thumbnails.
+    pub fn init_poly_atlas(self: *mut Self, alloc: *mut AllocCap, width: u32, height: u32) -> !OutOfMemory {
+        try self.poly_atlas.resize_clear(alloc, width, height);
+        self.app.core.mark_dirty(0_u32);
+        return;
+    }
+
+    /// Set HiDPI display scale factor (`1.0x`, `1.25x`, `1.5x`, `1.75x`, `2.0x`, ...).
+    /// Layout remains in logical pixels while the physical pixel buffer, text rasterizer,
+    /// and paint coordinates scale cleanly to `floor(width * scale + 0.5) x floor(height * scale + 0.5)`.
+    pub fn set_scale_factor(self: *mut Self, scale: f32) {
+        let clamped = math_vec.clamp_f32(scale, 0.5_f32, 4.0_f32);
+        self.scale_factor = clamped;
+        self.win.scale_factor = clamped;
+        self.text.set_scale_factor(clamped);
+        self.app.core.windows[0_usize].scale_factor = clamped;
+        self.app.core.mark_dirty(0_u32);
     }
 
     pub fn open_window(self: *mut Self, cfg: *AppConfig) -> bool {
@@ -233,22 +381,36 @@ impl UiHost {
         }
         let surf = self.win.surface_info();
         self.renderer.init_in_place(&surf, cfg.headless || cfg.force_software);
+        let init_scale = if self.win.scale_factor > 0.25_f32 { self.win.scale_factor } else { 1.0_f32 };
+        self.scale_factor = init_scale;
+        self.text.set_scale_factor(init_scale);
         self.app.core.windows[0_usize].width = self.win.width;
         self.app.core.windows[0_usize].height = self.win.height;
-        self.app.core.windows[0_usize].scale_factor = self.win.scale_factor;
+        self.app.core.windows[0_usize].scale_factor = init_scale;
         self.app.core.windows[0_usize].dirty = true;
         return true;
     }
 
     pub fn ensure_fb_size(self: *mut Self, alloc: *mut AllocCap) -> !OutOfMemory {
-        let w = if self.win.width > 0_u32 { self.win.width } else { 1_u32 };
-        let h = if self.win.height > 0_u32 { self.win.height } else { 1_u32 };
+        let s = if self.scale_factor > 0.25_f32 { self.scale_factor } else { 1.0_f32 };
+        let log_w = if self.win.width > 0_u32 { self.win.width } else { 1_u32 };
+        let log_h = if self.win.height > 0_u32 { self.win.height } else { 1_u32 };
+        // Wayland round-half-away-from-zero (`floor(x + 0.5)`) matching `wp_fractional_scale_v1`
+        let pw_f = math_vec.floor_f32(log_w.to_float.[f32]() * s + 0.5_f32);
+        let ph_f = math_vec.floor_f32(log_h.to_float.[f32]() * s + 0.5_f32);
+        let w = if pw_f >= 1.0_f32 { pw_f.trunc_to_int.[i32]().bitcast.[u32]() } else { 1_u32 };
+        let h = if ph_f >= 1.0_f32 { ph_f.trunc_to_int.[i32]().bitcast.[u32]() } else { 1_u32 };
         if w == self.fb_w && h == self.fb_h {
+            if self.renderer.backend == .Software {
+                self.renderer.width = w;
+                self.renderer.height = h;
+            }
             return;
         }
         let need = w.widen.[usize]() *% h.widen.[usize]() *% 4_usize;
-        self.soft_fb.clear();
+        // Reserve BEFORE clearing so OOM keeps the previous framebuffer intact
         try self.soft_fb.reserve_exact(alloc, need);
+        self.soft_fb.clear();
         var i: usize = 0_usize;
         while i < need {
             try self.soft_fb.push(alloc, 0_u8);
@@ -256,32 +418,154 @@ impl UiHost {
         }
         self.fb_w = w;
         self.fb_h = h;
+        if self.renderer.backend == .Software {
+            self.renderer.width = w;
+            self.renderer.height = h;
+        }
         return;
     }
 
-    /// Poll OS window events and dispatch them through `FocusTree`, `Keymap`, and `Hitbox`.
+    @inline
+    fn push_sys_event(self: *mut Self, ev: events.PlatformEvent) {
+        if self.sys_event_len < SYS_EVENT_CAP {
+            self.sys_events[self.sys_event_len] = ev;
+            self.sys_event_len = self.sys_event_len +% 1_usize;
+        }
+    }
+
+    /// Borrow forwarded platform system events (`ExternalFdReady`, `DecorationModeChanged`,
+    /// `Popup*`, `Ime*`, `DragOffer*`, `DragSource*`, `Clipboard*`, `ActivationTokenReady`)
+    /// collected during the most recent `poll_events()` or `dispatch_platform_event()`.
+    pub view fn system_events(self: *Self) -> *[events.PlatformEvent] {
+        let n = if self.sys_event_len <= SYS_EVENT_CAP { self.sys_event_len } else { SYS_EVENT_CAP };
+        return self.sys_events[0_usize..n];
+    }
+
+    /// Poll and pop the next raw `PlatformEvent` directly from the underlying window without
+    /// discarding system events (pair with `dispatch_platform_event`).
+    pub fn poll_raw_event(self: *mut Self) -> ?events.PlatformEvent {
+        if let ev = self.win.next_event() {
+            return ev;
+        }
+        self.win.poll_events();
+        return self.win.next_event();
+    }
+
+    /// Dispatch a single `PlatformEvent` through `UiHost` state, `FocusTree`, `Keymap`, and `Hitbox`,
+    /// forwarding system events (`ExternalFdReady`, `DecorationModeChanged`, `Popup*`, `Ime*`,
+    /// `DragOffer*`, `DragSource*`, `Clipboard*`, `ActivationTokenReady`) into `self.system_events()`.
+    pub fn dispatch_platform_event(self: *mut Self, ev: events.PlatformEvent) -> bool {
+        var changed = false;
+        match ev {
+            .Resized(sz) => {
+                self.app.core.windows[0_usize].width = sz.width;
+                self.app.core.windows[0_usize].height = sz.height;
+                changed = true;
+            }
+            .ScaleFactorChanged(sc) => {
+                self.set_scale_factor(sc);
+                changed = true;
+            }
+            .DecorationModeChanged(dm) => {
+                self.decoration_mode = dm;
+                self.push_sys_event(.DecorationModeChanged(dm));
+                return true;
+            }
+            .ExternalFdReady(efd) => {
+                self.push_sys_event(.ExternalFdReady(efd));
+                return true;
+            }
+            .PopupConfigured(pc) => {
+                self.push_sys_event(.PopupConfigured(pc));
+                return true;
+            }
+            .PopupDismissed(pd) => {
+                self.push_sys_event(.PopupDismissed(pd));
+                return true;
+            }
+            .ImePreedit(ie) => {
+                self.push_sys_event(.ImePreedit(ie));
+                return true;
+            }
+            .ImeCommit(ic) => {
+                self.push_sys_event(.ImeCommit(ic));
+                return true;
+            }
+            .DragOfferEnter(de) => {
+                self.push_sys_event(.DragOfferEnter(de));
+                return true;
+            }
+            .DragOfferMotion(dm) => {
+                self.push_sys_event(.DragOfferMotion(dm));
+                return true;
+            }
+            .DragOfferLeave => {
+                self.push_sys_event(.DragOfferLeave);
+                return true;
+            }
+            .DragOfferDrop(dd) => {
+                self.push_sys_event(.DragOfferDrop(dd));
+                return true;
+            }
+            .DragSourceAction(da) => {
+                self.push_sys_event(.DragSourceAction(da));
+                return true;
+            }
+            .DragSourceFinished => {
+                self.push_sys_event(.DragSourceFinished);
+                return true;
+            }
+            .DragSourceCancelled => {
+                self.push_sys_event(.DragSourceCancelled);
+                return true;
+            }
+            .ClipboardOfferChanged(co) => {
+                self.push_sys_event(.ClipboardOfferChanged(co));
+                return true;
+            }
+            .ClipboardReadReady(cr) => {
+                self.push_sys_event(.ClipboardReadReady(cr));
+                return true;
+            }
+            .ClipboardSourceCancelled(cc) => {
+                self.push_sys_event(.ClipboardSourceCancelled(cc));
+                return true;
+            }
+            .ActivationTokenReady(at) => {
+                self.push_sys_event(.ActivationTokenReady(at));
+                return true;
+            }
+            .ForeignParentDestroyed(tok) => {
+                self.push_sys_event(.ForeignParentDestroyed(tok));
+                return true;
+            }
+            .CloseRequested => {
+                self.win.should_close = true;
+            }
+            _ => {}
+        }
+        if self.app.core.input.handle_event_with_hitboxes(
+            self.hitboxes.as_slice(),
+            ev,
+            &mut self.app.core.focus,
+            &self.app.core.keymap,
+        ) {
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// Poll OS window events and dispatch them through `FocusTree`, `Keymap`, and `Hitbox`,
+    /// forwarding system events (`ExternalFdReady`, `DecorationModeChanged`, `Popup*`, `Ime*`,
+    /// `DragOffer*`, `DragSource*`, `Clipboard*`, `ActivationTokenReady`) into `self.system_events()`.
     pub fn poll_events(self: *mut Self) -> bool {
         self.app.core.input.clear_actions();
+        self.sys_event_len = 0_usize;
         self.win.poll_events();
         var changed = false;
         loop {
             let ev = self.win.next_event() orelse break;
-            match ev {
-                .Resized(sz) => {
-                    self.app.core.windows[0_usize].width = sz.width;
-                    self.app.core.windows[0_usize].height = sz.height;
-                    changed = true;
-                }
-                .ScaleFactorChanged(sc) => {
-                    self.app.core.windows[0_usize].scale_factor = sc;
-                    changed = true;
-                }
-                .CloseRequested => {
-                    self.win.should_close = true;
-                }
-                _ => {}
-            }
-            if self.app.core.input.handle_event(ev, &mut self.app.core.focus, &self.app.core.keymap) {
+            if self.dispatch_platform_event(ev) {
                 changed = true;
             }
         }
@@ -292,12 +576,96 @@ impl UiHost {
         return changed;
     }
 
+    /// Returns `true` if any active window slot requires a redraw.
+    pub fn needs_redraw(self: *Self) -> bool @noalloc {
+        var i: usize = 0_usize;
+        while i < context.MAX_WINDOWS {
+            if self.app.core.windows[i].active && self.app.core.windows[i].dirty {
+                return true;
+            }
+            i = i +% 1_usize;
+        }
+        return false;
+    }
+
+    /// Compute the exact `wait_events` timeout (ms) for `0.0%` idle CPU scheduling:
+    /// - `0` when queued events exist or a redraw is pending,
+    /// - `-1` (bounded by `extra_timer_ms`) when animating on a backend with an active
+    ///   compositor frame callback (`wl_surface.frame`), delivering exact monitor refresh rate,
+    /// - derived from `win.refresh_rate_mhz()` (or `8ms` fallback) when animating without frame callbacks,
+    /// - `-1` (indefinite blocking `epoll_pwait`) when fully idle with no pending timer!
+    pub fn compute_wait_timeout_ms(self: *Self, extra_timer_ms: i32) -> i32 @noalloc {
+        if !self.win.queue.is_empty() || self.needs_redraw() {
+            return 0_i32;
+        }
+        if self.app.core.anim.has_active() {
+            if self.win.has_native_frame_pacing() && self.win.is_frame_pending() {
+                if extra_timer_ms >= 0_i32 {
+                    return extra_timer_ms;
+                }
+                return -1_i32;
+            }
+            let rmhz = self.win.refresh_rate_mhz();
+            var fallback_ms: i32 = 8_i32;
+            if rmhz >= 10000_u32 {
+                let fms = 1000000_u32 / rmhz;
+                fallback_ms = if fms < 1_u32 { 1_i32 } else if fms > 16_u32 { 16_i32 } else { fms.bitcast.[i32]() };
+            }
+            if extra_timer_ms >= 0_i32 && extra_timer_ms < fallback_ms {
+                return extra_timer_ms;
+            }
+            return fallback_ms;
+        }
+        if extra_timer_ms >= 0_i32 {
+            return extra_timer_ms;
+        }
+        return -1_i32;
+    }
+
+    /// Event-driven wait for the next OS/FD event. Uses blocking `win.wait_events(-1)`
+    /// whenever `!anim.has_active() && !needs_redraw() && win.queue.is_empty()` and
+    /// `extra_timer_ms < 0` (or when synced to Wayland `wl_surface.frame`), guaranteeing
+    /// native monitor-Hz animations and `0.0%` idle CPU with zero busy-looping.
+    pub fn wait_next_event(self: *mut Self, extra_timer_ms: i32) -> bool {
+        if self.app.core.anim.has_active()
+            && self.win.has_native_frame_pacing()
+            && !self.win.is_frame_pending()
+            && self.win.queue.is_empty()
+            && !self.needs_redraw()
+        {
+            _ = self.win.request_frame(true);
+        }
+        let wait_ms = self.compute_wait_timeout_ms(extra_timer_ms);
+        if wait_ms == 0_i32 {
+            self.win.poll_events();
+        } else if self.win.backend == .Wayland || self.win.backend == .X11 {
+            self.win.wait_events(wait_ms);
+        } else if self.win.backend != .Headless {
+            self.win.poll_events();
+            if self.win.queue.is_empty() {
+                let s: u32 = if wait_ms > 0_i32 && wait_ms < 16_i32 {
+                    wait_ms.bitcast.[u32]()
+                } else {
+                    16_u32
+                };
+                platform_rt.sleep_ms_portable(s);
+            }
+        }
+        return !self.win.queue.is_empty();
+    }
+
     /// Execute the 3-phase GPUI frame (`request_layout -> prepaint -> paint`) and present.
     pub fn finish_and_render(self: *mut Self, alloc: *mut AllocCap) -> bool ! OutOfMemory {
         try self.ensure_fb_size(alloc);
         let vw = self.win.width.to_float.[f32]();
         let vh = self.win.height.to_float.[f32]();
 
+        self.text.set_scale_factor(self.scale_factor);
+        self.text.set_gamma_mode(if self.app.core.theme.mode == .Dark {
+            text_lib.GAMMA_DARK_UI
+        } else {
+            text_lib.GAMMA_LIGHT_UI
+        });
         self.text.begin_frame();
         self.scene.clear(self.app.core.theme.bg_window);
 
@@ -310,7 +678,7 @@ impl UiHost {
             vw,
             vh,
         );
-        _ = element.phase_prepaint(
+        _ = element.phase_prepaint_with_hitboxes(
             &mut self.tree.meta,
             self.tree.nodes.as_slice(),
             self.tree.styles.as_slice(),
@@ -319,10 +687,11 @@ impl UiHost {
             self.tree.order_buf.as_mut_slice(),
             self.tree.prepaint.as_mut_slice(),
             &mut self.app.core,
+            self.hitboxes.as_mut_slice(),
             vw,
             vh,
         );
-        try element.phase_paint_scene(
+        try element.phase_paint_scene_scaled(
             alloc,
             &self.tree.meta,
             self.tree.styles.as_slice(),
@@ -332,43 +701,88 @@ impl UiHost {
             self.tree.prepaint.as_slice(),
             &mut self.scene,
             &mut self.text,
+            self.scale_factor,
         );
 
+        var meta = scene.SceneBatchMeta.new(
+            self.app.core.theme.bg_window,
+            self.fb_w,
+            self.fb_h,
+            self.scale_factor,
+        );
+        meta.mono_atlas = scene.AtlasSlice.{
+            width: self.text.atlas_width(),
+            height: self.text.atlas_height(),
+            channels: 1_u8,
+            generation: self.text.atlas_generation(),
+        };
         let empty_rgba: [4]u8 = [255_u8, 255_u8, 255_u8, 255_u8];
-        let ok = self.renderer.render_scene(
+        let has_poly = self.poly_atlas.is_allocated();
+        if has_poly {
+            meta.poly_atlas = self.poly_atlas.as_atlas_slice();
+            let dr = self.poly_atlas.dirty_rect();
+            meta.poly_dirty_x = dr.x;
+            meta.poly_dirty_y = dr.y;
+            meta.poly_dirty_w = dr.w;
+            meta.poly_dirty_h = dr.h;
+        } else {
+            meta.poly_atlas = scene.AtlasSlice.{
+                width: 1_u32,
+                height: 1_u32,
+                channels: 4_u8,
+                generation: 1_u64,
+            };
+        }
+        if self.app.core.anim.has_active() && self.win.has_native_frame_pacing() {
+            _ = self.win.request_frame(false);
+        }
+        let ok = self.renderer.render_scene_meta(
             &mut self.win,
             &self.scene,
+            &meta,
             self.soft_fb.as_mut_slice(),
             self.text.atlas_pixels(),
-            self.text.atlas_width(),
-            self.text.atlas_height(),
-            self.text.atlas_generation(),
-            &empty_rgba,
-            1_u32,
-            1_u32,
-            1_u64,
+            if has_poly { self.poly_atlas.as_pixels() } else { &empty_rgba },
         );
+        if ok {
+            self.poly_atlas.clear_dirty();
+        }
         self.app.core.clear_dirty(0_u32);
         self.frames_rendered = self.frames_rendered +% 1_u64;
         return ok;
     }
 
-    /// Deterministic FNV-1a hash of the software RGBA8 framebuffer for golden regression tests.
+    /// Deterministic FNV-1a 64-bit hash over ALL 4 RGBA channels of the software framebuffer.
     pub fn soft_frame_hash(self: *Self) -> u64 {
-        let fb = self.soft_fb.as_slice();
-        var h: u64 = 14695981039346656037_u64;
-        var i: usize = 0_usize;
-        while i < fb.len {
-            h = (h ^ fb[i].widen.[u64]()) *% 1099511628211_u64;
-            i = i +% 4_usize;
-        }
-        return h;
+        return soft.frame_hash64(self.soft_fb.as_slice());
     }
 
     pub fn encode_png(self: *Self, alloc: *mut AllocCap) -> col.DynBuf[u8] ! OutOfMemory {
         return try soft.encode_png(alloc, self.soft_fb.as_slice(), self.fb_w, self.fb_h);
     }
 
+    /// Encode the last software-rendered RGBA8 physical framebuffer as PNG and write to `path`.
+    /// Returns `false` if the active backend is not `.Software` or the framebuffer is empty.
+    pub fn save_headless_png(self: *Self, alloc: *mut AllocCap, fs: *FsCap, path: *str) -> bool {
+        comptime if @target_os() == .NoStd {
+            _ = self; _ = alloc; _ = fs; _ = path;
+            return false;
+        } else {
+            if self.renderer.backend != .Software || self.fb_w == 0_u32 || self.fb_h == 0_u32 || self.soft_fb.len() == 0_usize {
+                return false;
+            }
+            let png = soft.encode_png(alloc, self.soft_fb.as_slice(), self.fb_w, self.fb_h) catch {
+                return false;
+            };
+            defer png.destroy(alloc);
+            fs.write_file(path, png.as_slice()) catch {
+                return false;
+            };
+            return true;
+        }
+    }
+
+    @noinline
     pub fn destroy(mut self: UiHost, alloc: *mut AllocCap) {
         self.renderer.destroy();
         self.win.close();
@@ -376,20 +790,28 @@ impl UiHost {
             win: _,
             renderer: _,
             text,
+            poly_atlas,
             scene: sc,
             app,
             tree,
+            hitboxes,
             soft_fb,
             fb_w: _,
             fb_h: _,
+            scale_factor: _,
+            decoration_mode: _,
+            sys_events: _,
+            sys_event_len: _,
             max_nodes: _,
             last_frame_ns: _,
             frames_rendered: _,
         } = self;
         text.destroy(alloc);
+        poly_atlas.destroy(alloc);
         sc.destroy(alloc);
         app.destroy(alloc);
         tree.destroy(alloc);
+        hitboxes.destroy(alloc);
         soft_fb.destroy(alloc);
     }
 }
@@ -412,9 +834,54 @@ pub fn render_host_frame[S](
         mono: &host.text.mono,
         sans_data: host.text.sans_data.as_slice(),
         mono_data: host.text.mono_data.as_slice(),
+        text_eng: &host.text,
+        scale_factor: host.scale_factor,
     };
     on_render(&mut canvas, &mut host.app.core, state);
     return try host.finish_and_render(alloc);
+}
+
+/// Run a single event-driven host tick: polls events, dispatches actions, ticks active springs,
+/// renders when dirty/animating, or blocks cleanly in `wait_next_event(-1)` when idle (`0.0%` CPU).
+pub fn run_frame[S](
+    host: *mut UiHost,
+    alloc: *mut AllocCap,
+    clock: *ClockCap,
+    state: *mut S,
+    on_action: fn(*mut context.UiContextCore, *mut S, *input.DispatchedEvent) -> bool,
+    on_render: fn(*mut UiCanvas, *mut context.UiContextCore, *mut S),
+) -> bool ! OutOfMemory {
+    _ = host.poll_events();
+    var ai: usize = 0_usize;
+    while ai < host.app.core.input.action_len {
+        let acts = host.app.core.input.dispatched_actions();
+        if ai >= acts.len {
+            break;
+        }
+        let ev_copy = acts[ai];
+        if on_action(&mut host.app.core, state, &ev_copy) {
+            host.app.core.mark_dirty(0_u32);
+        }
+        ai = ai +% 1_usize;
+    }
+    let now_ns = platform_rt.now_ns_portable(clock);
+    let dt_ns = if now_ns >= host.last_frame_ns { now_ns - host.last_frame_ns } else { 8333333_u64 };
+    host.last_frame_ns = now_ns;
+    var dt_sec = dt_ns.to_float.[f32]() * 1.0e-9_f32;
+    if dt_sec <= 0.0001_f32 || dt_sec > 0.05_f32 {
+        let rmhz = host.win.refresh_rate_mhz();
+        dt_sec = if rmhz >= 10000_u32 {
+            1000.0_f32 / rmhz.to_float.[f32]()
+        } else {
+            1.0_f32 / 120.0_f32
+        };
+    }
+    _ = host.app.core.tick_animations(dt_sec);
+    if host.app.core.needs_frame() {
+        return try render_host_frame.[S](host, alloc, state, on_render);
+    }
+    _ = host.wait_next_event(-1_i32);
+    return false;
 }
 
 fn parse_u32_bytes(bs: *[u8]) -> u32 {
@@ -558,7 +1025,7 @@ pub fn run_app[S](
         let fb_h = if win.height > 0_u32 { win.height } else { cfg.height };
 
         var scratch = platform_rt.NoStdScratch.init_default();
-        let max_n = if cfg.max_nodes < 128_usize { 128_usize } else { cfg.max_nodes };
+        let max_n = if cfg.max_nodes < 128_usize { 128_usize } else if cfg.max_nodes > 4096_usize { 4096_usize } else { cfg.max_nodes };
         let atlas_w: u32 = 512_u32;
         let atlas_h: u32 = 512_u32;
         let a_nodes = scratch.alloc_range(@size_of(layout.LayoutNode), max_n);
@@ -580,6 +1047,7 @@ pub fn run_app[S](
         let a_atlas_ent = scratch.alloc_range(@size_of(atlas.GlyphEntry), 2048_usize);
         let fb_bytes_n = fb_w.widen.[usize]() *% fb_h.widen.[usize]() *% 4_usize;
         let a_soft_fb = scratch.alloc_range(1_usize, fb_bytes_n);
+        let a_hitboxes = scratch.alloc_range(@size_of(input.Hitbox), input.MAX_HITBOXES);
 
         var t0: u8 = 0_u8;
         var t1: u8 = 0_u8;
@@ -598,6 +1066,7 @@ pub fn run_app[S](
         var t14: u8 = 0_u8;
         var t15: u8 = 0_u8;
         var t16: u8 = 0_u8;
+        var t17: u8 = 0_u8;
 
         let nodes = platform_rt.slice_from_addr.[layout.LayoutNode](&mut t0, a_nodes, if a_nodes != 0_u64 { max_n } else { 0_usize });
         let styles = platform_rt.slice_from_addr.[style.Style](&mut t1, a_styles, if a_styles != 0_u64 { max_n } else { 0_usize });
@@ -616,6 +1085,7 @@ pub fn run_app[S](
         let atlas_pixels = platform_rt.slice_from_addr.[u8](&mut t13, a_atlas_px, if a_atlas_px != 0_u64 { atlas_px_n } else { 0_usize });
         let atlas_entries = platform_rt.slice_from_addr.[atlas.GlyphEntry](&mut t14, a_atlas_ent, if a_atlas_ent != 0_u64 { 2048_usize } else { 0_usize });
         let soft_fb = platform_rt.slice_from_addr.[u8](&mut t15, a_soft_fb, if a_soft_fb != 0_u64 { fb_bytes_n } else { 0_usize });
+        let nostd_hitboxes = platform_rt.slice_from_addr.[input.Hitbox](&mut t17, a_hitboxes, if a_hitboxes != 0_u64 { input.MAX_HITBOXES } else { 0_usize });
 
         _ = embedded_font.decode_b64(embedded_font.FONT_UI_SANS_B64, sans_ttf);
         _ = embedded_font.decode_b64(embedded_font.FONT_UI_MONO_B64, mono_ttf);
@@ -637,7 +1107,7 @@ pub fn run_app[S](
             cx.input.clear_actions();
             loop {
                 let ev = win.next_event() orelse break;
-                _ = cx.input.handle_event(ev, &mut cx.focus, &cx.keymap);
+                _ = cx.input.handle_event_with_hitboxes(nostd_hitboxes, ev, &mut cx.focus, &cx.keymap);
             }
             var ai: usize = 0_usize;
             while ai < cx.input.action_len {
@@ -662,11 +1132,13 @@ pub fn run_app[S](
                 mono: &text_core.mono,
                 sans_data: sans_ttf,
                 mono_data: mono_ttf,
+                text_eng: null,
+                scale_factor: 1.0_f32,
             };
             on_render(&mut canvas, &mut cx, state);
 
             _ = element.phase_request_layout(&mut meta, nodes, styles, rects, order_buf, vw, vh);
-            _ = element.phase_prepaint(&mut meta, nodes, styles, elems, rects, order_buf, prepaint, &mut cx, vw, vh);
+            _ = element.phase_prepaint_with_hitboxes(&mut meta, nodes, styles, elems, rects, order_buf, prepaint, &mut cx, nostd_hitboxes, vw, vh);
             let cnt = element.phase_paint_slices(
                 &meta, styles, elems, text_pool, order_buf, prepaint,
                 out_quads, out_shadows, out_underlines, out_sprites, out_paths,
@@ -747,13 +1219,15 @@ pub fn run_app[S](
                     mono: &host.text.mono,
                     sans_data: host.text.sans_data.as_slice(),
                     mono_data: host.text.mono_data.as_slice(),
+                    text_eng: &host.text,
+                    scale_factor: host.scale_factor,
                 };
                 on_render(&mut canvas, &mut host.app.core, state);
                 _ = host.finish_and_render(alloc) catch { return 3_i32; };
                 frame = frame +% 1_u64;
             } else {
-                // Idle scheduler: ~0% CPU until next OS event or animation
-                platform_rt.sleep_ms_portable(8_u32);
+                // Idle scheduler: blocks cleanly in epoll_pwait(-1) at 0.0% idle CPU
+                _ = host.wait_next_event(-1_i32);
             }
         }
         return 0_i32;

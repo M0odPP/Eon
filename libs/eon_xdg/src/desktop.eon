@@ -1,0 +1,345 @@
+module eon_xdg.desktop;
+
+import core.col;
+import eon_xdg.lib as xdg;
+import eon_xdg.thumbnail as thumb;
+
+// ============================================================================
+// Freedesktop Desktop Entry v1.5 Parser & Shell-Free `Exec=` Expander
+// (`libs/eon_xdg/src/desktop.eon`) — 0 `@hal`, 0 `raw`.
+// Security Invariant: NEVER invokes `/bin/sh -c`; tokenizes `Exec=` directly
+// into `LinearBuf[col.DynBuf[u8]]` argv so malicious filenames remain literals.
+// ============================================================================
+
+const MAX_DESKTOP_FILE_BYTES: usize = 262144_usize;
+
+pub linear struct DesktopEntry {
+    pub id: col.DynBuf[u8];
+    pub desktop_path: col.DynBuf[u8];
+    pub entry_type: col.DynBuf[u8];
+    pub name: col.DynBuf[u8];
+    pub generic_name: col.DynBuf[u8];
+    pub exec_raw: col.DynBuf[u8];
+    pub icon_name: col.DynBuf[u8];
+    pub try_exec: col.DynBuf[u8];
+    pub work_dir: col.DynBuf[u8];
+    pub mime_types: col.DynBuf[u8]; // NUL-delimited list
+    pub needs_terminal: bool;
+    pub no_display: bool;
+    pub hidden: bool;
+}
+
+fn unescape_desktop_value(alloc: *mut AllocCap, src: *[u8], out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out.clear();
+    var i: usize = 0_usize;
+    while i < src.len {
+        let b = src[i];
+        if b == 0_u8 { return .Malformed; }
+        if b == b'\\' && i +% 1_usize < src.len {
+            let nxt = src[i +% 1_usize];
+            if nxt == b's' { try xdg.push_b(alloc, out, b' '); i = i +% 2_usize; continue; }
+            else if nxt == b'n' { try xdg.push_b(alloc, out, b'\n'); i = i +% 2_usize; continue; }
+            else if nxt == b't' { try xdg.push_b(alloc, out, b'\t'); i = i +% 2_usize; continue; }
+            else if nxt == b'r' { try xdg.push_b(alloc, out, b'\r'); i = i +% 2_usize; continue; }
+            else if nxt == b'\\' { try xdg.push_b(alloc, out, b'\\'); i = i +% 2_usize; continue; }
+        }
+        try xdg.push_b(alloc, out, b);
+        i = i +% 1_usize;
+    }
+    return;
+}
+
+fn parse_mime_list(alloc: *mut AllocCap, src: *[u8], out_nul: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out_nul.clear();
+    var pos: usize = 0_usize;
+    var count: usize = 0_usize;
+    while pos < src.len {
+        var end = pos;
+        while end < src.len && src[end] != b';' { end = end +% 1_usize; }
+        let item = xdg.slice_span(src, xdg.trim_span(src, pos, end));
+        if item.len > 0_usize && !xdg.has_nul(item) {
+            if count > 0_usize { try xdg.push_b(alloc, out_nul, 0_u8); }
+            try xdg.push_s(alloc, out_nul, item);
+            count = count +% 1_usize;
+        }
+        pos = if end < src.len { end +% 1_usize } else { src.len };
+    }
+    return;
+}
+
+fn parse_desktop_bool(v: *[u8]) -> bool @noalloc {
+    return xdg.bytes_eq(v, "true".as_bytes()) || xdg.bytes_eq(v, "1".as_bytes());
+}
+
+impl DesktopEntry {
+    /// Parses a `.desktop` file buffer per Freedesktop Desktop Entry Spec v1.5.
+    pub fn parse(alloc: *mut AllocCap, id_in: *[u8], desktop_path_in: *[u8], content: *[u8]) -> DesktopEntry ! xdg.XdgError {
+        if xdg.has_nul(id_in) || xdg.has_nul(desktop_path_in) { return .InvalidInput; }
+        var id = try xdg.dbuf(alloc, id_in.len); errdefer id.destroy(alloc);
+        try xdg.push_s(alloc, &mut id, id_in);
+        var desktop_path = try xdg.dbuf(alloc, desktop_path_in.len); errdefer desktop_path.destroy(alloc);
+        try xdg.push_s(alloc, &mut desktop_path, desktop_path_in);
+
+        var entry_type = try xdg.dbuf(alloc, 16_usize); errdefer entry_type.destroy(alloc);
+        var name = try xdg.dbuf(alloc, 32_usize); errdefer name.destroy(alloc);
+        var generic_name = try xdg.dbuf(alloc, 16_usize); errdefer generic_name.destroy(alloc);
+        var exec_raw = try xdg.dbuf(alloc, 64_usize); errdefer exec_raw.destroy(alloc);
+        var icon_name = try xdg.dbuf(alloc, 32_usize); errdefer icon_name.destroy(alloc);
+        var try_exec = try xdg.dbuf(alloc, 16_usize); errdefer try_exec.destroy(alloc);
+        var work_dir = try xdg.dbuf(alloc, 16_usize); errdefer work_dir.destroy(alloc);
+        var mime_types = try xdg.dbuf(alloc, 32_usize); errdefer mime_types.destroy(alloc);
+
+        var needs_terminal = false;
+        var no_display = false;
+        var hidden = false;
+        var found_group = false;
+        var in_desktop = false;
+
+        var cur: usize = 0_usize;
+        loop {
+            let lspan = xdg.next_line_span(content, &mut cur) orelse break;
+            let full_line = xdg.slice_span(content, lspan);
+            let line = xdg.slice_span(full_line, xdg.trim_span(full_line, 0_usize, full_line.len));
+            if line.len == 0_usize || line[0_usize] == b'#' { continue; }
+            if line[0_usize] == b'[' {
+                if xdg.bytes_eq(line, "[Desktop Entry]".as_bytes()) {
+                    found_group = true;
+                    in_desktop = true;
+                } else {
+                    if found_group { break; }
+                    in_desktop = false;
+                }
+                continue;
+            }
+            if !in_desktop { continue; }
+            var eq: usize = 0_usize;
+            while eq < full_line.len && full_line[eq] != b'=' { eq = eq +% 1_usize; }
+            if eq >= full_line.len { continue; }
+            var vs = eq +% 1_usize;
+            while vs < full_line.len && (full_line[vs] == b' ' || full_line[vs] == b'\t') { vs = vs +% 1_usize; }
+            let key = xdg.slice_span(full_line, xdg.trim_span(full_line, 0_usize, eq));
+            let val = xdg.slice_span(full_line, xdg.ByteSpan.{ start: vs, end: full_line.len });
+
+            if xdg.bytes_eq(key, "Type".as_bytes()) { try unescape_desktop_value(alloc, val, &mut entry_type); }
+            else if xdg.bytes_eq(key, "Name".as_bytes()) { try unescape_desktop_value(alloc, val, &mut name); }
+            else if xdg.bytes_eq(key, "GenericName".as_bytes()) { try unescape_desktop_value(alloc, val, &mut generic_name); }
+            else if xdg.bytes_eq(key, "Exec".as_bytes()) { try unescape_desktop_value(alloc, val, &mut exec_raw); }
+            else if xdg.bytes_eq(key, "Icon".as_bytes()) { try unescape_desktop_value(alloc, val, &mut icon_name); }
+            else if xdg.bytes_eq(key, "TryExec".as_bytes()) { try unescape_desktop_value(alloc, val, &mut try_exec); }
+            else if xdg.bytes_eq(key, "Path".as_bytes()) { try unescape_desktop_value(alloc, val, &mut work_dir); }
+            else if xdg.bytes_eq(key, "MimeType".as_bytes()) { try parse_mime_list(alloc, val, &mut mime_types); }
+            else if xdg.bytes_eq(key, "Terminal".as_bytes()) { needs_terminal = parse_desktop_bool(val); }
+            else if xdg.bytes_eq(key, "NoDisplay".as_bytes()) { no_display = parse_desktop_bool(val); }
+            else if xdg.bytes_eq(key, "Hidden".as_bytes()) { hidden = parse_desktop_bool(val); }
+        }
+        if !found_group { return .Malformed; }
+        return DesktopEntry.{
+            id: id, desktop_path: desktop_path, entry_type: entry_type, name: name, generic_name: generic_name, exec_raw: exec_raw,
+            icon_name: icon_name, try_exec: try_exec, work_dir: work_dir, mime_types: mime_types,
+            needs_terminal: needs_terminal, no_display: no_display, hidden: hidden,
+        };
+    }
+
+    pub fn parse_file(fs_cap: *FsCap, alloc: *mut AllocCap, id_in: *[u8], full_path: *[u8]) -> DesktopEntry ! xdg.XdgError {
+        let data = try xdg.read_file_bounded(fs_cap, alloc, full_path, MAX_DESKTOP_FILE_BYTES);
+        errdefer data.destroy(alloc);
+        let entry = try DesktopEntry.parse(alloc, id_in, full_path, data.as_slice());
+        data.destroy(alloc);
+        return entry;
+    }
+
+    pub fn is_visible(self: *Self) -> bool @noalloc { return !self.hidden && !self.no_display; }
+
+    pub fn supports_mime(self: *Self, mime: *[u8]) -> bool @noalloc {
+        let data = self.mime_types.as_slice();
+        var cur: usize = 0_usize;
+        loop {
+            let sp = xdg.next_nul_span(data, &mut cur) orelse break;
+            if xdg.bytes_eq_icase(xdg.slice_span(data, sp), mime) { return true; }
+        }
+        return false;
+    }
+
+    pub fn destroy(self: DesktopEntry, alloc: *mut AllocCap) {
+        let DesktopEntry.{ id, desktop_path, entry_type, name, generic_name, exec_raw, icon_name, try_exec, work_dir, mime_types, needs_terminal, no_display, hidden } = self;
+        let _ = needs_terminal; let _ = no_display; let _ = hidden;
+        id.destroy(alloc); desktop_path.destroy(alloc); entry_type.destroy(alloc); name.destroy(alloc); generic_name.destroy(alloc);
+        exec_raw.destroy(alloc); icon_name.destroy(alloc); try_exec.destroy(alloc); work_dir.destroy(alloc); mime_types.destroy(alloc);
+    }
+}
+
+fn has_uri_scheme(s: *[u8]) -> bool @noalloc {
+    if s.len < 4_usize { return false; }
+    let lim = s.len - 2_usize;
+    var i: usize = 0_usize;
+    while i < lim {
+        if s[i] == b':' && s[i + 1_usize] == b'/' && s[i + 2_usize] == b'/' { return i > 0_usize; }
+        let b = s[i];
+        let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+            || b == b'+' || b == b'-' || b == b'.';
+        if !ok { return false; }
+        i = i +% 1_usize;
+    }
+    return false;
+}
+
+fn format_target_url(alloc: *mut AllocCap, target: *[u8], out: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out.clear();
+    if has_uri_scheme(target) { try xdg.push_s(alloc, out, target); return; }
+    if target.len > 0_usize && target[0_usize] == b'/' { try thumb.encode_file_uri(alloc, target, out); return; }
+    try xdg.push_s(alloc, out, target);
+    return;
+}
+
+fn push_copy_token(alloc: *mut AllocCap, argv: *mut LinearBuf[col.DynBuf[u8]], bytes: *[u8]) -> !xdg.XdgError {
+    var tok = try xdg.dbuf(alloc, bytes.len);
+    tok.push_slice(alloc, bytes) catch { tok.destroy(alloc); return .OutOfMemory; };
+    try xdg.push_string_list(alloc, argv, tok);
+    return;
+}
+
+fn expand_exec_field(
+    alloc: *mut AllocCap, entry: *DesktopEntry, fc: u8, in_quote: bool,
+    target_buf: *[u8], target_spans: *[xdg.ByteSpan],
+    argv: *mut LinearBuf[col.DynBuf[u8]], cur_tok: *mut col.DynBuf[u8],
+    url_tmp: *mut col.DynBuf[u8], has_tok: *mut bool,
+) -> bool ! xdg.XdgError {
+    if fc == b'%' { try xdg.push_b(alloc, cur_tok, b'%'); has_tok.* = true; return true; }
+    if fc == b'f' {
+        if target_spans.len > 0_usize { try xdg.push_s(alloc, cur_tok, xdg.slice_span(target_buf, target_spans[0_usize])); has_tok.* = true; }
+        else if in_quote && cur_tok.len() == 0_usize { has_tok.* = false; }
+        return true;
+    }
+    if fc == b'u' {
+        if target_spans.len > 0_usize { try format_target_url(alloc, xdg.slice_span(target_buf, target_spans[0_usize]), url_tmp); try xdg.push_s(alloc, cur_tok, url_tmp.as_slice()); has_tok.* = true; }
+        else if in_quote && cur_tok.len() == 0_usize { has_tok.* = false; }
+        return true;
+    }
+    if fc == b'F' || fc == b'U' {
+        if cur_tok.len() > 0_usize || (!in_quote && has_tok.*) { try push_copy_token(alloc, argv, cur_tok.as_slice()); cur_tok.clear(); }
+        has_tok.* = false;
+        var k: usize = 0_usize;
+        while k < target_spans.len {
+            let tp = xdg.slice_span(target_buf, target_spans[k]);
+            if fc == b'F' { try push_copy_token(alloc, argv, tp); }
+            else { try format_target_url(alloc, tp, url_tmp); try push_copy_token(alloc, argv, url_tmp.as_slice()); }
+            k = k +% 1_usize;
+        }
+        return true;
+    }
+    if fc == b'i' && !in_quote {
+        let icon_s = entry.icon_name.as_slice();
+        if icon_s.len > 0_usize {
+            if has_tok.* { try push_copy_token(alloc, argv, cur_tok.as_slice()); cur_tok.clear(); has_tok.* = false; }
+            try push_copy_token(alloc, argv, "--icon".as_bytes()); try push_copy_token(alloc, argv, icon_s);
+        }
+        return true;
+    }
+    if fc == b'c' { if entry.name.len() > 0_usize { try xdg.push_s(alloc, cur_tok, entry.name.as_slice()); has_tok.* = true; } return true; }
+    if fc == b'k' {
+        let ks = if entry.desktop_path.len() > 0_usize { entry.desktop_path.as_slice() } else { entry.id.as_slice() };
+        if ks.len > 0_usize { try xdg.push_s(alloc, cur_tok, ks); has_tok.* = true; }
+        return true;
+    }
+    return !in_quote;
+}
+
+/// Shell-free Freedesktop Desktop Entry `Exec=` tokenizer & field-code expander over
+/// a flat byte buffer + `ByteSpan` target list. NEVER invokes `/bin/sh -c`!
+pub fn expand_exec_argv_spans(
+    alloc: *mut AllocCap, entry: *DesktopEntry, target_buf: *[u8], target_spans: *[xdg.ByteSpan],
+) -> LinearBuf[col.DynBuf[u8]] ! xdg.XdgError {
+    var ti: usize = 0_usize;
+    while ti < target_spans.len {
+        let sp = target_spans[ti];
+        if sp.start > sp.end || sp.end > target_buf.len { return .InvalidInput; }
+        if xdg.has_nul(xdg.slice_span(target_buf, sp)) { return .SecurityViolation; }
+        ti = ti +% 1_usize;
+    }
+    let exec = entry.exec_raw.as_slice();
+    if exec.len == 0_usize || xdg.has_nul(exec) { return .Malformed; }
+
+    var argv = LinearBuf.[col.DynBuf[u8]].init(alloc, 16_usize) catch { return .OutOfMemory; };
+    errdefer xdg.destroy_string_list(argv, alloc);
+    var cur_tok = try xdg.dbuf(alloc, 64_usize); errdefer cur_tok.destroy(alloc);
+    var url_tmp = try xdg.dbuf(alloc, 64_usize); errdefer url_tmp.destroy(alloc);
+
+    var has_tok = false;
+    var in_quote = false;
+    var i: usize = 0_usize;
+
+    while i < exec.len {
+        let ch = exec[i];
+        if in_quote {
+            if ch == b'"' { in_quote = false; i = i +% 1_usize; }
+            else if ch == b'\\' {
+                if i +% 1_usize >= exec.len { return .Malformed; }
+                let nxt = exec[i +% 1_usize];
+                if nxt == b'"' || nxt == b'`' || nxt == b'$' || nxt == b'\\' { try xdg.push_b(alloc, &mut cur_tok, nxt); }
+                else { try xdg.push_b(alloc, &mut cur_tok, b'\\'); try xdg.push_b(alloc, &mut cur_tok, nxt); }
+                i = i +% 2_usize;
+            } else if ch == b'%' && i +% 1_usize < exec.len {
+                let consumed = try expand_exec_field(alloc, entry, exec[i +% 1_usize], true, target_buf, target_spans, &mut argv, &mut cur_tok, &mut url_tmp, &mut has_tok);
+                if consumed { i = i +% 2_usize; } else { try xdg.push_b(alloc, &mut cur_tok, ch); i = i +% 1_usize; }
+            } else { try xdg.push_b(alloc, &mut cur_tok, ch); i = i +% 1_usize; }
+            continue;
+        }
+        if ch == b' ' || ch == b'\t' {
+            if has_tok { try push_copy_token(alloc, &mut argv, cur_tok.as_slice()); cur_tok.clear(); has_tok = false; }
+            i = i +% 1_usize; continue;
+        }
+        if ch == b'"' { in_quote = true; has_tok = true; i = i +% 1_usize; continue; }
+        if ch == b'\\' {
+            if i +% 1_usize >= exec.len { return .Malformed; }
+            try xdg.push_b(alloc, &mut cur_tok, exec[i +% 1_usize]); has_tok = true; i = i +% 2_usize; continue;
+        }
+        if ch == b'%' && i +% 1_usize < exec.len {
+            _ = try expand_exec_field(alloc, entry, exec[i +% 1_usize], false, target_buf, target_spans, &mut argv, &mut cur_tok, &mut url_tmp, &mut has_tok);
+            i = i +% 2_usize; continue;
+        }
+        try xdg.push_b(alloc, &mut cur_tok, ch); has_tok = true; i = i +% 1_usize;
+    }
+
+    if in_quote { return .Malformed; }
+    if has_tok { try push_copy_token(alloc, &mut argv, cur_tok.as_slice()); }
+    if argv.len() == 0_usize { return .Malformed; }
+    if let first_arg = argv.get(0_usize) { if first_arg.len() == 0_usize { return .Malformed; } }
+    cur_tok.destroy(alloc); url_tmp.destroy(alloc);
+    return argv;
+}
+
+/// Shell-free `Exec=` expander taking a slice of owned `col.DynBuf[u8]` target paths (e.g. `LinearBuf.as_slice()`).
+pub fn expand_exec_argv(
+    alloc: *mut AllocCap,
+    entry: *DesktopEntry,
+    target_paths: *[col.DynBuf[u8]],
+) -> LinearBuf[col.DynBuf[u8]] ! xdg.XdgError {
+    var buf = try xdg.dbuf(alloc, 64_usize); errdefer buf.destroy(alloc);
+    var spans = col.DynBuf.[xdg.ByteSpan].init(alloc, if target_paths.len < 4_usize { 4_usize } else { target_paths.len }) catch { return .OutOfMemory; };
+    errdefer spans.destroy(alloc);
+    var i: usize = 0_usize;
+    while i < target_paths.len {
+        let s = target_paths[i].as_slice();
+        let st = buf.len();
+        try xdg.push_s(alloc, &mut buf, s);
+        spans.push(alloc, xdg.ByteSpan.{ start: st, end: buf.len() }) catch { return .OutOfMemory; };
+        i = i +% 1_usize;
+    }
+    let res = try expand_exec_argv_spans(alloc, entry, buf.as_slice(), spans.as_slice());
+    spans.destroy(alloc); buf.destroy(alloc);
+    return res;
+}
+
+/// Convenience shell-free `Exec=` expander for 0 or 1 raw byte path (pass empty slice for 0 targets).
+pub fn expand_exec_argv_single(
+    alloc: *mut AllocCap,
+    entry: *DesktopEntry,
+    target_path: *[u8],
+) -> LinearBuf[col.DynBuf[u8]] ! xdg.XdgError {
+    if target_path.len == 0_usize {
+        let empty_sp: [0]xdg.ByteSpan = [];
+        return try expand_exec_argv_spans(alloc, entry, "".as_bytes(), &empty_sp);
+    }
+    let sp: [1]xdg.ByteSpan = [xdg.ByteSpan.{ start: 0_usize, end: target_path.len }];
+    return try expand_exec_argv_spans(alloc, entry, target_path, &sp);
+}

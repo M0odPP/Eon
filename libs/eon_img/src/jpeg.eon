@@ -1,0 +1,1350 @@
+module eon_img.jpeg;
+
+import core.col;
+import eon_img.exif;
+
+// ============================================================================
+// Pure-Eon JPEG Decoder: Baseline SOF0/SOF1 & Progressive SOF2 (`src/jpeg.eon`)
+// Supports DQT (8/16-bit), DHT (DC/AC), DRI/RST0..7, APP1 EXIF, Adobe APP14,
+// 8x8 integer IDCT, 4:4:4 / 4:2:2 / 4:2:0 / grayscale, strict DecodeLimits.
+// ============================================================================
+
+pub error JpegError {
+    InvalidMagic,
+    Truncated,
+    CorruptData,
+    Unsupported,
+    InvalidDimensions,
+    LimitExceeded,
+    OutOfMemory,
+}
+
+pub struct JpegHeader {
+    pub width: u32;
+    pub height: u32;
+    pub num_components: u8;
+    pub is_progressive: bool;
+    pub orientation: u8;
+}
+
+pub linear struct JpegDecoded {
+    pub width: u32;
+    pub height: u32;
+    pub orientation: u8;
+    pub rgba: col.DynBuf[u8];
+}
+
+impl JpegDecoded {
+    pub fn destroy(self: JpegDecoded, alloc: *mut AllocCap) {
+        let JpegDecoded.{ width: _, height: _, orientation: _, rgba } = self;
+        rgba.destroy(alloc);
+    }
+}
+
+// Natural 8x8 index for each zigzag position `k` in 0..64
+const ZIGZAG: [64]usize = [
+     0_usize,  1_usize,  8_usize, 16_usize,  9_usize,  2_usize,  3_usize, 10_usize,
+    17_usize, 24_usize, 32_usize, 25_usize, 18_usize, 11_usize,  4_usize,  5_usize,
+    12_usize, 19_usize, 26_usize, 33_usize, 40_usize, 48_usize, 41_usize, 34_usize,
+    27_usize, 20_usize, 13_usize,  6_usize,  7_usize, 14_usize, 21_usize, 28_usize,
+    35_usize, 42_usize, 49_usize, 56_usize, 57_usize, 50_usize, 43_usize, 36_usize,
+    29_usize, 22_usize, 15_usize, 23_usize, 30_usize, 37_usize, 44_usize, 51_usize,
+    58_usize, 59_usize, 52_usize, 45_usize, 38_usize, 31_usize, 39_usize, 46_usize,
+    53_usize, 60_usize, 61_usize, 54_usize, 47_usize, 55_usize, 62_usize, 63_usize,
+];
+
+@inline
+fn rd_be_u16(b: *[u8], off: usize) -> u16 @noalloc {
+    if b.len < 2_usize || off > b.len - 2_usize { return 0_u16; }
+    return (b[off].widen.[u16]() <<% 8_u16) | b[off + 1_usize].widen.[u16]();
+}
+
+@inline
+fn sar_i64(v: i64, s: u64) -> i64 @noalloc {
+    let sh = s & 63_u64;
+    if v >= 0_i64 {
+        return (v.bitcast.[u64]() >> sh).bitcast.[i64]();
+    }
+    return (~((~v).bitcast.[u64]() >> sh)).bitcast.[i64]();
+}
+
+@inline
+fn clamp_u8_idct(v: i64) -> u8 @noalloc {
+    if v <= 0_i64 { return 0_u8; }
+    let q = v.bitcast.[u64]() >> 17_u64;
+    return if q >= 255_u64 { 255_u8 } else { q.trunc.[u8]() };
+}
+
+@inline
+fn clamp_u8_fp16(v: i32) -> u8 @noalloc {
+    if v <= 0_i32 { return 0_u8; }
+    let q = v.bitcast.[u32]() >> 16_u32;
+    return if q >= 255_u32 { 255_u8 } else { q.trunc.[u8]() };
+}
+
+@inline
+fn ycbcr_to_rgba(y: u8, cb: u8, cr: u8, out: *mut [u8], off: usize) @noalloc {
+    if out.len < 4_usize || off > out.len - 4_usize { return; }
+    let yi = (y.widen.[i32]() *% 65536_i32) +% 32768_i32;
+    let cbi = cb.widen.[i32]() -% 128_i32;
+    let cri = cr.widen.[i32]() -% 128_i32;
+    out[off] = clamp_u8_fp16(yi +% (91881_i32 *% cri));
+    out[off + 1_usize] = clamp_u8_fp16(yi -% (22554_i32 *% cbi) -% (46802_i32 *% cri));
+    out[off + 2_usize] = clamp_u8_fp16(yi +% (116130_i32 *% cbi));
+    out[off + 3_usize] = 255_u8;
+}
+
+/// Fast `@noalloc` JPEG header probe (dimensions + EXIF orientation without entropy decode).
+pub fn probe_jpeg(bytes: *[u8]) -> JpegHeader ! JpegError @noalloc {
+    if bytes.len < 4_usize { return .Truncated; }
+    if bytes[0_usize] != 0xFF_u8 || bytes[1_usize] != 0xD8_u8 { return .InvalidMagic; }
+
+    var pos: usize = 2_usize;
+    var has_sof = false;
+    var w: u32 = 0_u32;
+    var h: u32 = 0_u32;
+    var ncomp: u8 = 0_u8;
+    var is_prog = false;
+    var orientation: u8 = 1_u8;
+    var has_exif = false;
+    var steps: usize = 0_usize;
+
+    while pos < bytes.len && bytes.len - pos >= 2_usize && steps < 512_usize {
+        steps = steps +% 1_usize;
+        if bytes[pos] != 0xFF_u8 {
+            pos = pos +% 1_usize;
+            continue;
+        }
+        while pos < bytes.len && bytes[pos] == 0xFF_u8 { pos = pos +% 1_usize; }
+        if pos >= bytes.len { break; }
+        let m = bytes[pos];
+        pos = pos +% 1_usize;
+        if m == 0x00_u8 || (m >= 0xD0_u8 && m <= 0xD8_u8) || m == 0x01_u8 {
+            continue;
+        }
+        if m == 0xD9_u8 || m == 0xDA_u8 {
+            break;
+        }
+        if bytes.len - pos < 2_usize { break; }
+        let seg_len = rd_be_u16(bytes, pos).widen.[usize]();
+        if seg_len < 2_usize || seg_len > bytes.len - pos { break; }
+        let data_off = pos +% 2_usize;
+        let data_len = seg_len - 2_usize;
+
+        if m == 0xE1_u8 && !has_exif {
+            let app1 = bytes.sub(data_off, data_off +% data_len) catch { break; };
+            var ex = exif.ExifData.empty();
+            exif.parse_app1_into(app1, &mut ex);
+            if ex.has_exif {
+                has_exif = true;
+                orientation = ex.orientation;
+            }
+        } else if m == 0xC0_u8 || m == 0xC1_u8 || m == 0xC2_u8 {
+            if data_len < 6_usize || bytes.len < 6_usize || data_off > bytes.len - 6_usize { return .Truncated; }
+            let prec = bytes[data_off];
+            if prec != 8_u8 { return .Unsupported; }
+            h = rd_be_u16(bytes, data_off +% 1_usize).widen.[u32]();
+            w = rd_be_u16(bytes, data_off +% 3_usize).widen.[u32]();
+            ncomp = bytes[data_off + 5_usize];
+            is_prog = m == 0xC2_u8;
+            has_sof = true;
+        } else if m >= 0xC3_u8 && m <= 0xCF_u8 && m != 0xC4_u8 && m != 0xC8_u8 && m != 0xCC_u8 {
+            return .Unsupported;
+        }
+        pos = pos +% seg_len;
+        if has_sof && has_exif { break; }
+    }
+
+    if !has_sof { return .Truncated; }
+    if w == 0_u32 || h == 0_u32 { return .InvalidDimensions; }
+    if ncomp != 1_u8 && ncomp != 3_u8 && ncomp != 4_u8 { return .Unsupported; }
+    return JpegHeader.{
+        width: w,
+        height: h,
+        num_components: ncomp,
+        is_progressive: is_prog,
+        orientation: orientation,
+    };
+}
+
+/// Extracts EXIF metadata from JPEG APP1 segment if present.
+pub fn probe_jpeg_exif_into(bytes: *[u8], out: *mut exif.ExifData) @noalloc {
+    out.clear();
+    if bytes.len < 4_usize || bytes[0_usize] != 0xFF_u8 || bytes[1_usize] != 0xD8_u8 {
+        return;
+    }
+    var pos: usize = 2_usize;
+    var steps: usize = 0_usize;
+    while pos < bytes.len && bytes.len - pos >= 2_usize && steps < 256_usize {
+        steps = steps +% 1_usize;
+        if bytes[pos] != 0xFF_u8 { pos = pos +% 1_usize; continue; }
+        while pos < bytes.len && bytes[pos] == 0xFF_u8 { pos = pos +% 1_usize; }
+        if pos >= bytes.len { return; }
+        let m = bytes[pos];
+        pos = pos +% 1_usize;
+        if m == 0x00_u8 || (m >= 0xD0_u8 && m <= 0xD8_u8) || m == 0x01_u8 { continue; }
+        if m == 0xD9_u8 || m == 0xDA_u8 { return; }
+        if bytes.len - pos < 2_usize { return; }
+        let seg_len = rd_be_u16(bytes, pos).widen.[usize]();
+        if seg_len < 2_usize || seg_len > bytes.len - pos { return; }
+        if m == 0xE1_u8 {
+            let app1 = bytes.sub(pos +% 2_usize, pos +% seg_len) catch { return; };
+            exif.parse_app1_into(app1, out);
+            if out.has_exif { return; }
+        }
+        pos = pos +% seg_len;
+    }
+}
+
+struct JpegHuff {
+    valid: bool;
+    fast_sym: [256]u8;
+    fast_len: [256]u8;
+    maxcode: [17]i32;
+    valoffset: [17]i32;
+    values: [256]u8;
+}
+
+fn huff_clear(h: *mut JpegHuff) @noalloc {
+    h.valid = false;
+    var i: usize = 0_usize;
+    while i < 256_usize {
+        h.fast_sym[i] = 0_u8;
+        h.fast_len[i] = 0_u8;
+        h.values[i] = 0_u8;
+        i = i +% 1_usize;
+    }
+    i = 0_usize;
+    while i < 17_usize {
+        h.maxcode[i] = -1_i32;
+        h.valoffset[i] = 0_i32;
+        i = i +% 1_usize;
+    }
+}
+
+fn huff_build(counts: *[u8], syms: *[u8], h: *mut JpegHuff) -> !JpegError @noalloc {
+    huff_clear(h);
+    if counts.len < 16_usize || syms.len > 256_usize {
+        return .CorruptData;
+    }
+    var i: usize = 0_usize;
+    while i < syms.len {
+        h.values[i] = syms[i];
+        i = i +% 1_usize;
+    }
+
+    var code: i32 = 0_i32;
+    var idx: i32 = 0_i32;
+    var bl: usize = 1_usize;
+    while bl <= 16_usize {
+        let cnt = counts[bl - 1_usize].widen.[i32]();
+        if cnt == 0_i32 {
+            h.maxcode[bl] = -1_i32;
+        } else {
+            h.valoffset[bl] = code -% idx;
+            var k: i32 = 0_i32;
+            while k < cnt {
+                if code >= (1_i32 <<% bl.trunc.[u32]()) {
+                    return .CorruptData;
+                }
+                if bl <= 8_usize {
+                    let shift = (8_usize - bl).trunc.[u32]();
+                    let span = 1_usize <<% (8_usize - bl);
+                    let base = (code <<% shift).bitcast.[u32]().widen.[usize]();
+                    let sym = if idx >= 0_i32 && idx.bitcast.[u32]().widen.[usize]() < syms.len {
+                        h.values[idx.bitcast.[u32]().widen.[usize]()]
+                    } else {
+                        0_u8
+                    };
+                    var f: usize = 0_usize;
+                    while f < span {
+                        let fi = base +% f;
+                        if fi < 256_usize {
+                            h.fast_sym[fi] = sym;
+                            h.fast_len[fi] = bl.trunc.[u8]();
+                        }
+                        f = f +% 1_usize;
+                    }
+                }
+                code = code +% 1_i32;
+                idx = idx +% 1_i32;
+                k = k +% 1_i32;
+            }
+            h.maxcode[bl] = code -% 1_i32;
+        }
+        code = code <<% 1_u32;
+        bl = bl +% 1_usize;
+    }
+    h.valid = true;
+    return;
+}
+
+struct JpegBits {
+    pos: usize;
+    bit_buf: u32;
+    bit_cnt: u32;
+    marker: u8;
+}
+
+impl JpegBits {
+    fn init(pos: usize) -> JpegBits @noalloc {
+        return JpegBits.{ pos: pos, bit_buf: 0_u32, bit_cnt: 0_u32, marker: 0_u8 };
+    }
+
+    fn fill(self: *mut Self, src: *[u8]) @noalloc {
+        while self.bit_cnt <= 24_u32 {
+            if self.marker != 0_u8 || self.pos >= src.len {
+                break;
+            }
+            let b = src[self.pos];
+            if b == 0xFF_u8 {
+                if self.pos +% 1_usize >= src.len {
+                    self.marker = 0xD9_u8;
+                    break;
+                }
+                let next = src[self.pos +% 1_usize];
+                if next == 0x00_u8 {
+                    self.pos = self.pos +% 2_usize;
+                    let sh = 24_u32 - self.bit_cnt;
+                    self.bit_buf = self.bit_buf | (0xFF_u32 <<% sh);
+                    self.bit_cnt = self.bit_cnt +% 8_u32;
+                } else if next == 0xFF_u8 {
+                    self.pos = self.pos +% 1_usize;
+                } else {
+                    self.marker = next;
+                    break;
+                }
+            } else {
+                self.pos = self.pos +% 1_usize;
+                let sh = 24_u32 - self.bit_cnt;
+                self.bit_buf = self.bit_buf | (b.widen.[u32]() <<% sh);
+                self.bit_cnt = self.bit_cnt +% 8_u32;
+            }
+        }
+    }
+
+    @inline
+    fn get_bit1(self: *mut Self, src: *[u8]) -> u32 ! JpegError @noalloc {
+        if self.bit_cnt == 0_u32 {
+            self.fill(src);
+            if self.bit_cnt == 0_u32 {
+                return .Truncated;
+            }
+        }
+        let bit = self.bit_buf >> 31_u32;
+        self.bit_buf = self.bit_buf <<% 1_u32;
+        self.bit_cnt = self.bit_cnt - 1_u32;
+        return bit;
+    }
+
+    @inline
+    fn get_bits(self: *mut Self, src: *[u8], n: u32) -> u32 ! JpegError @noalloc {
+        if n == 0_u32 { return 0_u32; }
+        if n > 16_u32 { return .CorruptData; }
+        if self.bit_cnt < n {
+            self.fill(src);
+            if self.bit_cnt < n {
+                return .Truncated;
+            }
+        }
+        let v = self.bit_buf >> (32_u32 - n);
+        self.bit_buf = self.bit_buf <<% n;
+        self.bit_cnt = self.bit_cnt - n;
+        return v;
+    }
+
+    fn decode_huff(self: *mut Self, src: *[u8], h: *JpegHuff) -> u8 ! JpegError @noalloc {
+        if !h.valid { return .CorruptData; }
+        if self.bit_cnt < 16_u32 {
+            self.fill(src);
+        }
+        if self.bit_cnt == 0_u32 {
+            return .Truncated;
+        }
+        let peek = (self.bit_buf >> 24_u32).widen.[usize]();
+        let fl = h.fast_len[peek].widen.[u32]();
+        if fl > 0_u32 && fl <= self.bit_cnt {
+            self.bit_buf = self.bit_buf <<% fl;
+            self.bit_cnt = self.bit_cnt - fl;
+            return h.fast_sym[peek];
+        }
+        var code: i32 = 0_i32;
+        var bl: usize = 1_usize;
+        while bl <= 16_usize {
+            let bit = try self.get_bit1(src);
+            code = (code <<% 1_u32) | bit.bitcast.[i32]();
+            let mc = h.maxcode[bl];
+            if mc >= 0_i32 && code <= mc {
+                let vi = code -% h.valoffset[bl];
+                if vi >= 0_i32 && vi < 256_i32 {
+                    return h.values[vi.bitcast.[u32]().widen.[usize]()];
+                }
+                return .CorruptData;
+            }
+            bl = bl +% 1_usize;
+        }
+        return .CorruptData;
+    }
+
+    fn consume_restart(self: *mut Self, src: *[u8]) @noalloc {
+        self.bit_buf = 0_u32;
+        self.bit_cnt = 0_u32;
+        if src.len >= 2_usize {
+            let lim = src.len - 2_usize;
+            while self.pos <= lim && src[self.pos] != 0xFF_u8 {
+                self.pos = self.pos +% 1_usize;
+            }
+            while self.pos <= lim && src[self.pos] == 0xFF_u8 && src[self.pos + 1_usize] == 0xFF_u8 {
+                self.pos = self.pos +% 1_usize;
+            }
+            if self.pos <= lim && src[self.pos] == 0xFF_u8 {
+                let m = src[self.pos + 1_usize];
+                if m >= 0xD0_u8 && m <= 0xD7_u8 {
+                    self.pos = self.pos +% 2_usize;
+                }
+            }
+        }
+        self.marker = 0_u8;
+    }
+
+    fn sync_end_of_scan(self: *mut Self, src: *[u8]) -> usize @noalloc {
+        self.bit_buf = 0_u32;
+        self.bit_cnt = 0_u32;
+        self.marker = 0_u8;
+        if src.len < 2_usize { return src.len; }
+        let lim = src.len - 2_usize;
+        var p = self.pos;
+        while p <= lim {
+            if src[p] == 0xFF_u8 {
+                let n = src[p + 1_usize];
+                if n == 0x00_u8 {
+                    p = p +% 2_usize;
+                } else if n == 0xFF_u8 {
+                    p = p +% 1_usize;
+                } else {
+                    return p;
+                }
+            } else {
+                p = p +% 1_usize;
+            }
+        }
+        return src.len;
+    }
+}
+
+@inline
+fn extend_sign(v: u32, nbits: u32) -> i32 @noalloc {
+    if nbits == 0_u32 { return 0_i32; }
+    let half = 1_u32 <<% (nbits - 1_u32);
+    if v < half {
+        let neg_base = (0_i32 -% (1_i32 <<% nbits)) +% 1_i32;
+        return v.bitcast.[i32]() +% neg_base;
+    }
+    return v.bitcast.[i32]();
+}
+
+@inline
+fn idct_1d(s0: i64, s1: i64, s2: i64, s3: i64, s4: i64, s5: i64, s6: i64, s7: i64, bias: i64, out: *mut [8]i64) @noalloc {
+    let p1 = (s2 +% s6) *% 2217_i64;
+    let t2 = p1 +% (s6 *% -7567_i64);
+    let t3 = p1 +% (s2 *% 3135_i64);
+    let t0 = (s0 +% s4) *% 4096_i64;
+    let t1 = (s0 -% s4) *% 4096_i64;
+    let x0 = t0 +% t3 +% bias;
+    let x3 = t0 -% t3 +% bias;
+    let x1 = t1 +% t2 +% bias;
+    let x2 = t1 -% t2 +% bias;
+
+    let p3 = s7 +% s3;
+    let p4 = s5 +% s1;
+    let p5 = (p3 +% p4) *% 4816_i64;
+    let q1 = p5 +% ((s7 +% s1) *% -3685_i64);
+    let q2 = p5 +% ((s5 +% s3) *% -10497_i64);
+    let q3 = p3 *% -8034_i64;
+    let q4 = p4 *% -1597_i64;
+    let u0 = (s7 *% 1223_i64) +% q1 +% q3;
+    let u1 = (s5 *% 8410_i64) +% q2 +% q4;
+    let u2 = (s3 *% 12586_i64) +% q2 +% q3;
+    let u3 = (s1 *% 6149_i64) +% q1 +% q4;
+
+    out[0_usize] = x0 +% u3;
+    out[7_usize] = x0 -% u3;
+    out[1_usize] = x1 +% u2;
+    out[6_usize] = x1 -% u2;
+    out[2_usize] = x2 +% u1;
+    out[5_usize] = x2 -% u1;
+    out[3_usize] = x3 +% u0;
+    out[4_usize] = x3 -% u0;
+}
+
+/// Exact Loeffler/AAN 12-bit fixed-point 8x8 integer IDCT (<= 1 LSB vs IEEE f64).
+fn idct_8x8(coeff: *[i16], qt: *[u16], out: *mut [u8]) @noalloc {
+    if coeff.len < 64_usize || qt.len < 64_usize || out.len < 64_usize { return; }
+    var tmp: [64]i64 = [0_i64; 64];
+    var v8: [8]i64 = [0_i64; 8];
+
+    // Column pass
+    var c: usize = 0_usize;
+    while c < 8_usize {
+        let s0 = coeff[c].widen.[i64]() *% qt[c].widen.[i64]();
+        let s1 = coeff[8_usize +% c].widen.[i64]() *% qt[8_usize +% c].widen.[i64]();
+        let s2 = coeff[16_usize +% c].widen.[i64]() *% qt[16_usize +% c].widen.[i64]();
+        let s3 = coeff[24_usize +% c].widen.[i64]() *% qt[24_usize +% c].widen.[i64]();
+        let s4 = coeff[32_usize +% c].widen.[i64]() *% qt[32_usize +% c].widen.[i64]();
+        let s5 = coeff[40_usize +% c].widen.[i64]() *% qt[40_usize +% c].widen.[i64]();
+        let s6 = coeff[48_usize +% c].widen.[i64]() *% qt[48_usize +% c].widen.[i64]();
+        let s7 = coeff[56_usize +% c].widen.[i64]() *% qt[56_usize +% c].widen.[i64]();
+        if s1 == 0_i64 && s2 == 0_i64 && s3 == 0_i64 && s4 == 0_i64 && s5 == 0_i64 && s6 == 0_i64 && s7 == 0_i64 {
+            let dc = s0 *% 4_i64;
+            var row: usize = 0_usize;
+            while row < 8_usize {
+                let ti = row *% 8_usize +% c;
+                if ti < 64_usize { tmp[ti] = dc; }
+                row = row +% 1_usize;
+            }
+        } else {
+            idct_1d(s0, s1, s2, s3, s4, s5, s6, s7, 512_i64, &mut v8);
+            var row: usize = 0_usize;
+            while row < 8_usize {
+                let ti = row *% 8_usize +% c;
+                if ti < 64_usize { tmp[ti] = sar_i64(v8[row], 10_u64); }
+                row = row +% 1_usize;
+            }
+        }
+        c = c +% 1_usize;
+    }
+
+    // Row pass
+    let bias: i64 = 65536_i64 +% (128_i64 *% 131072_i64);
+    var r: usize = 0_usize;
+    while r < 8_usize {
+        let base = r *% 8_usize;
+        if base <= 56_usize {
+            idct_1d(
+                tmp[base], tmp[base + 1_usize], tmp[base + 2_usize], tmp[base + 3_usize],
+                tmp[base + 4_usize], tmp[base + 5_usize], tmp[base + 6_usize], tmp[base + 7_usize],
+                bias, &mut v8,
+            );
+            var col_i: usize = 0_usize;
+            while col_i < 8_usize { out[base +% col_i] = clamp_u8_idct(v8[col_i]); col_i = col_i +% 1_usize; }
+        }
+        r = r +% 1_usize;
+    }
+}
+
+struct CompInfo {
+    id: u8;
+    h_samp: u8;
+    v_samp: u8;
+    qt_id: u8;
+    dc_ht: u8;
+    ac_ht: u8;
+    dc_pred: i32;
+    blocks_x: usize;
+    blocks_y: usize;
+    active_bx: usize;
+    active_by: usize;
+    coeff_base: usize;
+}
+
+struct JpegCtx {
+    width: u32;
+    height: u32;
+    ncomp: usize;
+    max_h: usize;
+    max_v: usize;
+    mcu_cols: usize;
+    mcu_rows: usize;
+    is_progressive: bool;
+    has_sof: bool;
+    orientation: u8;
+    adobe_transform: i8;
+    restart_interval: u32;
+    qt: [4][64]u16;
+    qt_valid: [4]bool;
+    dc_huff: [4]JpegHuff;
+    ac_huff: [4]JpegHuff;
+    comp: [4]CompInfo;
+}
+
+fn decode_jpeg_init_ctx(c: *mut JpegCtx) @noalloc {
+    var i: usize = 0_usize;
+    while i < 4_usize {
+        huff_clear(&mut c.dc_huff[i]);
+        huff_clear(&mut c.ac_huff[i]);
+        i = i +% 1_usize;
+    }
+}
+
+fn decode_baseline_block(
+    br: *mut JpegBits,
+    src: *[u8],
+    dc_h: *JpegHuff,
+    ac_h: *JpegHuff,
+    dc_pred: *mut i32,
+    zz_tbl: *[64]usize,
+    block: *mut [i16],
+) -> !JpegError @noalloc {
+    if block.len < 64_usize { return .CorruptData; }
+    var z: usize = 0_usize;
+    while z < 64_usize { block[z] = 0_i16; z = z +% 1_usize; }
+
+    let t = (try br.decode_huff(src, dc_h)).widen.[u32]();
+    if t > 11_u32 { return .CorruptData; }
+    let diff = if t > 0_u32 { extend_sign(try br.get_bits(src, t), t) } else { 0_i32 };
+    dc_pred.* = dc_pred.* +% diff;
+    block[0_usize] = dc_pred.*.trunc.[i16]();
+
+    var k: usize = 1_usize;
+    while k < 64_usize {
+        let rs = try br.decode_huff(src, ac_h);
+        let r = (rs >> 4_u8).widen.[usize]();
+        let s = (rs & 0x0F_u8).widen.[u32]();
+        if s == 0_u32 {
+            if r == 15_usize {
+                k = k +% 16_usize;
+            } else {
+                break;
+            }
+        } else {
+            if s > 10_u32 { return .CorruptData; }
+            k = k +% r;
+            if k >= 64_usize { return .CorruptData; }
+            let val = extend_sign(try br.get_bits(src, s), s);
+            let zz = zz_tbl[k];
+            if zz < 64_usize { block[zz] = val.trunc.[i16](); }
+            k = k +% 1_usize;
+        }
+    }
+    return;
+}
+
+fn refine_nz(br: *mut JpegBits, src: *[u8], block: *mut [i16], zz: usize, p1: i16, m1: i16) -> !JpegError @noalloc {
+    if zz >= block.len { return .CorruptData; }
+    let cur = block[zz];
+    if cur != 0_i16 {
+        let bit = try br.get_bit1(src);
+        if bit != 0_u32 {
+            if (cur & p1) == 0_i16 {
+                block[zz] = if cur > 0_i16 { cur +% p1 } else { cur +% m1 };
+            }
+        }
+    }
+    return;
+}
+
+fn decode_prog_ac_first(
+    br: *mut JpegBits,
+    src: *[u8],
+    ac_h: *JpegHuff,
+    ss: usize,
+    se: usize,
+    al: u32,
+    eob_run: *mut u32,
+    zz_tbl: *[64]usize,
+    block: *mut [i16],
+) -> !JpegError @noalloc {
+    if block.len < 64_usize { return .CorruptData; }
+    if eob_run.* > 0_u32 {
+        eob_run.* = eob_run.* -% 1_u32;
+        return;
+    }
+    var k = ss;
+    while k <= se {
+        let rs = try br.decode_huff(src, ac_h);
+        let r = (rs >> 4_u8).widen.[usize]();
+        let s = (rs & 0x0F_u8).widen.[u32]();
+        if s == 0_u32 {
+            if r == 15_usize {
+                k = k +% 16_usize;
+            } else {
+                var run = 1_u32 <<% r.trunc.[u32]();
+                if r > 0_usize {
+                    run = run +% (try br.get_bits(src, r.trunc.[u32]()));
+                }
+                eob_run.* = run -% 1_u32;
+                break;
+            }
+        } else {
+            if s > 10_u32 { return .CorruptData; }
+            k = k +% r;
+            if k > se || k >= 64_usize { return .CorruptData; }
+            let val = extend_sign(try br.get_bits(src, s), s);
+            let shifted = (val <<% al).trunc.[i16]();
+            let zz = zz_tbl[k];
+            if zz < 64_usize { block[zz] = shifted; }
+            k = k +% 1_usize;
+        }
+    }
+    return;
+}
+
+fn decode_prog_ac_refine(
+    br: *mut JpegBits,
+    src: *[u8],
+    ac_h: *JpegHuff,
+    ss: usize,
+    se: usize,
+    al: u32,
+    eob_run: *mut u32,
+    zz_tbl: *[64]usize,
+    block: *mut [i16],
+) -> !JpegError @noalloc {
+    if block.len < 64_usize { return .CorruptData; }
+    let p1 = (1_i32 <<% al).trunc.[i16]();
+    let m1 = (0_i32 -% (1_i32 <<% al)).trunc.[i16]();
+    var k = ss;
+
+    if eob_run.* == 0_u32 {
+        while k <= se {
+            let rs = try br.decode_huff(src, ac_h);
+            var r = (rs >> 4_u8).widen.[usize]();
+            let s = (rs & 0x0F_u8).widen.[u32]();
+            var new_val: i16 = 0_i16;
+            if s == 1_u32 {
+                let sign_b = try br.get_bit1(src);
+                new_val = if sign_b != 0_u32 { p1 } else { m1 };
+            } else if s != 0_u32 {
+                return .CorruptData;
+            } else if r != 15_usize {
+                var run = 1_u32 <<% r.trunc.[u32]();
+                if r > 0_usize {
+                    run = run +% (try br.get_bits(src, r.trunc.[u32]()));
+                }
+                eob_run.* = run;
+                break;
+            }
+
+            while k <= se && k < 64_usize {
+                let zz = zz_tbl[k];
+                if zz >= 64_usize { return .CorruptData; }
+                if block[zz] != 0_i16 {
+                    try refine_nz(br, src, block, zz, p1, m1);
+                } else {
+                    if r == 0_usize {
+                        if s == 1_u32 {
+                            block[zz] = new_val;
+                        }
+                        k = k +% 1_usize;
+                        break;
+                    }
+                    r = r - 1_usize;
+                }
+                k = k +% 1_usize;
+            }
+        }
+    }
+
+    if eob_run.* > 0_u32 {
+        while k <= se && k < 64_usize {
+            try refine_nz(br, src, block, zz_tbl[k], p1, m1);
+            k = k +% 1_usize;
+        }
+        eob_run.* = eob_run.* -% 1_u32;
+    }
+    return;
+}
+
+fn is_rgb_color(ctx: *JpegCtx) -> bool @noalloc {
+    if ctx.ncomp == 3_usize {
+        if ctx.adobe_transform == 0_i8 { return true; }
+        if ctx.comp[0_usize].id == b'R' && ctx.comp[1_usize].id == b'G' && ctx.comp[2_usize].id == b'B' {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn write_mcu_to_rgba(
+    ctx: *JpegCtx,
+    mcu_x: usize,
+    mcu_y: usize,
+    pix_planes: *[4][16][64]u8,
+    out_rgba: *mut [u8],
+) @noalloc {
+    let w = ctx.width.widen.[usize]();
+    let h = ctx.height.widen.[usize]();
+    let mcu_w = ctx.max_h *% 8_usize;
+    let mcu_h = ctx.max_v *% 8_usize;
+    let base_x = mcu_x *% mcu_w;
+    let base_y = mcu_y *% mcu_h;
+    let rgb_mode = is_rgb_color(ctx);
+
+    var py: usize = 0_usize;
+    while py < mcu_h {
+        let img_y = base_y +% py;
+        if img_y >= h { break; }
+        var px: usize = 0_usize;
+        while px < mcu_w {
+            let img_x = base_x +% px;
+            if img_x >= w { break; }
+            let ooff = (img_y *% w +% img_x) *% 4_usize;
+
+            if ctx.ncomp == 1_usize {
+                let bx = px >> 3_usize;
+                let by = py >> 3_usize;
+                let bi = by *% ctx.comp[0_usize].h_samp.widen.[usize]() +% bx;
+                let pi = (((py & 7_usize) <<% 3_usize) | (px & 7_usize)) & 63_usize;
+                let g = if bi < 16_usize { pix_planes[0_usize][bi][pi] } else { 0_u8 };
+                if out_rgba.len >= 4_usize && ooff <= out_rgba.len - 4_usize {
+                    out_rgba[ooff] = g;
+                    out_rgba[ooff + 1_usize] = g;
+                    out_rgba[ooff + 2_usize] = g;
+                    out_rgba[ooff + 3_usize] = 255_u8;
+                }
+            } else {
+                var vals: [4]u8 = [0_u8; 4];
+                let mh = if ctx.max_h > 0_usize { ctx.max_h } else { 1_usize };
+                let mv = if ctx.max_v > 0_usize { ctx.max_v } else { 1_usize };
+                var ci: usize = 0_usize;
+                while ci < ctx.ncomp && ci < 4_usize {
+                    let hs = ctx.comp[ci].h_samp.widen.[usize]();
+                    let vs = ctx.comp[ci].v_samp.widen.[usize]();
+                    let sx = (px *% hs) / mh;
+                    let sy = (py *% vs) / mv;
+                    let bi = (sy >> 3_usize) *% hs +% (sx >> 3_usize);
+                    let pi = (((sy & 7_usize) <<% 3_usize) | (sx & 7_usize)) & 63_usize;
+                    vals[ci] = if bi < 16_usize { pix_planes[ci][bi][pi] } else { 0_u8 };
+                    ci = ci +% 1_usize;
+                }
+                if ctx.ncomp == 3_usize {
+                    if rgb_mode {
+                        if out_rgba.len >= 4_usize && ooff <= out_rgba.len - 4_usize {
+                            out_rgba[ooff] = vals[0_usize];
+                            out_rgba[ooff + 1_usize] = vals[1_usize];
+                            out_rgba[ooff + 2_usize] = vals[2_usize];
+                            out_rgba[ooff + 3_usize] = 255_u8;
+                        }
+                    } else {
+                        ycbcr_to_rgba(vals[0_usize], vals[1_usize], vals[2_usize], out_rgba, ooff);
+                    }
+                } else {
+                    // 4-component CMYK / YCCK
+                    var c0 = vals[0_usize];
+                    var m0 = vals[1_usize];
+                    var y0 = vals[2_usize];
+                    let k0 = vals[3_usize];
+                    if ctx.adobe_transform == 2_i8 {
+                        var tmp: [4]u8 = [0_u8; 4];
+                        ycbcr_to_rgba(c0, m0, y0, &mut tmp, 0_usize);
+                        c0 = 255_u8 -% tmp[0_usize];
+                        m0 = 255_u8 -% tmp[1_usize];
+                        y0 = 255_u8 -% tmp[2_usize];
+                    }
+                    let kv = k0.widen.[u32]();
+                    if out_rgba.len >= 4_usize && ooff <= out_rgba.len - 4_usize {
+                        out_rgba[ooff] = ((c0.widen.[u32]() *% kv +% 127_u32) / 255_u32).trunc.[u8]();
+                        out_rgba[ooff + 1_usize] = ((m0.widen.[u32]() *% kv +% 127_u32) / 255_u32).trunc.[u8]();
+                        out_rgba[ooff + 2_usize] = ((y0.widen.[u32]() *% kv +% 127_u32) / 255_u32).trunc.[u8]();
+                        out_rgba[ooff + 3_usize] = 255_u8;
+                    }
+                }
+            }
+            px = px +% 1_usize;
+        }
+        py = py +% 1_usize;
+    }
+}
+
+fn decode_prog_dc(
+    br: *mut JpegBits, bytes: *[u8], dc_h: *JpegHuff, dc_pred: *mut i32, ah: u32, al: u32, blk: *mut [i16],
+) -> !JpegError @noalloc {
+    if blk.len == 0_usize { return .CorruptData; }
+    if ah == 0_u32 {
+        let t = (try br.decode_huff(bytes, dc_h)).widen.[u32]();
+        if t > 11_u32 { return .CorruptData; }
+        let diff = if t > 0_u32 { extend_sign(try br.get_bits(bytes, t), t) } else { 0_i32 };
+        dc_pred.* = dc_pred.* +% diff;
+        blk[0_usize] = (dc_pred.* <<% al).trunc.[i16]();
+    } else if (try br.get_bit1(bytes)) != 0_u32 {
+        blk[0_usize] = blk[0_usize] | (1_i32 <<% al).trunc.[i16]();
+    }
+}
+
+fn maybe_restart(br: *mut JpegBits, bytes: *[u8], ctx: *mut JpegCtx, rst_left: *mut u32, eob_run: *mut u32, has_more: bool) @noalloc {
+    if ctx.restart_interval == 0_u32 { return; }
+    rst_left.* = rst_left.* -% 1_u32;
+    if rst_left.* == 0_u32 && has_more {
+        br.consume_restart(bytes);
+        var ri: usize = 0_usize;
+        while ri < 4_usize { ctx.comp[ri].dc_pred = 0_i32; ri = ri +% 1_usize; }
+        eob_run.* = 0_u32;
+        rst_left.* = ctx.restart_interval;
+    }
+}
+
+fn decode_scan_into_coeffs(
+    ctx: *mut JpegCtx, bytes: *[u8], scan_pos: usize, scan_comps: *[4]usize,
+    ns: usize, ss: usize, se: usize, ah: u32, al: u32, coeffs: *mut [i16],
+) -> usize ! JpegError @noalloc {
+    var br = JpegBits.init(scan_pos);
+    let zz_tbl = ZIGZAG;
+    var i: usize = 0_usize;
+    while i < 4_usize { ctx.comp[i].dc_pred = 0_i32; i = i +% 1_usize; }
+    var eob_run: u32 = 0_u32;
+    var rst_left = ctx.restart_interval;
+
+    if ns == 1_usize {
+        let ci = scan_comps[0_usize];
+        if ci >= 4_usize { return .CorruptData; }
+        let bx_max = ctx.comp[ci].active_bx;
+        let by_max = ctx.comp[ci].active_by;
+        let stride_bx = ctx.comp[ci].blocks_x;
+        let cbase = ctx.comp[ci].coeff_base;
+        let dc_ht = ctx.comp[ci].dc_ht.widen.[usize]();
+        let ac_ht = ctx.comp[ci].ac_ht.widen.[usize]();
+        if dc_ht >= 4_usize || ac_ht >= 4_usize { return .CorruptData; }
+        var by: usize = 0_usize;
+        while by < by_max {
+            var bx: usize = 0_usize;
+            while bx < bx_max {
+                let boff = cbase +% ((by *% stride_bx +% bx) *% 64_usize);
+                let blk = coeffs.sub_mut(boff, boff +% 64_usize) catch { return .CorruptData; };
+                if blk.len < 64_usize { return .CorruptData; }
+                if !ctx.is_progressive {
+                    try decode_baseline_block(&mut br, bytes, &ctx.dc_huff[dc_ht], &ctx.ac_huff[ac_ht], &mut ctx.comp[ci].dc_pred, &zz_tbl, blk);
+                } else if ss == 0_usize {
+                    try decode_prog_dc(&mut br, bytes, &ctx.dc_huff[dc_ht], &mut ctx.comp[ci].dc_pred, ah, al, blk);
+                } else if ah == 0_u32 {
+                    try decode_prog_ac_first(&mut br, bytes, &ctx.ac_huff[ac_ht], ss, se, al, &mut eob_run, &zz_tbl, blk);
+                } else {
+                    try decode_prog_ac_refine(&mut br, bytes, &ctx.ac_huff[ac_ht], ss, se, al, &mut eob_run, &zz_tbl, blk);
+                }
+                maybe_restart(&mut br, bytes, ctx, &mut rst_left, &mut eob_run, by +% 1_usize < by_max || bx +% 1_usize < bx_max);
+                bx = bx +% 1_usize;
+            }
+            by = by +% 1_usize;
+        }
+        return br.sync_end_of_scan(bytes);
+    }
+
+    var my: usize = 0_usize;
+    while my < ctx.mcu_rows {
+        var mx: usize = 0_usize;
+        while mx < ctx.mcu_cols {
+            var si: usize = 0_usize;
+            while si < ns && si < 4_usize {
+                let ci = scan_comps[si];
+                if ci >= 4_usize { return .CorruptData; }
+                let hs = ctx.comp[ci].h_samp.widen.[usize]();
+                let vs = ctx.comp[ci].v_samp.widen.[usize]();
+                let stride_bx = ctx.comp[ci].blocks_x;
+                let cbase = ctx.comp[ci].coeff_base;
+                let dc_ht = ctx.comp[ci].dc_ht.widen.[usize]();
+                let ac_ht = ctx.comp[ci].ac_ht.widen.[usize]();
+                if dc_ht >= 4_usize || ac_ht >= 4_usize { return .CorruptData; }
+                var v: usize = 0_usize;
+                while v < vs {
+                    var h: usize = 0_usize;
+                    while h < hs {
+                        let boff = cbase +% (((my *% vs +% v) *% stride_bx +% (mx *% hs +% h)) *% 64_usize);
+                        let blk = coeffs.sub_mut(boff, boff +% 64_usize) catch { return .CorruptData; };
+                        if blk.len < 64_usize { return .CorruptData; }
+                        if !ctx.is_progressive {
+                            try decode_baseline_block(&mut br, bytes, &ctx.dc_huff[dc_ht], &ctx.ac_huff[ac_ht], &mut ctx.comp[ci].dc_pred, &zz_tbl, blk);
+                        } else {
+                            try decode_prog_dc(&mut br, bytes, &ctx.dc_huff[dc_ht], &mut ctx.comp[ci].dc_pred, ah, al, blk);
+                        }
+                        h = h +% 1_usize;
+                    }
+                    v = v +% 1_usize;
+                }
+                si = si +% 1_usize;
+            }
+            maybe_restart(&mut br, bytes, ctx, &mut rst_left, &mut eob_run, my +% 1_usize < ctx.mcu_rows || mx +% 1_usize < ctx.mcu_cols);
+            mx = mx +% 1_usize;
+        }
+        my = my +% 1_usize;
+    }
+    return br.sync_end_of_scan(bytes);
+}
+
+fn decode_baseline_fast_scan(
+    ctx: *mut JpegCtx, bytes: *[u8], scan_pos: usize, scan_comps: *[4]usize, ns: usize, out_rgba: *mut [u8],
+) -> usize ! JpegError @noalloc {
+    var br = JpegBits.init(scan_pos);
+    let zz_tbl = ZIGZAG;
+    var i: usize = 0_usize;
+    while i < 4_usize { ctx.comp[i].dc_pred = 0_i32; i = i +% 1_usize; }
+    var rst_left = ctx.restart_interval;
+    var eob_dummy: u32 = 0_u32;
+    var blk: [64]i16 = [0_i16; 64];
+    var planes: [4][16][64]u8 = [[[0_u8; 64]; 16]; 4];
+
+    var my: usize = 0_usize;
+    while my < ctx.mcu_rows {
+        var mx: usize = 0_usize;
+        while mx < ctx.mcu_cols {
+            var si: usize = 0_usize;
+            while si < ns && si < 4_usize {
+                let ci = scan_comps[si];
+                if ci >= 4_usize { return .CorruptData; }
+                let total_b = ctx.comp[ci].h_samp.widen.[usize]() *% ctx.comp[ci].v_samp.widen.[usize]();
+                let qid = ctx.comp[ci].qt_id.widen.[usize]();
+                let dc_ht = ctx.comp[ci].dc_ht.widen.[usize]();
+                let ac_ht = ctx.comp[ci].ac_ht.widen.[usize]();
+                if qid >= 4_usize || !ctx.qt_valid[qid] || dc_ht >= 4_usize || ac_ht >= 4_usize { return .CorruptData; }
+                var bi: usize = 0_usize;
+                while bi < total_b && bi < 16_usize {
+                    try decode_baseline_block(&mut br, bytes, &ctx.dc_huff[dc_ht], &ctx.ac_huff[ac_ht], &mut ctx.comp[ci].dc_pred, &zz_tbl, &mut blk);
+                    idct_8x8(&blk, &ctx.qt[qid], &mut planes[ci][bi]);
+                    bi = bi +% 1_usize;
+                }
+                si = si +% 1_usize;
+            }
+            write_mcu_to_rgba(ctx, mx, my, &planes, out_rgba);
+            maybe_restart(&mut br, bytes, ctx, &mut rst_left, &mut eob_dummy, my +% 1_usize < ctx.mcu_rows || mx +% 1_usize < ctx.mcu_cols);
+            mx = mx +% 1_usize;
+        }
+        my = my +% 1_usize;
+    }
+    return br.sync_end_of_scan(bytes);
+}
+
+/// Full safe JPEG decoder (Baseline SOF0/SOF1 + Progressive SOF2) with strict pre-alloc limits.
+pub fn decode_jpeg_rgba8(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    max_w: u32,
+    max_h: u32,
+    max_rgba_bytes: usize,
+) -> JpegDecoded ! JpegError {
+    if bytes.len < 4_usize { return .Truncated; }
+    if bytes[0_usize] != 0xFF_u8 || bytes[1_usize] != 0xD8_u8 { return .InvalidMagic; }
+
+    var ctx = JpegCtx.{
+        width: 0_u32, height: 0_u32, ncomp: 0_usize, max_h: 1_usize, max_v: 1_usize,
+        mcu_cols: 0_usize, mcu_rows: 0_usize, is_progressive: false, has_sof: false,
+        orientation: 1_u8, adobe_transform: -1_i8, restart_interval: 0_u32,
+        qt: [[1_u16; 64]; 4], qt_valid: [false; 4],
+        dc_huff: [JpegHuff.{ valid: false, fast_sym: [0_u8; 256], fast_len: [0_u8; 256], maxcode: [-1_i32; 17], valoffset: [0_i32; 17], values: [0_u8; 256] }; 4],
+        ac_huff: [JpegHuff.{ valid: false, fast_sym: [0_u8; 256], fast_len: [0_u8; 256], maxcode: [-1_i32; 17], valoffset: [0_i32; 17], values: [0_u8; 256] }; 4],
+        comp: [CompInfo.{ id: 0_u8, h_samp: 1_u8, v_samp: 1_u8, qt_id: 0_u8, dc_ht: 0_u8, ac_ht: 0_u8, dc_pred: 0_i32, blocks_x: 0_usize, blocks_y: 0_usize, active_bx: 0_usize, active_by: 0_usize, coeff_base: 0_usize }; 4],
+    };
+    decode_jpeg_init_ctx(&mut ctx);
+
+    var rgba = col.DynBuf.[u8].init(alloc, 16_usize) catch { return .OutOfMemory; };
+    errdefer rgba.destroy(alloc);
+    var coeffs = col.DynBuf.[i16].init(alloc, 16_usize) catch { return .OutOfMemory; };
+    errdefer coeffs.destroy(alloc);
+    var used_coeffs = false;
+    var decoded_fast = false;
+    var total_coeff_elems: usize = 0_usize;
+
+    var pos: usize = 2_usize;
+    while pos +% 1_usize < bytes.len {
+        if pos >= bytes.len { break; }
+        if bytes[pos] != 0xFF_u8 {
+            pos = pos +% 1_usize;
+            continue;
+        }
+        while pos < bytes.len && bytes[pos] == 0xFF_u8 { pos = pos +% 1_usize; }
+        if pos >= bytes.len { break; }
+        let m = bytes[pos];
+        pos = pos +% 1_usize;
+
+        if m == 0x00_u8 || (m >= 0xD0_u8 && m <= 0xD8_u8) || m == 0x01_u8 {
+            continue;
+        }
+        if m == 0xD9_u8 {
+            break;
+        }
+        if bytes.len - pos < 2_usize { return .Truncated; }
+        let seg_len = rd_be_u16(bytes, pos).widen.[usize]();
+        if seg_len < 2_usize || seg_len > bytes.len - pos { return .Truncated; }
+        let data_off = pos +% 2_usize;
+        let data_len = seg_len - 2_usize;
+
+        if m == 0xDB_u8 {
+            // DQT (1 or more quant tables)
+            var p = data_off;
+            let end = data_off +% data_len;
+            while p < end && p < bytes.len {
+                let info = bytes[p];
+                p = p +% 1_usize;
+                let pq = info >> 4_u8;
+                let tq = (info & 0x0F_u8).widen.[usize]();
+                if tq >= 4_usize || pq > 1_u8 { return .CorruptData; }
+                let need: usize = if pq == 0_u8 { 64_usize } else { 128_usize };
+                if end - p < need || p > bytes.len || bytes.len - p < need { return .Truncated; }
+                var k: usize = 0_usize;
+                while k < 64_usize {
+                    let qv: u16 = if pq == 0_u8 {
+                        bytes[p +% k].widen.[u16]()
+                    } else {
+                        rd_be_u16(bytes, p +% (k *% 2_usize))
+                    };
+                    if qv == 0_u16 { return .CorruptData; }
+                    let zz = ZIGZAG[k];
+                    if zz < 64_usize { ctx.qt[tq][zz] = qv; }
+                    k = k +% 1_usize;
+                }
+                ctx.qt_valid[tq] = true;
+                p = p +% need;
+            }
+            pos = pos +% seg_len;
+        } else if m == 0xC4_u8 {
+            // DHT (1 or more Huffman tables)
+            var p = data_off;
+            let end = data_off +% data_len;
+            while p < end && p < bytes.len {
+                if end - p < 17_usize { return .Truncated; }
+                let info = bytes[p];
+                p = p +% 1_usize;
+                let tc = info >> 4_u8;
+                let th = (info & 0x0F_u8).widen.[usize]();
+                if tc > 1_u8 || th >= 4_usize { return .CorruptData; }
+                let counts = bytes.sub(p, p +% 16_usize) catch { return .Truncated; };
+                p = p +% 16_usize;
+                var total: usize = 0_usize;
+                var k: usize = 0_usize;
+                while k < 16_usize { total = total +% counts[k].widen.[usize](); k = k +% 1_usize; }
+                if total > 256_usize || end - p < total { return .CorruptData; }
+                let syms = bytes.sub(p, p +% total) catch { return .Truncated; };
+                p = p +% total;
+                if tc == 0_u8 {
+                    try huff_build(counts, syms, &mut ctx.dc_huff[th]);
+                } else {
+                    try huff_build(counts, syms, &mut ctx.ac_huff[th]);
+                }
+            }
+            pos = pos +% seg_len;
+        } else if m == 0xDD_u8 {
+            if data_len != 2_usize { return .CorruptData; }
+            ctx.restart_interval = rd_be_u16(bytes, data_off).widen.[u32]();
+            pos = pos +% seg_len;
+        } else if m == 0xE1_u8 {
+            let app1 = bytes.sub(data_off, data_off +% data_len) catch { return .Truncated; };
+            var ex = exif.ExifData.empty();
+            exif.parse_app1_into(app1, &mut ex);
+            if ex.has_exif { ctx.orientation = ex.orientation; }
+            pos = pos +% seg_len;
+        } else if m == 0xEE_u8 {
+            if data_len >= 12_usize && bytes.len >= 12_usize && data_off <= bytes.len - 12_usize
+                && bytes[data_off] == b'A' && bytes[data_off + 1_usize] == b'd'
+                && bytes[data_off + 2_usize] == b'o' && bytes[data_off + 3_usize] == b'b'
+                && bytes[data_off + 4_usize] == b'e'
+            {
+                ctx.adobe_transform = bytes[data_off + 11_usize].bitcast.[i8]();
+            }
+            pos = pos +% seg_len;
+        } else if m == 0xC0_u8 || m == 0xC1_u8 || m == 0xC2_u8 {
+            if ctx.has_sof { return .CorruptData; }
+            if data_len < 6_usize || bytes.len < 6_usize || data_off > bytes.len - 6_usize { return .Truncated; }
+            if bytes[data_off] != 8_u8 { return .Unsupported; }
+            let h = rd_be_u16(bytes, data_off +% 1_usize).widen.[u32]();
+            let w = rd_be_u16(bytes, data_off +% 3_usize).widen.[u32]();
+            let nc = bytes[data_off + 5_usize].widen.[usize]();
+            if w == 0_u32 || h == 0_u32 { return .InvalidDimensions; }
+            if nc != 1_usize && nc != 3_usize && nc != 4_usize { return .Unsupported; }
+            if data_len < 6_usize +% (nc *% 3_usize) { return .Truncated; }
+
+            // Enforce strict DecodeLimits BEFORE allocating any pixel or coefficient buffers!
+            if w > max_w || h > max_h { return .LimitExceeded; }
+            let rgba_u64 = w.widen.[u64]() *% h.widen.[u64]() *% 4_u64;
+            if rgba_u64 == 0_u64 || rgba_u64 > max_rgba_bytes.widen.[u64]() {
+                return .LimitExceeded;
+            }
+
+            ctx.width = w;
+            ctx.height = h;
+            ctx.ncomp = nc;
+            ctx.is_progressive = m == 0xC2_u8;
+            ctx.has_sof = true;
+            ctx.max_h = 1_usize;
+            ctx.max_v = 1_usize;
+
+            var ci: usize = 0_usize;
+            while ci < nc && ci < 4_usize {
+                let co = data_off +% 6_usize +% (ci *% 3_usize);
+                if bytes.len < 3_usize || co > bytes.len - 3_usize { return .Truncated; }
+                let cid = bytes[co];
+                let samp = bytes[co + 1_usize];
+                var hs = (samp >> 4_u8).widen.[usize]();
+                var vs = (samp & 0x0F_u8).widen.[usize]();
+                let qid = bytes[co + 2_usize];
+                if hs < 1_usize || hs > 4_usize || vs < 1_usize || vs > 4_usize || qid >= 4_u8 {
+                    return .CorruptData;
+                }
+                if hs *% vs > 16_usize { return .CorruptData; }
+                // ITU-T T.81 §A.2.2: single-component frames decode non-interleaved (1 block/MCU).
+                if nc == 1_usize {
+                    hs = 1_usize;
+                    vs = 1_usize;
+                }
+                ctx.comp[ci].id = cid;
+                ctx.comp[ci].h_samp = hs.trunc.[u8]();
+                ctx.comp[ci].v_samp = vs.trunc.[u8]();
+                ctx.comp[ci].qt_id = qid;
+                if hs > ctx.max_h { ctx.max_h = hs; }
+                if vs > ctx.max_v { ctx.max_v = vs; }
+                ci = ci +% 1_usize;
+            }
+
+            let mcu_w = ctx.max_h *% 8_usize;
+            let mcu_h = ctx.max_v *% 8_usize;
+            if mcu_w == 0_usize || mcu_h == 0_usize { return .CorruptData; }
+            ctx.mcu_cols = (w.widen.[usize]() +% mcu_w -% 1_usize) / mcu_w;
+            ctx.mcu_rows = (h.widen.[usize]() +% mcu_h -% 1_usize) / mcu_h;
+
+            let mh64 = ctx.max_h.widen.[u64]();
+            let mv64 = ctx.max_v.widen.[u64]();
+            var total_blocks: u64 = 0_u64;
+            ci = 0_usize;
+            while ci < nc && ci < 4_usize {
+                let hs = ctx.comp[ci].h_samp.widen.[usize]();
+                let vs = ctx.comp[ci].v_samp.widen.[usize]();
+                ctx.comp[ci].blocks_x = ctx.mcu_cols *% hs;
+                ctx.comp[ci].blocks_y = ctx.mcu_rows *% vs;
+                let comp_w = (w.widen.[u64]() *% hs.widen.[u64]() +% mh64 -% 1_u64) / mh64;
+                let comp_h = (h.widen.[u64]() *% vs.widen.[u64]() +% mv64 -% 1_u64) / mv64;
+                ctx.comp[ci].active_bx = ((comp_w +% 7_u64) >> 3_u64).trunc.[usize]();
+                ctx.comp[ci].active_by = ((comp_h +% 7_u64) >> 3_u64).trunc.[usize]();
+                ctx.comp[ci].coeff_base = (total_blocks *% 64_u64).trunc.[usize]();
+                total_blocks = total_blocks +% (ctx.comp[ci].blocks_x.widen.[u64]() *% ctx.comp[ci].blocks_y.widen.[u64]());
+                ci = ci +% 1_usize;
+            }
+
+            let coeff_bytes_u64 = total_blocks *% 128_u64;
+            if coeff_bytes_u64 > max_rgba_bytes.widen.[u64]() *% 4_u64 +% 65536_u64 || total_blocks *% 64_u64 > 0x1FFFFFFF_u64 {
+                return .LimitExceeded;
+            }
+            total_coeff_elems = (total_blocks *% 64_u64).trunc.[usize]();
+
+            // Allocate output RGBA buffer now that limits are verified
+            let rgba_bytes = rgba_u64.trunc.[usize]();
+            rgba.reserve_exact(alloc, rgba_bytes) catch { return .OutOfMemory; };
+            var zi: usize = 0_usize;
+            while zi < rgba_bytes {
+                rgba.push(alloc, 0_u8) catch { return .OutOfMemory; };
+                zi = zi +% 1_usize;
+            }
+            pos = pos +% seg_len;
+        } else if m == 0xDA_u8 {
+            // SOS
+            if !ctx.has_sof { return .CorruptData; }
+            if data_len < 4_usize || data_off >= bytes.len { return .Truncated; }
+            let ns = bytes[data_off].widen.[usize]();
+            if ns == 0_usize || ns > ctx.ncomp || ns > 4_usize || data_len != 4_usize +% (ns *% 2_usize) {
+                return .CorruptData;
+            }
+            var scan_comps: [4]usize = [0_usize; 4];
+            var si: usize = 0_usize;
+            while si < ns {
+                let so = data_off +% 1_usize +% (si *% 2_usize);
+                if bytes.len < 2_usize || so > bytes.len - 2_usize { return .Truncated; }
+                let cs = bytes[so];
+                let tdta = bytes[so + 1_usize];
+                let td = tdta >> 4_u8;
+                let ta = tdta & 0x0F_u8;
+                if td >= 4_u8 || ta >= 4_u8 { return .CorruptData; }
+                var found = false;
+                var ci: usize = 0_usize;
+                while ci < ctx.ncomp && ci < 4_usize {
+                    if ctx.comp[ci].id == cs {
+                        scan_comps[si] = ci;
+                        ctx.comp[ci].dc_ht = td;
+                        ctx.comp[ci].ac_ht = ta;
+                        found = true;
+                        break;
+                    }
+                    ci = ci +% 1_usize;
+                }
+                if !found { return .CorruptData; }
+                si = si +% 1_usize;
+            }
+
+            let tail = data_off +% 1_usize +% (ns *% 2_usize);
+            if bytes.len < 3_usize || tail > bytes.len - 3_usize { return .Truncated; }
+            let ss = bytes[tail].widen.[usize]();
+            let se = bytes[tail + 1_usize].widen.[usize]();
+            let ahal = bytes[tail + 2_usize];
+            let ah = (ahal >> 4_u8).widen.[u32]();
+            let al = (ahal & 0x0F_u8).widen.[u32]();
+            if ss > se || se >= 64_usize || ah > 13_u32 || al > 13_u32 {
+                return .CorruptData;
+            }
+            if ctx.is_progressive && ss > 0_usize && ns != 1_usize {
+                return .CorruptData;
+            }
+            if ctx.is_progressive && ss == 0_usize && se != 0_usize {
+                return .CorruptData;
+            }
+
+            let scan_start = pos +% seg_len;
+            if !ctx.is_progressive && ns == ctx.ncomp && ss == 0_usize && se == 63_usize && !used_coeffs {
+                pos = try decode_baseline_fast_scan(&mut ctx, bytes, scan_start, &scan_comps, ns, rgba.as_mut_slice());
+                decoded_fast = true;
+            } else {
+                if !used_coeffs {
+                    coeffs.reserve_exact(alloc, total_coeff_elems) catch { return .OutOfMemory; };
+                    var zi: usize = 0_usize;
+                    while zi < total_coeff_elems {
+                        coeffs.push(alloc, 0_i16) catch { return .OutOfMemory; };
+                        zi = zi +% 1_usize;
+                    }
+                    used_coeffs = true;
+                }
+                pos = try decode_scan_into_coeffs(
+                    &mut ctx, bytes, scan_start, &scan_comps, ns, ss, se, ah, al, coeffs.as_mut_slice(),
+                );
+            }
+        } else if m >= 0xC3_u8 && m <= 0xCF_u8 && m != 0xC4_u8 && m != 0xC8_u8 && m != 0xCC_u8 {
+            return .Unsupported;
+        } else {
+            pos = pos +% seg_len;
+        }
+    }
+
+    if !ctx.has_sof || (!decoded_fast && !used_coeffs) {
+        return .Truncated;
+    }
+
+    if used_coeffs {
+        // Reconstruct all MCUs via IDCT + color conversion
+        let cs = coeffs.as_slice();
+        let out_s = rgba.as_mut_slice();
+        var planes: [4][16][64]u8 = [[[0_u8; 64]; 16]; 4];
+        var my: usize = 0_usize;
+        while my < ctx.mcu_rows {
+            var mx: usize = 0_usize;
+            while mx < ctx.mcu_cols {
+                var ci: usize = 0_usize;
+                while ci < ctx.ncomp && ci < 4_usize {
+                    let hs = ctx.comp[ci].h_samp.widen.[usize]();
+                    let vs = ctx.comp[ci].v_samp.widen.[usize]();
+                    let qid = ctx.comp[ci].qt_id.widen.[usize]();
+                    if qid >= 4_usize || !ctx.qt_valid[qid] { return .CorruptData; }
+                    let stride_bx = ctx.comp[ci].blocks_x;
+                    let cbase = ctx.comp[ci].coeff_base;
+                    var v: usize = 0_usize;
+                    while v < vs {
+                        var h: usize = 0_usize;
+                        while h < hs {
+                            let bi = v *% hs +% h;
+                            let boff = cbase +% (((my *% vs +% v) *% stride_bx +% (mx *% hs +% h)) *% 64_usize);
+                            let blk = cs.sub(boff, boff +% 64_usize) catch { return .CorruptData; };
+                            if bi < 16_usize {
+                                idct_8x8(blk, &ctx.qt[qid], &mut planes[ci][bi]);
+                            }
+                            h = h +% 1_usize;
+                        }
+                        v = v +% 1_usize;
+                    }
+                    ci = ci +% 1_usize;
+                }
+                write_mcu_to_rgba(&ctx, mx, my, &planes, out_s);
+                mx = mx +% 1_usize;
+            }
+            my = my +% 1_usize;
+        }
+    }
+
+    coeffs.destroy(alloc);
+    return JpegDecoded.{
+        width: ctx.width,
+        height: ctx.height,
+        orientation: ctx.orientation,
+        rgba: rgba,
+    };
+}

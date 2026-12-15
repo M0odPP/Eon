@@ -1,0 +1,1549 @@
+module eon_archive_tests.main;
+
+import core.col;
+import std.rt;
+import std.fs;
+import eon_archive.lib as arc;
+import eon_archive.security as sec;
+import eon_archive.inflate as inf;
+import eon_archive.deflate as def;
+import eon_archive.zlib as zlb;
+import eon_archive.gzip as gz;
+import eon_archive.tar as tr;
+import eon_archive.zip as zp;
+
+// ============================================================================
+// Comprehensive Unit, Host Interop, Adversarial Security & 10k Fuzz Suite
+// for `libs/eon_archive`
+// ============================================================================
+
+fn fail(msg: *str) -> i32 {
+    rt.eprint_str("FAIL: ");
+    rt.eprint_str(msg);
+    rt.eprint_nl();
+    return 1_i32;
+}
+
+fn bytes_eq(a: *[u8], b: *[u8]) -> bool {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+struct Rng {
+    state: u64;
+}
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        return Rng.{ state: if seed == 0_u64 { 0x9E3779B97F4A7C15_u64 } else { seed } };
+    }
+
+    fn next_u64(self: *mut Self) -> u64 {
+        var x = self.state;
+        x = x ^ (x >> 12_u64);
+        x = x ^ (x <<% 25_u64);
+        x = x ^ (x >> 27_u64);
+        self.state = x;
+        return x *% 0x2545F4914F6CDD1D_u64;
+    }
+
+    fn next_u8(self: *mut Self) -> u8 {
+        return (self.next_u64() >> 56_u64).trunc.[u8]();
+    }
+}
+
+fn push_le16(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u16) -> !OutOfMemory {
+    try out.push(alloc, (v & 0xFF_u16).trunc.[u8]());
+    try out.push(alloc, ((v >> 8_u16) & 0xFF_u16).trunc.[u8]());
+    return;
+}
+
+fn push_le32(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u32) -> !OutOfMemory {
+    try out.push(alloc, (v & 0xFF_u32).trunc.[u8]());
+    try out.push(alloc, ((v >> 8_u32) & 0xFF_u32).trunc.[u8]());
+    try out.push(alloc, ((v >> 16_u32) & 0xFF_u32).trunc.[u8]());
+    try out.push(alloc, ((v >> 24_u32) & 0xFF_u32).trunc.[u8]());
+    return;
+}
+
+// ============================================================================
+// 1. Format Detection & Routing Matrix Tests
+// ============================================================================
+
+fn test_format_detection() -> bool {
+    let empty = "".as_bytes();
+    if arc.detect_format("release.tar.gz".as_bytes(), empty) != .TarGz { return false; }
+    if arc.detect_format("ARCHIVE.TAR.GZ".as_bytes(), empty) != .TarGz { return false; }
+    if arc.detect_format("bundle.tgz".as_bytes(), empty) != .TarGz { return false; }
+    if arc.detect_format("backup.tar.xz".as_bytes(), empty) != .TarXz { return false; }
+    if arc.detect_format("backup.txz".as_bytes(), empty) != .TarXz { return false; }
+    if arc.detect_format("data.tar.zst".as_bytes(), empty) != .TarZst { return false; }
+    if arc.detect_format("data.tzst".as_bytes(), empty) != .TarZst { return false; }
+    if arc.detect_format("src.tar.bz2".as_bytes(), empty) != .TarBz2 { return false; }
+    if arc.detect_format("src.tbz2".as_bytes(), empty) != .TarBz2 { return false; }
+    if arc.detect_format("app.zip".as_bytes(), empty) != .Zip { return false; }
+    if arc.detect_format("lib.jar".as_bytes(), empty) != .Zip { return false; }
+    if arc.detect_format("comic.cbz".as_bytes(), empty) != .Zip { return false; }
+    if arc.detect_format("plain.tar".as_bytes(), empty) != .Tar { return false; }
+    if arc.detect_format("log.gz".as_bytes(), empty) != .Gzip { return false; }
+    if arc.detect_format("icon.svgz".as_bytes(), empty) != .Gzip { return false; }
+    if arc.detect_format("big.7z".as_bytes(), empty) != .SevenZip { return false; }
+    if arc.detect_format("old.rar".as_bytes(), empty) != .Rar { return false; }
+    if arc.detect_format("book.cbr".as_bytes(), empty) != .Rar { return false; }
+    if arc.detect_format("kernel.xz".as_bytes(), empty) != .Xz { return false; }
+    if arc.detect_format("dump.zst".as_bytes(), empty) != .Zst { return false; }
+    if arc.detect_format("old.bz2".as_bytes(), empty) != .Bz2 { return false; }
+    if arc.detect_format("readme.txt".as_bytes(), empty) != .Unknown { return false; }
+
+    // Magic cross-check & compound preservation
+    let zip_magic: [4]u8 = [0x50_u8, 0x4B_u8, 0x03_u8, 0x04_u8];
+    let gz_magic: [4]u8  = [0x1F_u8, 0x8B_u8, 0x08_u8, 0x00_u8];
+    let sz_magic: [6]u8  = [0x37_u8, 0x7A_u8, 0xBC_u8, 0xAF_u8, 0x27_u8, 0x1C_u8];
+    let rar_magic: [6]u8 = [0x52_u8, 0x61_u8, 0x72_u8, 0x21_u8, 0x1A_u8, 0x07_u8];
+    let xz_magic: [6]u8  = [0xFD_u8, 0x37_u8, 0x7A_u8, 0x58_u8, 0x5A_u8, 0x00_u8];
+    let zst_magic: [4]u8 = [0x28_u8, 0xB5_u8, 0x2F_u8, 0xFD_u8];
+    let bz2_magic: [4]u8 = [0x42_u8, 0x5A_u8, 0x68_u8, 0x39_u8];
+
+    // Compound preserved when outer magic matches
+    if arc.detect_format("pkg.tar.gz".as_bytes(), &gz_magic) != .TarGz { return false; }
+    if arc.detect_format("pkg.tar.xz".as_bytes(), &xz_magic) != .TarXz { return false; }
+    if arc.detect_format("pkg.tar.zst".as_bytes(), &zst_magic) != .TarZst { return false; }
+    if arc.detect_format("pkg.tar.bz2".as_bytes(), &bz2_magic) != .TarBz2 { return false; }
+
+    // Misnamed files detected via magic
+    if arc.detect_format("disguised.tar".as_bytes(), &zip_magic) != .Zip { return false; }
+    if arc.detect_format("disguised.zip".as_bytes(), &gz_magic) != .Gzip { return false; }
+    if arc.detect_format("noext".as_bytes(), &sz_magic) != .SevenZip { return false; }
+    if arc.detect_format("noext".as_bytes(), &rar_magic) != .Rar { return false; }
+
+    // Pure-Eon routing matrix
+    if !arc.is_pure_eon_format(.Zip) { return false; }
+    if !arc.is_pure_eon_format(.Tar) { return false; }
+    if !arc.is_pure_eon_format(.TarGz) { return false; }
+    if !arc.is_pure_eon_format(.Gzip) { return false; }
+    if arc.is_pure_eon_format(.SevenZip) { return false; }
+    if arc.is_pure_eon_format(.Rar) { return false; }
+    if arc.is_pure_eon_format(.TarXz) { return false; }
+    if arc.is_pure_eon_format(.TarZst) { return false; }
+    if arc.is_pure_eon_format(.TarBz2) { return false; }
+    if arc.is_pure_eon_format(.Unknown) { return false; }
+    return true;
+}
+
+// ============================================================================
+// 2. RFC 1951 Inflate + Deflate (Levels 0, 1, 6, 9) & RFC 1950 Zlib
+// ============================================================================
+
+fn roundtrip_deflate_all_levels(alloc: *mut AllocCap, data: *[u8]) -> bool {
+    let levels: [4]u8 = [0_u8, 1_u8, 6_u8, 9_u8];
+    let lim = sec.ArchiveLimits.default();
+    var li: usize = 0_usize;
+    while li < 4_usize {
+        let lvl = levels[li];
+        var comp = col.DynBuf.[u8].init(alloc, 64_usize) catch { return false; };
+        errdefer comp.destroy(alloc);
+        def.deflate_compress(alloc, data, lvl, &mut comp) catch {
+            comp.destroy(alloc);
+            return false;
+        };
+
+        var dec = col.DynBuf.[u8].init(alloc, 64_usize) catch {
+            comp.destroy(alloc);
+            return false;
+        };
+        errdefer dec.destroy(alloc);
+        let res = inf.inflate_into(alloc, comp.as_slice(), 0_usize, &lim, &mut dec) catch {
+            dec.destroy(alloc);
+            comp.destroy(alloc);
+            return false;
+        };
+
+        let ok = (res.bytes_written == data.len)
+            && (res.bytes_consumed == comp.len())
+            && bytes_eq(dec.as_slice(), data);
+        dec.destroy(alloc);
+        comp.destroy(alloc);
+        if !ok {
+            return false;
+        }
+        li = li +% 1_usize;
+    }
+    return true;
+}
+
+fn test_deflate_inflate_and_zlib(alloc: *mut AllocCap) -> bool {
+    // 2a. Empty and tiny payloads
+    if !roundtrip_deflate_all_levels(alloc, "".as_bytes()) { return false; }
+    if !roundtrip_deflate_all_levels(alloc, "A".as_bytes()) { return false; }
+    if !roundtrip_deflate_all_levels(alloc, "AB".as_bytes()) { return false; }
+    if !roundtrip_deflate_all_levels(alloc, "ABC".as_bytes()) { return false; }
+    if !roundtrip_deflate_all_levels(alloc, "Hello, Eon Archive World! Hello, Eon Archive World!".as_bytes()) { return false; }
+
+    // 2b. Repetitive payload stressing overlapping LZ77 copies (dist < len) and RLE (dist == 1)
+    var rep = col.DynBuf.[u8].init(alloc, 40960_usize) catch { return false; };
+    defer rep.destroy(alloc);
+    var i: usize = 0_usize;
+    while i < 10000_usize {
+        rep.push_slice(alloc, "RixFiles-Eon-v0.2\n".as_bytes()) catch { return false; };
+        i = i +% 1_usize;
+    }
+    if !roundtrip_deflate_all_levels(alloc, rep.as_slice()) { return false; }
+
+    // Verify level 9 compresses strictly smaller than level 0 on repetitive text
+    let c0 = def.deflate_compress_buf(alloc, rep.as_slice(), 0_u8) catch { return false; };
+    defer c0.destroy(alloc);
+    let c9 = def.deflate_compress_buf(alloc, rep.as_slice(), 9_u8) catch { return false; };
+    defer c9.destroy(alloc);
+    if c9.len() >= c0.len() / 20_usize {
+        return false; // Expect >20x compression on repetitive text!
+    }
+
+    // 2c. High-entropy incompressible payload (>65535 bytes -> multi-stored-block fallback!)
+    var rnd_buf = col.DynBuf.[u8].init(alloc, 70000_usize) catch { return false; };
+    defer rnd_buf.destroy(alloc);
+    var rng = Rng.new(0xCAFEBABE12345678_u64);
+    i = 0_usize;
+    while i < 70000_usize {
+        rnd_buf.push(alloc, rng.next_u8()) catch { return false; };
+        i = i +% 1_usize;
+    }
+    if !roundtrip_deflate_all_levels(alloc, rnd_buf.as_slice()) { return false; }
+
+    // Verify incompressible data doesn't blow up (stored fallback <= raw + 32 bytes)
+    let c_rnd = def.deflate_compress_buf(alloc, rnd_buf.as_slice(), 6_u8) catch { return false; };
+    defer c_rnd.destroy(alloc);
+    if c_rnd.len() > 70032_usize {
+        return false;
+    }
+
+    // 2d. Skewed Fibonacci-like symbol frequencies (stresses 15-bit Huffman Kraft balancing!)
+    var fib_buf = col.DynBuf.[u8].init(alloc, 50000_usize) catch { return false; };
+    defer fib_buf.destroy(alloc);
+    var f_prev: usize = 1_usize;
+    var f_cur: usize = 1_usize;
+    var sym: u8 = 0_u8;
+    while sym < 24_u8 {
+        var cnt: usize = 0_usize;
+        while cnt < f_cur && fib_buf.len() < 48000_usize {
+            fib_buf.push(alloc, sym) catch { return false; };
+            cnt = cnt +% 1_usize;
+        }
+        let nxt = f_prev +% f_cur;
+        f_prev = f_cur;
+        f_cur = nxt;
+        sym = sym +% 1_u8;
+    }
+    // Add all remaining byte values once each to maximize tree depth
+    var b_i: u16 = 24_u16;
+    while b_i < 256_u16 {
+        fib_buf.push(alloc, b_i.trunc.[u8]()) catch { return false; };
+        b_i = b_i +% 1_u16;
+    }
+    if !roundtrip_deflate_all_levels(alloc, fib_buf.as_slice()) { return false; }
+
+    // 2e. Adler-32 RFC 1950 test vectors & Zlib round-trip + corruption rejection
+    if zlb.adler32("".as_bytes()) != 1_u32 { return false; }
+    if zlb.adler32("Wikipedia".as_bytes()) != 0x11E60398_u32 { return false; }
+    var ad = zlb.Adler32.new();
+    ad.update("Wiki".as_bytes());
+    ad.update("pedia".as_bytes());
+    if ad.finish() != 0x11E60398_u32 { return false; }
+
+    var zout = col.DynBuf.[u8].init(alloc, 256_usize) catch { return false; };
+    defer zout.destroy(alloc);
+    zlb.zlib_compress(alloc, fib_buf.as_slice(), 6_u8, &mut zout) catch { return false; };
+    let lim = sec.ArchiveLimits.default();
+    let zdec = zlb.zlib_decompress(alloc, zout.as_slice(), &lim) catch { return false; };
+    defer zdec.destroy(alloc);
+    if !bytes_eq(zdec.as_slice(), fib_buf.as_slice()) { return false; }
+
+    // Flip Adler-32 last byte -> must reject with .ChecksumMismatch
+    let zs_mut = zout.as_mut_slice();
+    if zs_mut.len > 0_usize {
+        zs_mut[zs_mut.len - 1_usize] = zs_mut[zs_mut.len - 1_usize] ^ 0x01_u8;
+    }
+    var bad_chk = false;
+    let zres = zlb.zlib_decompress(alloc, zout.as_slice(), &lim) catch |e| {
+        bad_chk = e == .ChecksumMismatch;
+        col.DynBuf.[u8].init(alloc, 0_usize) catch { return false; }
+    };
+    zres.destroy(alloc);
+    if !bad_chk { return false; }
+
+    return true;
+}
+
+// ============================================================================
+// 3. RFC 1952 Multi-Member Gzip Tests
+// ============================================================================
+
+fn test_gzip_multi_member(alloc: *mut AllocCap) -> bool {
+    let part1 = "First member of concatenated RFC 1952 gzip stream.\n".as_bytes();
+    var part2 = col.DynBuf.[u8].init(alloc, 8192_usize) catch { return false; };
+    defer part2.destroy(alloc);
+    var i: usize = 0_usize;
+    while i < 200_usize {
+        part2.push_slice(alloc, "0123456789abcdef-member2-payload-".as_bytes()) catch { return false; };
+        i = i +% 1_usize;
+    }
+    let part3 = "Final member #3 (level 9)!".as_bytes();
+
+    var concat_gz = col.DynBuf.[u8].init(alloc, 512_usize) catch { return false; };
+    defer concat_gz.destroy(alloc);
+    gz.gzip_compress_with_meta(alloc, part1, "part1.txt".as_bytes(), 1700000000_u32, 0_u8, &mut concat_gz) catch { return false; };
+    gz.gzip_compress_with_meta(alloc, part2.as_slice(), "part2.bin".as_bytes(), 1700000001_u32, 6_u8, &mut concat_gz) catch { return false; };
+    gz.gzip_compress(alloc, part3, 9_u8, &mut concat_gz) catch { return false; };
+
+    var expected = col.DynBuf.[u8].init(alloc, 10000_usize) catch { return false; };
+    defer expected.destroy(alloc);
+    expected.push_slice(alloc, part1) catch { return false; };
+    expected.push_slice(alloc, part2.as_slice()) catch { return false; };
+    expected.push_slice(alloc, part3) catch { return false; };
+
+    var out = col.DynBuf.[u8].init(alloc, 256_usize) catch { return false; };
+    defer out.destroy(alloc);
+    gz.gzip_decompress_multi(alloc, concat_gz.as_slice(), sec.ArchiveLimits.default(), &mut out) catch { return false; };
+    if !bytes_eq(out.as_slice(), expected.as_slice()) {
+        return false;
+    }
+
+    // Verify header metadata parsing
+    let hdr = gz.parse_gzip_header(concat_gz.as_slice()) catch { return false; };
+    if hdr.mtime != 1700000000_u32 || !hdr.has_fname || hdr.fname_len != 9_usize {
+        return false;
+    }
+
+    // Corrupt CRC32 in last member -> must reject with .ChecksumMismatch
+    let gmut = concat_gz.as_mut_slice();
+    if gmut.len >= 8_usize {
+        gmut[gmut.len - 8_usize] = gmut[gmut.len - 8_usize] ^ 0xFF_u8;
+    }
+    var got_crc_err = false;
+    out.clear();
+    gz.gzip_decompress_multi(alloc, concat_gz.as_slice(), sec.ArchiveLimits.default(), &mut out) catch |e| {
+        got_crc_err = e == .ChecksumMismatch;
+    };
+    if !got_crc_err {
+        return false;
+    }
+
+    // Fix CRC32, corrupt ISIZE -> must reject with .ChecksumMismatch
+    let gmut2 = concat_gz.as_mut_slice();
+    if gmut2.len >= 8_usize {
+        gmut2[gmut2.len - 8_usize] = gmut2[gmut2.len - 8_usize] ^ 0xFF_u8;
+        gmut2[gmut2.len - 4_usize] = gmut2[gmut2.len - 4_usize] ^ 0x01_u8;
+    }
+    var got_isize_err = false;
+    out.clear();
+    gz.gzip_decompress_multi(alloc, concat_gz.as_slice(), sec.ArchiveLimits.default(), &mut out) catch |e| {
+        got_isize_err = e == .ChecksumMismatch;
+    };
+    if !got_isize_err {
+        return false;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 4. TAR (USTAR, GNU 'L', PAX 'x'/'g', Special Skip & SUID Strip)
+// ============================================================================
+
+fn emit_raw_tar_hdr(
+    alloc: *mut AllocCap,
+    out: *mut col.DynBuf[u8],
+    name: *[u8],
+    mode_octal: *str,
+    size: usize,
+    typeflag: u8,
+) -> !OutOfMemory {
+    var hdr: [512]u8 = [0_u8; 512];
+    var i: usize = 0_usize;
+    while i < name.len && i < 100_usize {
+        hdr[i] = name[i];
+        i = i +% 1_usize;
+    }
+    let mb = mode_octal.as_bytes();
+    i = 0_usize;
+    while i < mb.len && i < 7_usize {
+        hdr[100_usize +% i] = mb[i];
+        i = i +% 1_usize;
+    }
+    // uid/gid = 0
+    hdr[108_usize] = 0x30_u8;
+    hdr[116_usize] = 0x30_u8;
+    // size in 11 octal digits
+    var sv = size.widen.[u64]();
+    var k: usize = 11_usize;
+    while k > 0_usize {
+        k = k - 1_usize;
+        hdr[124_usize +% k] = 0x30_u8 +% (sv & 7_u64).trunc.[u8]();
+        sv = sv >> 3_u64;
+    }
+    hdr[136_usize] = 0x30_u8; // mtime
+    i = 148_usize;
+    while i < 156_usize { hdr[i] = 0x20_u8; i = i +% 1_usize; }
+    hdr[156_usize] = typeflag;
+    hdr[257_usize] = 0x75_u8; hdr[258_usize] = 0x73_u8; hdr[259_usize] = 0x74_u8;
+    hdr[260_usize] = 0x61_u8; hdr[261_usize] = 0x72_u8; hdr[262_usize] = 0x00_u8;
+    hdr[263_usize] = 0x30_u8; hdr[264_usize] = 0x30_u8;
+
+    var sum: u64 = 0_u64;
+    i = 0_usize;
+    while i < 512_usize {
+        sum = sum +% hdr[i].widen.[u64]();
+        i = i +% 1_usize;
+    }
+    k = 6_usize;
+    while k > 0_usize {
+        k = k - 1_usize;
+        hdr[148_usize +% k] = 0x30_u8 +% (sum & 7_u64).trunc.[u8]();
+        sum = sum >> 3_u64;
+    }
+    hdr[154_usize] = 0_u8;
+    hdr[155_usize] = 0x20_u8;
+    try out.push_slice(alloc, &hdr);
+    return;
+}
+
+fn pad_tar_512(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], n: usize) -> !OutOfMemory {
+    let rem = n & 511_usize;
+    if rem > 0_usize {
+        let pad = 512_usize - rem;
+        var j: usize = 0_usize;
+        while j < pad {
+            try out.push(alloc, 0_u8);
+            j = j +% 1_usize;
+        }
+    }
+    return;
+}
+
+fn test_tar_codec(alloc: *mut AllocCap) -> bool {
+    // 4a. TarBuilder round-trip including automatic PAX 'x' header (>100-byte path!)
+    var tb = tr.TarBuilder.init(alloc) catch { return false; };
+    defer tb.destroy(alloc);
+
+    let long_path = "project_root/sub_alpha/sub_beta/sub_gamma/sub_delta/sub_epsilon/very_long_nested_directory_name/2026-12-06T14:32:00.log".as_bytes();
+    let payload1 = "Small file content in USTAR.".as_bytes();
+    let payload2 = "Long PAX path payload verified byte-exact!".as_bytes();
+
+    tb.add_dir(alloc, "project_root".as_bytes(), 0x1ED_u32, 1733500000_i64) catch { return false; };
+    tb.add_file(alloc, "project_root/hello.txt".as_bytes(), payload1, 0x1A4_u32, 1733500001_i64) catch { return false; };
+    tb.add_file(alloc, long_path, payload2, 0x1ED_u32, 1733500002_i64) catch { return false; };
+
+    var tar_bytes = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return false; };
+    defer tar_bytes.destroy(alloc);
+    tb.finish(alloc, &mut tar_bytes) catch { return false; };
+
+    let tidx = tr.parse_tar_buffer(alloc, tar_bytes.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer tidx.destroy(alloc);
+
+    if tidx.len() != 3_usize { return false; }
+    let p0 = tidx.entry_path(0_usize) orelse { return false; };
+    let p1 = tidx.entry_path(1_usize) orelse { return false; };
+    let p2 = tidx.entry_path(2_usize) orelse { return false; };
+    if !bytes_eq(p0, "project_root".as_bytes()) { return false; }
+    if !bytes_eq(p1, "project_root/hello.txt".as_bytes()) { return false; }
+    if !bytes_eq(p2, long_path) { return false; }
+
+    var ext = col.DynBuf.[u8].init(alloc, 64_usize) catch { return false; };
+    defer ext.destroy(alloc);
+    tr.extract_tar_entry(alloc, tar_bytes.as_slice(), &tidx, 2_usize, sec.ArchiveLimits.default(), &mut ext) catch { return false; };
+    if !bytes_eq(ext.as_slice(), payload2) { return false; }
+
+    // Smart extract must classify SingleRootDir
+    if sec.analyze_smart_extract(tidx.entries.as_slice(), tidx.path_arena.as_slice()) != .SingleRootDir {
+        return false;
+    }
+
+    // 4b. GNU 'L' LongName + SUID 04755 stripping + Symlink/Hardlink/FIFO/Device skipping
+    var syn = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return false; };
+    defer syn.destroy(alloc);
+
+    let gnu_name = "gnu_long_root/dir_a/dir_b/dir_c/dir_d/dir_e/dir_f/dir_g/dir_h/dir_i/dir_j/dir_k/gnu_long_filename_test_exceeds_100_bytes.txt".as_bytes();
+    emit_raw_tar_hdr(alloc, &mut syn, "././@LongLink".as_bytes(), "0000644", gnu_name.len +% 1_usize, 0x4C_u8) catch { return false; };
+    syn.push_slice(alloc, gnu_name) catch { return false; };
+    syn.push(alloc, 0_u8) catch { return false; };
+    pad_tar_512(alloc, &mut syn, gnu_name.len +% 1_usize) catch { return false; };
+
+    // Regular file with SUID 04755!
+    let suid_data = "suid-test".as_bytes();
+    emit_raw_tar_hdr(alloc, &mut syn, "truncated".as_bytes(), "0004755", suid_data.len, 0x30_u8) catch { return false; };
+    syn.push_slice(alloc, suid_data) catch { return false; };
+    pad_tar_512(alloc, &mut syn, suid_data.len) catch { return false; };
+
+    // Special entries: symlink ('2'), hardlink ('1'), char ('3'), block ('4'), FIFO ('6')
+    emit_raw_tar_hdr(alloc, &mut syn, "evil_sym".as_bytes(), "0000777", 0_usize, 0x32_u8) catch { return false; };
+    emit_raw_tar_hdr(alloc, &mut syn, "evil_hard".as_bytes(), "0000644", 0_usize, 0x31_u8) catch { return false; };
+    emit_raw_tar_hdr(alloc, &mut syn, "evil_chr".as_bytes(), "0000600", 0_usize, 0x33_u8) catch { return false; };
+    emit_raw_tar_hdr(alloc, &mut syn, "evil_blk".as_bytes(), "0000600", 0_usize, 0x34_u8) catch { return false; };
+    emit_raw_tar_hdr(alloc, &mut syn, "evil_fifo".as_bytes(), "0000600", 0_usize, 0x36_u8) catch { return false; };
+
+    // EOF zero blocks
+    let z512: [512]u8 = [0_u8; 512];
+    syn.push_slice(alloc, &z512) catch { return false; };
+    syn.push_slice(alloc, &z512) catch { return false; };
+
+    let sidx = tr.parse_tar_buffer(alloc, syn.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer sidx.destroy(alloc);
+    if sidx.len() != 1_usize || sidx.skipped_special_count != 5_u32 {
+        return false;
+    }
+    let gp = sidx.entry_path(0_usize) orelse { return false; };
+    if !bytes_eq(gp, gnu_name) { return false; }
+    let s_es = sidx.entries.as_slice();
+    if s_es.len != 1_usize { return false; }
+    let e0 = s_es[0_usize];
+    if e0.unix_mode != 0x1ED_u32 { // 04755 stripped to 0755!
+        return false;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 5. ZIP & ZIP64 + Unified ArchiveIndex (.zip, .tar, .tar.gz, .gz)
+// ============================================================================
+
+fn test_zip_and_unified(alloc: *mut AllocCap) -> bool {
+    // 5a. Standard ZIP (Store + Deflate + UTF-8 + Unix mode + mtime)
+    var zb = zp.ZipBuilder.init(alloc) catch { return false; };
+    defer zb.destroy(alloc);
+
+    let utf8_name = "bundle/docs/caf\u{00E9}-2026-12-06T14:32:00.log".as_bytes();
+    var big_txt = col.DynBuf.[u8].init(alloc, 16384_usize) catch { return false; };
+    defer big_txt.destroy(alloc);
+    var i: usize = 0_usize;
+    while i < 400_usize {
+        big_txt.push_slice(alloc, "Eon pure ZIP deflate payload line with repeated tokens!\n".as_bytes()) catch { return false; };
+        i = i +% 1_usize;
+    }
+    let tiny = "stored-ok".as_bytes();
+
+    zb.add_dir(alloc, "bundle".as_bytes(), 0x1ED_u32, 1733501000_i64) catch { return false; };
+    zb.add_file(alloc, "bundle/store.txt".as_bytes(), tiny, 0x1A4_u32, 1733501001_i64, 0_u8) catch { return false; };
+    zb.add_file(alloc, utf8_name, big_txt.as_slice(), 0x9ED_u32, 1733501002_i64, 6_u8) catch { return false; }; // SUID 04755 stripped!
+
+    var zip_bytes = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return false; };
+    defer zip_bytes.destroy(alloc);
+    zb.finish(alloc, &mut zip_bytes) catch { return false; };
+
+    let zidx = zp.parse_zip_buffer(alloc, zip_bytes.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer zidx.destroy(alloc);
+    if zidx.len() != 3_usize || zidx.encrypted_count != 0_u32 || zidx.has_unsupported_method {
+        return false;
+    }
+    let zp2 = zidx.entry_path(2_usize) orelse { return false; };
+    if !bytes_eq(zp2, utf8_name) { return false; }
+    let z_es = zidx.entries.as_slice();
+    if z_es.len != 3_usize { return false; }
+    let ze2 = z_es[2_usize];
+    if ze2.method != 8_u16 || ze2.unix_mode != 0x1ED_u32 || ze2.mtime_unix != 1733501002_i64 {
+        return false;
+    }
+
+    var ext = col.DynBuf.[u8].init(alloc, 256_usize) catch { return false; };
+    defer ext.destroy(alloc);
+    zp.extract_zip_entry(alloc, zip_bytes.as_slice(), &zidx, 2_usize, sec.ArchiveLimits.default(), &mut ext) catch { return false; };
+    if !bytes_eq(ext.as_slice(), big_txt.as_slice()) { return false; }
+
+    // 5b. ZIP64 forced round-trip (ZIP64 Extra + ZIP64 EOCD Record + ZIP64 EOCD Locator)
+    var z64b = zp.ZipBuilder.init(alloc) catch { return false; };
+    defer z64b.destroy(alloc);
+    z64b.force_zip64 = true;
+    z64b.add_file(alloc, "z64/item.dat".as_bytes(), big_txt.as_slice(), 0x1A4_u32, 1733502000_i64, 9_u8) catch { return false; };
+    var z64_bytes = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return false; };
+    defer z64_bytes.destroy(alloc);
+    z64b.finish(alloc, &mut z64_bytes) catch { return false; };
+
+    let z64_idx = zp.parse_zip_buffer(alloc, z64_bytes.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer z64_idx.destroy(alloc);
+    if z64_idx.len() != 1_usize { return false; }
+    ext.clear();
+    zp.extract_zip_entry(alloc, z64_bytes.as_slice(), &z64_idx, 0_usize, sec.ArchiveLimits.default(), &mut ext) catch { return false; };
+    if !bytes_eq(ext.as_slice(), big_txt.as_slice()) { return false; }
+
+    // 5c. Synthetic ZIP with encrypted entry, unsupported method (LZMA 14), & Unix symlink (skipped!)
+    var adv_zip = col.DynBuf.[u8].init(alloc, 512_usize) catch { return false; };
+    defer adv_zip.destroy(alloc);
+    let e1_name = "secret.txt".as_bytes();
+    let e2_name = "lzma.bin".as_bytes();
+    let e3_name = "sym_link".as_bytes();
+    // 3 minimal LFHs (30 + name_len)
+    let off1: u32 = 0_u32;
+    push_le32(alloc, &mut adv_zip, 0x04034B50_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x0801_u16) catch { return false; }; // Encrypted + UTF-8
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, e1_name.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    adv_zip.push_slice(alloc, e1_name) catch { return false; };
+
+    let off2: u32 = adv_zip.len().trunc.[u32]();
+    push_le32(alloc, &mut adv_zip, 0x04034B50_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 63_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 14_u16) catch { return false; }; // LZMA
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, e2_name.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    adv_zip.push_slice(alloc, e2_name) catch { return false; };
+
+    let off3: u32 = adv_zip.len().trunc.[u32]();
+    push_le32(alloc, &mut adv_zip, 0x04034B50_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, e3_name.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    adv_zip.push_slice(alloc, e3_name) catch { return false; };
+
+    let cd_off: u32 = adv_zip.len().trunc.[u32]();
+    // CDFH 1: Encrypted
+    push_le32(alloc, &mut adv_zip, 0x02014B50_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x0314_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x0801_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, e1_name.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0x81A40000_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, off1) catch { return false; };
+    adv_zip.push_slice(alloc, e1_name) catch { return false; };
+
+    // CDFH 2: LZMA method 14
+    push_le32(alloc, &mut adv_zip, 0x02014B50_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x033F_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 63_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 14_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, e2_name.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0x81A40000_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, off2) catch { return false; };
+    adv_zip.push_slice(alloc, e2_name) catch { return false; };
+
+    // CDFH 3: Unix Symlink (S_IFLNK = 0xA000 << 16 = 0xA1FF0000) -> MUST BE SKIPPED!
+    push_le32(alloc, &mut adv_zip, 0x02014B50_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x0314_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, e3_name.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, 0xA1FF0000_u32) catch { return false; };
+    push_le32(alloc, &mut adv_zip, off3) catch { return false; };
+    adv_zip.push_slice(alloc, e3_name) catch { return false; };
+
+    let cd_sz = adv_zip.len().trunc.[u32]() -% cd_off;
+    push_le32(alloc, &mut adv_zip, 0x06054B50_u32) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 3_u16) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 3_u16) catch { return false; };
+    push_le32(alloc, &mut adv_zip, cd_sz) catch { return false; };
+    push_le32(alloc, &mut adv_zip, cd_off) catch { return false; };
+    push_le16(alloc, &mut adv_zip, 0_u16) catch { return false; };
+
+    let adv_idx = zp.parse_zip_buffer(alloc, adv_zip.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer adv_idx.destroy(alloc);
+    if adv_idx.len() != 2_usize || adv_idx.skipped_special != 1_u32
+        || adv_idx.encrypted_count != 1_u32 || !adv_idx.has_unsupported_method
+    {
+        return false;
+    }
+    var got_pw = false;
+    ext.clear();
+    zp.extract_zip_entry(alloc, adv_zip.as_slice(), &adv_idx, 0_usize, sec.ArchiveLimits.default(), &mut ext) catch |e| {
+        got_pw = e == .PasswordRequired;
+    };
+    if !got_pw { return false; }
+
+    var got_unsup = false;
+    ext.clear();
+    zp.extract_zip_entry(alloc, adv_zip.as_slice(), &adv_idx, 1_usize, sec.ArchiveLimits.default(), &mut ext) catch |e| {
+        got_unsup = e == .UnsupportedFormat;
+    };
+    if !got_unsup { return false; }
+
+    // 5d. Unified ArchiveIndex across .zip, .tar, .tar.gz, .gz
+    let u_zip = arc.open_archive_bytes(alloc, .Zip, zip_bytes.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer u_zip.destroy(alloc);
+    ext.clear();
+    arc.extract_member_bytes(alloc, &u_zip, zip_bytes.as_slice(), 1_usize, sec.ArchiveLimits.default(), &mut ext) catch { return false; };
+    if !bytes_eq(ext.as_slice(), tiny) { return false; }
+
+    var tb = tr.TarBuilder.init(alloc) catch { return false; };
+    defer tb.destroy(alloc);
+    tb.add_file(alloc, "notes.txt".as_bytes(), "hello tar.gz".as_bytes(), 0x1A4_u32, 1733503000_i64) catch { return false; };
+    var tar_raw = col.DynBuf.[u8].init(alloc, 2048_usize) catch { return false; };
+    defer tar_raw.destroy(alloc);
+    tb.finish(alloc, &mut tar_raw) catch { return false; };
+
+    var tgz_bytes = col.DynBuf.[u8].init(alloc, 512_usize) catch { return false; };
+    defer tgz_bytes.destroy(alloc);
+    gz.gzip_compress(alloc, tar_raw.as_slice(), 6_u8, &mut tgz_bytes) catch { return false; };
+
+    let u_tgz = arc.open_archive_bytes_named(alloc, "release.tar.gz".as_bytes(), tgz_bytes.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer u_tgz.destroy(alloc);
+    if u_tgz.format != .TarGz || u_tgz.len() != 1_usize || u_tgz.smart_extract_kind() != .SingleBareFile {
+        return false;
+    }
+    ext.clear();
+    arc.extract_member_bytes(alloc, &u_tgz, tgz_bytes.as_slice(), 0_usize, sec.ArchiveLimits.default(), &mut ext) catch { return false; };
+    if !bytes_eq(ext.as_slice(), "hello tar.gz".as_bytes()) { return false; }
+
+    var gz_single = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+    defer gz_single.destroy(alloc);
+    gz.gzip_compress(alloc, "single-gz-payload".as_bytes(), 6_u8, &mut gz_single) catch { return false; };
+    let u_gz = arc.open_archive_bytes_named(alloc, "server.log.gz".as_bytes(), gz_single.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer u_gz.destroy(alloc);
+    if u_gz.format != .Gzip || u_gz.len() != 1_usize { return false; }
+    let gname = u_gz.entry_path(0_usize) orelse { return false; };
+    if !bytes_eq(gname, "server.log".as_bytes()) { return false; }
+    ext.clear();
+    arc.extract_member_bytes(alloc, &u_gz, gz_single.as_slice(), 0_usize, sec.ArchiveLimits.default(), &mut ext) catch { return false; };
+    if !bytes_eq(ext.as_slice(), "single-gz-payload".as_bytes()) { return false; }
+
+    // 5e. CP437 fallback (GPBF bit 11 == 0, CP437 0x82 -> UTF-8 é 0xC3 0xA9) & ZIP CRC32 mismatch
+    var cp_zip = col.DynBuf.[u8].init(alloc, 256_usize) catch { return false; };
+    defer cp_zip.destroy(alloc);
+    let cp_name: [5]u8 = [0x63_u8, 0x61_u8, 0x66_u8, 0x82_u8, 0x2E_u8];
+    let cp_body = "cp437-body".as_bytes();
+    push_le32(alloc, &mut cp_zip, 0x04034B50_u32) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut cp_zip, 0x12345678_u32) catch { return false; };
+    push_le32(alloc, &mut cp_zip, cp_body.len.trunc.[u32]()) catch { return false; };
+    push_le32(alloc, &mut cp_zip, cp_body.len.trunc.[u32]()) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 5_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    cp_zip.push_slice(alloc, &cp_name) catch { return false; };
+    cp_zip.push_slice(alloc, cp_body) catch { return false; };
+
+    let cp_cd_off = cp_zip.len().trunc.[u32]();
+    push_le32(alloc, &mut cp_zip, 0x02014B50_u32) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut cp_zip, 0x12345678_u32) catch { return false; };
+    push_le32(alloc, &mut cp_zip, cp_body.len.trunc.[u32]()) catch { return false; };
+    push_le32(alloc, &mut cp_zip, cp_body.len.trunc.[u32]()) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 5_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut cp_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut cp_zip, 0_u32) catch { return false; };
+    cp_zip.push_slice(alloc, &cp_name) catch { return false; };
+
+    let cp_cd_sz = cp_zip.len().trunc.[u32]() -% cp_cd_off;
+    push_le32(alloc, &mut cp_zip, 0x06054B50_u32) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 1_u16) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 1_u16) catch { return false; };
+    push_le32(alloc, &mut cp_zip, cp_cd_sz) catch { return false; };
+    push_le32(alloc, &mut cp_zip, cp_cd_off) catch { return false; };
+    push_le16(alloc, &mut cp_zip, 0_u16) catch { return false; };
+
+    let cp_idx = zp.parse_zip_buffer(alloc, cp_zip.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer cp_idx.destroy(alloc);
+    let cp_dec_name = cp_idx.entry_path(0_usize) orelse { return false; };
+    if !bytes_eq(cp_dec_name, "caf\u{00E9}.".as_bytes()) { return false; }
+    var got_zip_crc = false;
+    ext.clear();
+    zp.extract_zip_entry(alloc, cp_zip.as_slice(), &cp_idx, 0_usize, sec.ArchiveLimits.default(), &mut ext) catch |e| {
+        got_zip_crc = e == .ChecksumMismatch;
+    };
+    if !got_zip_crc { return false; }
+
+    return true;
+}
+
+// ============================================================================
+// 6. Adversarial Security Suite (Zip-Slip, Depth Bomb, SUID, RatioMonitor Bomb)
+// ============================================================================
+
+fn expect_path_err(alloc: *mut AllocCap, raw_p: *[u8], expected: sec.ArchiveError) -> bool {
+    var norm = col.DynBuf.[u8].init(alloc, 64_usize) catch { return false; };
+    defer norm.destroy(alloc);
+    var matched = false;
+    _ = sec.validate_member_path(alloc, raw_p, &mut norm) catch |e| {
+        matched = e == expected;
+        0_u16
+    };
+    return matched;
+}
+
+fn test_adversarial_security(alloc: *mut AllocCap) -> bool {
+    // 6a. Path sanitization rejections
+    if !expect_path_err(alloc, "".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "../outside".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "a/b/../../../outside".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "/etc/passwd".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "..\\outside".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "dir\\file.txt".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "C:evil.txt".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "C:/evil.txt".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "./C:evil.txt".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, ".".as_bytes(), .InvalidMemberPath) { return false; }
+    if !expect_path_err(alloc, "./".as_bytes(), .InvalidMemberPath) { return false; }
+    let nul_path: [5]u8 = [0x61_u8, 0x2F_u8, 0x00_u8, 0x62_u8, 0x63_u8];
+    if !expect_path_err(alloc, &nul_path, .InvalidMemberPath) { return false; }
+
+    // 6b. Valid Linux colon timestamp filename MUST be accepted!
+    var norm = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+    defer norm.destroy(alloc);
+    let d1 = sec.validate_member_path(alloc, "2026-12-06T14:32:00.log".as_bytes(), &mut norm) catch { return false; };
+    if d1 != 1_u16 || !bytes_eq(norm.as_slice(), "2026-12-06T14:32:00.log".as_bytes()) { return false; }
+    let d2 = sec.validate_member_path(alloc, "./logs//2026-12-06T14:32:00.log".as_bytes(), &mut norm) catch { return false; };
+    if d2 != 2_u16 || !bytes_eq(norm.as_slice(), "logs/2026-12-06T14:32:00.log".as_bytes()) { return false; }
+
+    // 6c. Depth 64 allowed, depth 65 rejected with .PathDepthExceeded!
+    var deep64 = col.DynBuf.[u8].init(alloc, 256_usize) catch { return false; };
+    defer deep64.destroy(alloc);
+    var di: usize = 0_usize;
+    while di < 64_usize {
+        if di > 0_usize { deep64.push(alloc, 0x2F_u8) catch { return false; }; }
+        deep64.push(alloc, 0x61_u8) catch { return false; };
+        di = di +% 1_usize;
+    }
+    let ok64 = sec.validate_member_path(alloc, deep64.as_slice(), &mut norm) catch { return false; };
+    if ok64 != 64_u16 { return false; }
+
+    deep64.push_slice(alloc, "/b".as_bytes()) catch { return false; };
+    if !expect_path_err(alloc, deep64.as_slice(), .PathDepthExceeded) { return false; }
+
+    // 6d. >4096-byte path rejected
+    var over4k = col.DynBuf.[u8].init(alloc, 4200_usize) catch { return false; };
+    defer over4k.destroy(alloc);
+    di = 0_usize;
+    while di < 4097_usize {
+        over4k.push(alloc, 0x78_u8) catch { return false; };
+        di = di +% 1_usize;
+    }
+    if !expect_path_err(alloc, over4k.as_slice(), .InvalidMemberPath) { return false; }
+
+    // 6e. SUID/SGID/sticky stripping
+    if sec.strip_special_mode_bits(0x9ED_u32) != 0x1ED_u32 { return false; } // 04755 -> 0755
+    if sec.strip_special_mode_bits(0xDED_u32) != 0x1ED_u32 { return false; } // 06755 -> 0755
+    if sec.strip_special_mode_bits(0x3FF_u32) != 0x1FF_u32 { return false; } // 01777 -> 0777
+
+    // 6f. Tar-bomb / SmartExtract analyzer
+    var tb_bomb = tr.TarBuilder.init(alloc) catch { return false; };
+    defer tb_bomb.destroy(alloc);
+    tb_bomb.add_file(alloc, "loose1.txt".as_bytes(), "1".as_bytes(), 0x1A4_u32, 0_i64) catch { return false; };
+    tb_bomb.add_file(alloc, "loose2.txt".as_bytes(), "2".as_bytes(), 0x1A4_u32, 0_i64) catch { return false; };
+    var bomb_tar = col.DynBuf.[u8].init(alloc, 2048_usize) catch { return false; };
+    defer bomb_tar.destroy(alloc);
+    tb_bomb.finish(alloc, &mut bomb_tar) catch { return false; };
+    let bidx = tr.parse_tar_buffer(alloc, bomb_tar.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer bidx.destroy(alloc);
+    if sec.analyze_smart_extract(bidx.entries.as_slice(), bidx.path_arena.as_slice()) != .MultiRootWrap {
+        return false;
+    }
+
+    // 6g. Zip-slip inside BOTH TAR and ZIP buffers rejected at parse time!
+    var slip_tar = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    defer slip_tar.destroy(alloc);
+    emit_raw_tar_hdr(alloc, &mut slip_tar, "../pwned.txt".as_bytes(), "0000644", 0_usize, 0x30_u8) catch { return false; };
+    let z512: [512]u8 = [0_u8; 512];
+    slip_tar.push_slice(alloc, &z512) catch { return false; };
+    var slip_rej = false;
+    let sres = tr.parse_tar_buffer(alloc, slip_tar.as_slice(), sec.ArchiveLimits.default()) catch |e| {
+        slip_rej = e == .InvalidMemberPath;
+        tr.TarIndex.{
+            entries: col.DynBuf.[sec.ArchiveEntry].init(alloc, 0_usize) catch { return false; },
+            path_arena: col.DynBuf.[u8].init(alloc, 0_usize) catch { return false; },
+            total_uncompressed: 0_u64,
+            skipped_special_count: 0_u32,
+        }
+    };
+    sres.destroy(alloc);
+    if !slip_rej { return false; }
+
+    // Zip-slip inside ZIP buffer (`..\evil.txt` backslash!) rejected at parse time!
+    var slip_zip = col.DynBuf.[u8].init(alloc, 256_usize) catch { return false; };
+    defer slip_zip.destroy(alloc);
+    let bs_name = "..\\evil.txt".as_bytes();
+    push_le32(alloc, &mut slip_zip, 0x04034B50_u32) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut slip_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut slip_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut slip_zip, 0_u32) catch { return false; };
+    push_le16(alloc, &mut slip_zip, bs_name.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    slip_zip.push_slice(alloc, bs_name) catch { return false; };
+    let sz_cd = slip_zip.len().trunc.[u32]();
+    push_le32(alloc, &mut slip_zip, 0x02014B50_u32) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0x0314_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut slip_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut slip_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut slip_zip, 0_u32) catch { return false; };
+    push_le16(alloc, &mut slip_zip, bs_name.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut slip_zip, 0x81A40000_u32) catch { return false; };
+    push_le32(alloc, &mut slip_zip, 0_u32) catch { return false; };
+    slip_zip.push_slice(alloc, bs_name) catch { return false; };
+    let sz_cd_len = slip_zip.len().trunc.[u32]() -% sz_cd;
+    push_le32(alloc, &mut slip_zip, 0x06054B50_u32) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 1_u16) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 1_u16) catch { return false; };
+    push_le32(alloc, &mut slip_zip, sz_cd_len) catch { return false; };
+    push_le32(alloc, &mut slip_zip, sz_cd) catch { return false; };
+    push_le16(alloc, &mut slip_zip, 0_u16) catch { return false; };
+
+    var zslip_rej = false;
+    let zsres = zp.parse_zip_buffer(alloc, slip_zip.as_slice(), sec.ArchiveLimits.default()) catch |e| {
+        zslip_rej = e == .InvalidMemberPath;
+        zp.ZipIndex.{
+            entries: col.DynBuf.[sec.ArchiveEntry].init(alloc, 0_usize) catch { return false; },
+            path_arena: col.DynBuf.[u8].init(alloc, 0_usize) catch { return false; },
+            total_uncompressed: 0_u64,
+            skipped_special: 0_u32,
+            encrypted_count: 0_u32,
+            has_unsupported_method: false,
+        }
+    };
+    zsres.destroy(alloc);
+    if !zslip_rej { return false; }
+
+    // Corrupt TAR header checksum rejected with .CorruptHeader
+    let sm = slip_tar.as_mut_slice();
+    if sm.len > 10_usize {
+        sm[0_usize] = sm[0_usize] ^ 0xFF_u8;
+    }
+    var bad_tar_chk = false;
+    let bsres = tr.parse_tar_buffer(alloc, slip_tar.as_slice(), sec.ArchiveLimits.default()) catch |e| {
+        bad_tar_chk = e == .CorruptHeader;
+        tr.TarIndex.{
+            entries: col.DynBuf.[sec.ArchiveEntry].init(alloc, 0_usize) catch { return false; },
+            path_arena: col.DynBuf.[u8].init(alloc, 0_usize) catch { return false; },
+            total_uncompressed: 0_u64,
+            skipped_special_count: 0_u32,
+        }
+    };
+    bsres.destroy(alloc);
+    if !bad_tar_chk { return false; }
+
+    // 6h. Canonical RatioMonitor.check() unit proofs (0 = ok, 1 = warn, 2 = hard abort)
+    var mon = sec.RatioMonitor.{
+        compressed_in: 200_000_u64,
+        uncompressed_out: 60_000_000_u64, // < 64 MiB -> 0
+        user_confirmed_ratio: false,
+    };
+    if mon.check() != 0_u8 { return false; }
+
+    mon.uncompressed_out = 70_000_000_u64; // > 64 MiB & ratio 350:1 -> 1 (warn!)
+    if mon.check() != 1_u8 { return false; }
+
+    mon.user_confirmed_ratio = true; // User confirmed -> 0
+    if mon.check() != 0_u8 { return false; }
+
+    mon.uncompressed_out = 300_000_000_u64; // >= 256 MiB & ratio 1500:1 -> 2 (hard non-overridable abort!)
+    if mon.check() != 2_u8 { return false; }
+
+    mon.compressed_in = 34_359_738_369_u64;
+    mon.uncompressed_out = sec.MAX_UNCOMPRESSED_BYTES +% 1_u64; // > 32 GiB -> 2
+    if mon.check() != 2_u8 { return false; }
+
+    // 6i. Real synthetic high-ratio Deflate/Gzip bomb end-to-end trigger (warn 1 & hard abort 2!)
+    var zeros_512k = col.DynBuf.[u8].init(alloc, 524288_usize) catch { return false; };
+    defer zeros_512k.destroy(alloc);
+    di = 0_usize;
+    while di < 524288_usize {
+        zeros_512k.push(alloc, 0_u8) catch { return false; };
+        di = di +% 1_usize;
+    }
+    var gz_bomb = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    defer gz_bomb.destroy(alloc);
+    gz.gzip_compress(alloc, zeros_512k.as_slice(), 9_u8, &mut gz_bomb) catch { return false; };
+    // 512 KiB of zeros compresses to < 1 KiB (>500:1 ratio!)
+    if gz_bomb.len() >= 1024_usize { return false; }
+
+    var bomb_lim = sec.ArchiveLimits.default();
+    bomb_lim.ratio_min_output_bytes = 65536_u64;       // 64 KiB for fast test
+    bomb_lim.ratio_warn_threshold = 200_u64;
+    bomb_lim.ratio_hard_min_output_bytes = 262144_u64; // 256 KiB for fast test
+    bomb_lim.ratio_hard_abort = 400_u64;
+
+    var bomb_out = col.DynBuf.[u8].init(alloc, 64_usize) catch { return false; };
+    defer bomb_out.destroy(alloc);
+    var got_warn = false;
+    gz.gzip_decompress_multi(alloc, gz_bomb.as_slice(), bomb_lim.clone(), &mut bomb_out) catch |e| {
+        got_warn = e == .CompressionBombWarn;
+    };
+    if !got_warn { return false; }
+
+    bomb_lim.user_confirmed_ratio = true;
+    bomb_out.clear();
+    var got_hard = false;
+    gz.gzip_decompress_multi(alloc, gz_bomb.as_slice(), bomb_lim.clone(), &mut bomb_out) catch |e| {
+        got_hard = e == .CompressionBombAborted;
+    };
+    if !got_hard { return false; }
+
+    // Hard size cap abort
+    var cap_lim = sec.ArchiveLimits.default();
+    cap_lim.max_total_uncompressed = 16384_u64;
+    bomb_out.clear();
+    var got_cap = false;
+    gz.gzip_decompress_multi(alloc, gz_bomb.as_slice(), cap_lim, &mut bomb_out) catch |e| {
+        got_cap = e == .SizeLimitExceeded;
+    };
+    if !got_cap { return false; }
+
+    // 6j. Fifield-style overlapping ZIP LFH/payload span rejection (.CompressionBombAborted)
+    var ov_zip = col.DynBuf.[u8].init(alloc, 512_usize) catch { return false; };
+    defer ov_zip.destroy(alloc);
+    let ov_body = "shared-overlapping-payload-bytes".as_bytes();
+    let ov_n1 = "a.txt".as_bytes();
+    let ov_n2 = "b.txt".as_bytes();
+    push_le32(alloc, &mut ov_zip, 0x04034B50_u32) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut ov_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut ov_zip, ov_body.len.trunc.[u32]()) catch { return false; };
+    push_le32(alloc, &mut ov_zip, ov_body.len.trunc.[u32]()) catch { return false; };
+    push_le16(alloc, &mut ov_zip, ov_n1.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+    ov_zip.push_slice(alloc, ov_n1) catch { return false; };
+    ov_zip.push_slice(alloc, ov_body) catch { return false; };
+    let ov_cd_off = ov_zip.len().trunc.[u32]();
+    // Two CDFHs pointing to the SAME LFH offset 0 (overlap!)
+    var oi: usize = 0_usize;
+    while oi < 2_usize {
+        let nm = if oi == 0_usize { ov_n1 } else { ov_n2 };
+        push_le32(alloc, &mut ov_zip, 0x02014B50_u32) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0x0314_u16) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 20_u16) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0x0800_u16) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+        push_le32(alloc, &mut ov_zip, 0_u32) catch { return false; };
+        push_le32(alloc, &mut ov_zip, ov_body.len.trunc.[u32]()) catch { return false; };
+        push_le32(alloc, &mut ov_zip, ov_body.len.trunc.[u32]()) catch { return false; };
+        push_le16(alloc, &mut ov_zip, nm.len.trunc.[u16]()) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+        push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+        push_le32(alloc, &mut ov_zip, 0x81A40000_u32) catch { return false; };
+        push_le32(alloc, &mut ov_zip, 0_u32) catch { return false; };
+        ov_zip.push_slice(alloc, nm) catch { return false; };
+        oi = oi +% 1_usize;
+    }
+    let ov_cd_sz = ov_zip.len().trunc.[u32]() -% ov_cd_off;
+    push_le32(alloc, &mut ov_zip, 0x06054B50_u32) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 2_u16) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 2_u16) catch { return false; };
+    push_le32(alloc, &mut ov_zip, ov_cd_sz) catch { return false; };
+    push_le32(alloc, &mut ov_zip, ov_cd_off) catch { return false; };
+    push_le16(alloc, &mut ov_zip, 0_u16) catch { return false; };
+
+    var got_ov = false;
+    let ov_res = zp.parse_zip_buffer(alloc, ov_zip.as_slice(), sec.ArchiveLimits.default()) catch |e| {
+        got_ov = e == .CompressionBombAborted;
+        zp.ZipIndex.{
+            entries: col.DynBuf.[sec.ArchiveEntry].init(alloc, 0_usize) catch { return false; },
+            path_arena: col.DynBuf.[u8].init(alloc, 0_usize) catch { return false; },
+            total_uncompressed: 0_u64, skipped_special: 0_u32, encrypted_count: 0_u32, has_unsupported_method: false,
+        }
+    };
+    ov_res.destroy(alloc);
+    if !got_ov { return false; }
+
+    // 6k. Aggregate ZIP ratio rejection at parse_zip_buffer time
+    var zzb = zp.ZipBuilder.init(alloc) catch { return false; };
+    defer zzb.destroy(alloc);
+    zzb.add_file(alloc, "zeros.bin".as_bytes(), zeros_512k.as_slice(), 0x1A4_u32, 0_i64, 9_u8) catch { return false; };
+    var zip_bomb_buf = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    defer zip_bomb_buf.destroy(alloc);
+    zzb.finish(alloc, &mut zip_bomb_buf) catch { return false; };
+
+    var z_agg_lim = sec.ArchiveLimits.default();
+    z_agg_lim.ratio_min_output_bytes = 65536_u64;
+    z_agg_lim.ratio_warn_threshold = 200_u64;
+    z_agg_lim.ratio_hard_min_output_bytes = 262144_u64;
+    z_agg_lim.ratio_hard_abort = 400_u64;
+    var got_z_hard = false;
+    let zr_h = zp.parse_zip_buffer(alloc, zip_bomb_buf.as_slice(), z_agg_lim.clone()) catch |e| {
+        got_z_hard = e == .CompressionBombAborted;
+        zp.ZipIndex.{
+            entries: col.DynBuf.[sec.ArchiveEntry].init(alloc, 0_usize) catch { return false; },
+            path_arena: col.DynBuf.[u8].init(alloc, 0_usize) catch { return false; },
+            total_uncompressed: 0_u64, skipped_special: 0_u32, encrypted_count: 0_u32, has_unsupported_method: false,
+        }
+    };
+    zr_h.destroy(alloc);
+    if !got_z_hard { return false; }
+
+    // 6l. Lying-CDH clamp: CDH claims uncompressed_size=16, actual deflate stream is 512 KiB!
+    // Must abort immediately at byte 17 (.SizeLimitExceeded) without inflating 512 KiB!
+    let def_512k = def.deflate_compress_buf(alloc, zeros_512k.as_slice(), 9_u8) catch { return false; };
+    defer def_512k.destroy(alloc);
+    var lie_zip = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    defer lie_zip.destroy(alloc);
+    let lie_n = "lie.bin".as_bytes();
+    push_le32(alloc, &mut lie_zip, 0x04034B50_u32) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 8_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut lie_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut lie_zip, def_512k.len().trunc.[u32]()) catch { return false; };
+    push_le32(alloc, &mut lie_zip, 16_u32) catch { return false; };
+    push_le16(alloc, &mut lie_zip, lie_n.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    lie_zip.push_slice(alloc, lie_n) catch { return false; };
+    lie_zip.push_slice(alloc, def_512k.as_slice()) catch { return false; };
+    let lie_cd_off = lie_zip.len().trunc.[u32]();
+    push_le32(alloc, &mut lie_zip, 0x02014B50_u32) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0x1314_u16) catch { return false; }; // host_os == 19 (macOS!)
+    push_le16(alloc, &mut lie_zip, 20_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0x0800_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 8_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut lie_zip, 0_u32) catch { return false; };
+    push_le32(alloc, &mut lie_zip, def_512k.len().trunc.[u32]()) catch { return false; };
+    push_le32(alloc, &mut lie_zip, 16_u32) catch { return false; };
+    push_le16(alloc, &mut lie_zip, lie_n.len.trunc.[u16]()) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le32(alloc, &mut lie_zip, 0x81ED0000_u32) catch { return false; }; // macOS 0755 mode
+    push_le32(alloc, &mut lie_zip, 0_u32) catch { return false; };
+    lie_zip.push_slice(alloc, lie_n) catch { return false; };
+    let lie_cd_sz = lie_zip.len().trunc.[u32]() -% lie_cd_off;
+    push_le32(alloc, &mut lie_zip, 0x06054B50_u32) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 1_u16) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 1_u16) catch { return false; };
+    push_le32(alloc, &mut lie_zip, lie_cd_sz) catch { return false; };
+    push_le32(alloc, &mut lie_zip, lie_cd_off) catch { return false; };
+    push_le16(alloc, &mut lie_zip, 0_u16) catch { return false; };
+
+    let lie_idx = zp.parse_zip_buffer(alloc, lie_zip.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer lie_idx.destroy(alloc);
+    // Also verify macOS host_os == 19 preserved 0755 Unix mode!
+    let lie_es = lie_idx.entries.as_slice();
+    if lie_es.len != 1_usize || lie_es[0_usize].unix_mode != 0x1ED_u32 { return false; }
+    bomb_out.clear();
+    var got_lie_cap = false;
+    zp.extract_zip_entry(alloc, lie_zip.as_slice(), &lie_idx, 0_usize, sec.ArchiveLimits.default(), &mut bomb_out) catch |e| {
+        got_lie_cap = e == .SizeLimitExceeded;
+    };
+    if !got_lie_cap || bomb_out.len() > 16_usize { return false; }
+
+    return true;
+}
+
+// ============================================================================
+// 7. 10,000-Iteration Corrupt / Truncated Adversarial Fuzz Suite
+// ============================================================================
+
+fn test_fuzz_10k(alloc: *mut AllocCap) -> bool {
+    // Build compact valid seed buffers for mutation fuzzing
+    let sample = "fuzz-seed-payload-0123456789-fuzz-seed-payload!".as_bytes();
+    let seed_def = def.deflate_compress_buf(alloc, sample, 6_u8) catch { return false; };
+    defer seed_def.destroy(alloc);
+
+    var seed_zlb = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+    defer seed_zlb.destroy(alloc);
+    zlb.zlib_compress(alloc, sample, 6_u8, &mut seed_zlb) catch { return false; };
+
+    var seed_gz = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+    defer seed_gz.destroy(alloc);
+    gz.gzip_compress(alloc, sample, 6_u8, &mut seed_gz) catch { return false; };
+
+    var seed_tb = tr.TarBuilder.init(alloc) catch { return false; };
+    defer seed_tb.destroy(alloc);
+    seed_tb.add_file(alloc, "a/b.txt".as_bytes(), sample, 0x1A4_u32, 1700000000_i64) catch { return false; };
+    var seed_tar = col.DynBuf.[u8].init(alloc, 2048_usize) catch { return false; };
+    defer seed_tar.destroy(alloc);
+    seed_tb.finish(alloc, &mut seed_tar) catch { return false; };
+
+    var seed_zb = zp.ZipBuilder.init(alloc) catch { return false; };
+    defer seed_zb.destroy(alloc);
+    seed_zb.add_file(alloc, "a/b.txt".as_bytes(), sample, 0x1A4_u32, 1700000000_i64, 6_u8) catch { return false; };
+    var seed_zip = col.DynBuf.[u8].init(alloc, 512_usize) catch { return false; };
+    defer seed_zip.destroy(alloc);
+    seed_zb.finish(alloc, &mut seed_zip) catch { return false; };
+
+    var mut_buf = col.DynBuf.[u8].init(alloc, 2048_usize) catch { return false; };
+    defer mut_buf.destroy(alloc);
+    var out_buf = col.DynBuf.[u8].init(alloc, 256_usize) catch { return false; };
+    defer out_buf.destroy(alloc);
+
+    var flim = sec.ArchiveLimits.default();
+    flim.max_entries = 64_u32;
+    flim.max_total_uncompressed = 65536_u64;
+
+    var rng = Rng.new(0xDEADBEEFCAFE0001_u64);
+    var iter: u32 = 0_u32;
+    while iter < 10000_u32 {
+        let target = iter % 5_u32;
+        mut_buf.clear();
+        let mode = rng.next_u64() & 3_u64;
+        if mode == 0_u64 {
+            // Pure random bytes (0..128 bytes)
+            let rlen = (rng.next_u64() % 129_u64).trunc.[usize]();
+            var k: usize = 0_usize;
+            while k < rlen {
+                mut_buf.push(alloc, rng.next_u8()) catch { return false; };
+                k = k +% 1_usize;
+            }
+        } else {
+            let src = if target == 0_u32 {
+                seed_def.as_slice()
+            } else if target == 1_u32 {
+                seed_zlb.as_slice()
+            } else if target == 2_u32 {
+                seed_gz.as_slice()
+            } else if target == 3_u32 {
+                seed_tar.as_slice()
+            } else {
+                seed_zip.as_slice()
+            };
+            let take_len = if mode == 1_u64 && src.len > 0_usize {
+                (rng.next_u64() % src.len.widen.[u64]()).trunc.[usize]()
+            } else {
+                src.len
+            };
+            let sub = src.sub(0_usize, take_len) catch { "".as_bytes() };
+            mut_buf.push_slice(alloc, sub) catch { return false; };
+
+            let ms = mut_buf.as_mut_slice();
+            if ms.len > 0_usize {
+                let flips = 1_usize +% (rng.next_u64() % 5_u64).trunc.[usize]();
+                var f: usize = 0_usize;
+                while f < flips {
+                    let pos = (rng.next_u64() % ms.len.widen.[u64]()).trunc.[usize]();
+                    ms[pos] = ms[pos] ^ (1_u8 <<% (rng.next_u8() & 7_u8));
+                    f = f +% 1_usize;
+                }
+            }
+        }
+
+        out_buf.clear();
+        if target == 0_u32 {
+            _ = inf.inflate_into(alloc, mut_buf.as_slice(), 0_usize, &flim, &mut out_buf) catch {
+                inf.InflateResult.{ bytes_consumed: 0_usize, bytes_written: 0_usize }
+            };
+        } else if target == 1_u32 {
+            _ = zlb.zlib_decompress_into(alloc, mut_buf.as_slice(), &flim, &mut out_buf) catch { 0_usize };
+        } else if target == 2_u32 {
+            gz.gzip_decompress_multi(alloc, mut_buf.as_slice(), flim.clone(), &mut out_buf) catch {};
+        } else if target == 3_u32 {
+            var ok_tar = true;
+            let tidx = tr.parse_tar_buffer(alloc, mut_buf.as_slice(), flim.clone()) catch {
+                ok_tar = false;
+                tr.TarIndex.{
+                    entries: col.DynBuf.[sec.ArchiveEntry].init(alloc, 0_usize) catch { return false; },
+                    path_arena: col.DynBuf.[u8].init(alloc, 0_usize) catch { return false; },
+                    total_uncompressed: 0_u64,
+                    skipped_special_count: 0_u32,
+                }
+            };
+            if ok_tar && tidx.len() > 0_usize {
+                tr.extract_tar_entry(alloc, mut_buf.as_slice(), &tidx, 0_usize, flim.clone(), &mut out_buf) catch {};
+            }
+            tidx.destroy(alloc);
+        } else {
+            var ok_zip = true;
+            let zidx = zp.parse_zip_buffer(alloc, mut_buf.as_slice(), flim.clone()) catch {
+                ok_zip = false;
+                zp.ZipIndex.{
+                    entries: col.DynBuf.[sec.ArchiveEntry].init(alloc, 0_usize) catch { return false; },
+                    path_arena: col.DynBuf.[u8].init(alloc, 0_usize) catch { return false; },
+                    total_uncompressed: 0_u64,
+                    skipped_special: 0_u32,
+                    encrypted_count: 0_u32,
+                    has_unsupported_method: false,
+                }
+            };
+            if ok_zip && zidx.len() > 0_usize {
+                zp.extract_zip_entry(alloc, mut_buf.as_slice(), &zidx, 0_usize, flim.clone(), &mut out_buf) catch {};
+            }
+            zidx.destroy(alloc);
+        }
+
+        iter = iter +% 1_u32;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// 8. Host Interoperability Fixture Generator & Verifier
+// ============================================================================
+
+fn write_interop_artifacts(alloc: *mut AllocCap, fs_cap: *FsCap) -> bool {
+    fs.create_dir_all(fs_cap, "/tmp/eon_archive_interop") catch { return false; };
+
+    let txt_a = "Hello from pure-Eon eon_archive!\nLine 2 repeated repeated repeated!\n".as_bytes();
+    var txt_b = col.DynBuf.[u8].init(alloc, 16384_usize) catch { return false; };
+    defer txt_b.destroy(alloc);
+    var i: usize = 0_usize;
+    while i < 300_usize {
+        txt_b.push_slice(alloc, "Interoperability verification payload for gzip, tar, and unzip!\n".as_bytes()) catch { return false; };
+        i = i +% 1_usize;
+    }
+
+    // 1. Multi-member Gzip
+    var gz_buf = col.DynBuf.[u8].init(alloc, 1024_usize) catch { return false; };
+    defer gz_buf.destroy(alloc);
+    gz.gzip_compress_with_meta(alloc, txt_a, "part_a.txt".as_bytes(), 1733500000_u32, 1_u8, &mut gz_buf) catch { return false; };
+    gz.gzip_compress_with_meta(alloc, txt_b.as_slice(), "part_b.txt".as_bytes(), 1733500001_u32, 9_u8, &mut gz_buf) catch { return false; };
+    fs.write_all(fs_cap, "/tmp/eon_archive_interop/multi.gz", gz_buf.as_slice()) catch { return false; };
+
+    // 2. TAR + TAR.GZ (with >100-byte PAX path!)
+    let long_pax = "interop_pkg/nested/deep/segment_one/segment_two/segment_three/segment_four/segment_five/2026-12-06T14:32:00_pax_long.txt".as_bytes();
+    var tb = tr.TarBuilder.init(alloc) catch { return false; };
+    defer tb.destroy(alloc);
+    tb.add_dir(alloc, "interop_pkg".as_bytes(), 0x1ED_u32, 1733500100_i64) catch { return false; };
+    tb.add_file(alloc, "interop_pkg/readme.txt".as_bytes(), txt_a, 0x1A4_u32, 1733500101_i64) catch { return false; };
+    tb.add_file(alloc, long_pax, txt_b.as_slice(), 0x1ED_u32, 1733500102_i64) catch { return false; };
+    var tar_buf = col.DynBuf.[u8].init(alloc, 32768_usize) catch { return false; };
+    defer tar_buf.destroy(alloc);
+    tb.finish(alloc, &mut tar_buf) catch { return false; };
+    fs.write_all(fs_cap, "/tmp/eon_archive_interop/sample.tar", tar_buf.as_slice()) catch { return false; };
+
+    var tgz_buf = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return false; };
+    defer tgz_buf.destroy(alloc);
+    gz.gzip_compress(alloc, tar_buf.as_slice(), 6_u8, &mut tgz_buf) catch { return false; };
+    fs.write_all(fs_cap, "/tmp/eon_archive_interop/sample.tar.gz", tgz_buf.as_slice()) catch { return false; };
+
+    // 3. Standard ZIP + ZIP64
+    var zb = zp.ZipBuilder.init(alloc) catch { return false; };
+    defer zb.destroy(alloc);
+    zb.add_dir(alloc, "zip_pkg".as_bytes(), 0x1ED_u32, 1733500200_i64) catch { return false; };
+    zb.add_file(alloc, "zip_pkg/stored.txt".as_bytes(), txt_a, 0x1A4_u32, 1733500201_i64, 0_u8) catch { return false; };
+    zb.add_file(alloc, "zip_pkg/deflated.txt".as_bytes(), txt_b.as_slice(), 0x1ED_u32, 1733500202_i64, 6_u8) catch { return false; };
+    zb.add_file(alloc, "zip_pkg/utf8-caf\u{00E9}.txt".as_bytes(), txt_a, 0x1A4_u32, 1733500203_i64, 9_u8) catch { return false; };
+    var zip_buf = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return false; };
+    defer zip_buf.destroy(alloc);
+    zb.finish(alloc, &mut zip_buf) catch { return false; };
+    fs.write_all(fs_cap, "/tmp/eon_archive_interop/sample.zip", zip_buf.as_slice()) catch { return false; };
+
+    var z64 = zp.ZipBuilder.init(alloc) catch { return false; };
+    defer z64.destroy(alloc);
+    z64.force_zip64 = true;
+    z64.add_file(alloc, "zip64_pkg/data.txt".as_bytes(), txt_b.as_slice(), 0x1A4_u32, 1733500204_i64, 6_u8) catch { return false; };
+    var z64_buf = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return false; };
+    defer z64_buf.destroy(alloc);
+    z64.finish(alloc, &mut z64_buf) catch { return false; };
+    fs.write_all(fs_cap, "/tmp/eon_archive_interop/sample64.zip", z64_buf.as_slice()) catch { return false; };
+
+    return true;
+}
+
+fn verify_host_generated_archives(alloc: *mut AllocCap, fs_cap: *FsCap) -> bool {
+    let expected = "Host-created archive payload verified by pure-Eon eon_archive!\n".as_bytes();
+
+    // 1. Read host-created gzip
+    let gz_raw = fs.read_to_buf(fs_cap, alloc, "/tmp/eon_archive_interop/host.gz") catch { return false; };
+    defer gz_raw.destroy(alloc);
+    var gz_out = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+    defer gz_out.destroy(alloc);
+    gz.gzip_decompress_multi(alloc, gz_raw.as_slice(), sec.ArchiveLimits.default(), &mut gz_out) catch { return false; };
+    if !bytes_eq(gz_out.as_slice(), expected) { return false; }
+
+    // 2. Read host-created tar.gz
+    let tgz_raw = fs.read_to_buf(fs_cap, alloc, "/tmp/eon_archive_interop/host.tar.gz") catch { return false; };
+    defer tgz_raw.destroy(alloc);
+    let tgz_idx = arc.open_archive_bytes_named(alloc, "host.tar.gz".as_bytes(), tgz_raw.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer tgz_idx.destroy(alloc);
+    if tgz_idx.len() < 1_usize { return false; }
+    var found_file = false;
+    let tgz_es = tgz_idx.entries.as_slice();
+    var i: usize = 0_usize;
+    while i < tgz_es.len {
+        let e = tgz_es[i];
+        if e.kind == .File {
+            var ext = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+            errdefer ext.destroy(alloc);
+            arc.extract_member_bytes(alloc, &tgz_idx, tgz_raw.as_slice(), i, sec.ArchiveLimits.default(), &mut ext) catch {
+                ext.destroy(alloc);
+                return false;
+            };
+            let eq = bytes_eq(ext.as_slice(), expected);
+            ext.destroy(alloc);
+            if eq { found_file = true; }
+        }
+        i = i +% 1_usize;
+    }
+    if !found_file { return false; }
+
+    // 3. Read host-created zip (Python zipfile DEFLATED)
+    let zip_raw = fs.read_to_buf(fs_cap, alloc, "/tmp/eon_archive_interop/host.zip") catch { return false; };
+    defer zip_raw.destroy(alloc);
+    let zip_idx = arc.open_archive_bytes_named(alloc, "host.zip".as_bytes(), zip_raw.as_slice(), sec.ArchiveLimits.default()) catch { return false; };
+    defer zip_idx.destroy(alloc);
+    if zip_idx.len() != 1_usize { return false; }
+    var z_ext = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+    defer z_ext.destroy(alloc);
+    arc.extract_member_bytes(alloc, &zip_idx, zip_raw.as_slice(), 0_usize, sec.ArchiveLimits.default(), &mut z_ext) catch { return false; };
+    if !bytes_eq(z_ext.as_slice(), expected) { return false; }
+
+    return true;
+}
+
+pub fn main(env_cap: *mut Env) -> i32 {
+    if rt.arg_count(&env_cap.args) >= 2_usize {
+        let arg1_str = rt.arg_at(&env_cap.args, 1_usize) orelse "";
+        let arg1 = arg1_str.as_bytes();
+        if bytes_eq(arg1, "--write-interop".as_bytes()) {
+            if !write_interop_artifacts(&mut env_cap.alloc, &env_cap.fs) {
+                return fail("write_interop_artifacts");
+            }
+            if env_cap.alloc.live_allocs() != 0_usize {
+                return fail("Memory leak in write_interop_artifacts");
+            }
+            rt.print_str("PASS [interop-write]: wrote .gz, .tar, .tar.gz, .zip, .zip64 fixtures");
+            rt.print_nl();
+            return 0_i32;
+        }
+        if bytes_eq(arg1, "--verify-host".as_bytes()) {
+            if !verify_host_generated_archives(&mut env_cap.alloc, &env_cap.fs) {
+                return fail("verify_host_generated_archives");
+            }
+            if env_cap.alloc.live_allocs() != 0_usize {
+                return fail("Memory leak in verify_host_generated_archives");
+            }
+            rt.print_str("PASS [interop-host]: byte-exact read of host gzip, GNU tar.gz, and Python/Info-ZIP .zip");
+            rt.print_nl();
+            return 0_i32;
+        }
+    }
+
+    if !test_format_detection() {
+        return fail("Format detection (compound extensions + magic cross-check + is_pure_eon_format)");
+    }
+    rt.print_str("PASS [1/6]: Format detection (compound extensions + magic cross-check + routing)");
+    rt.print_nl();
+
+    if !test_deflate_inflate_and_zlib(&mut env_cap.alloc) {
+        return fail("RFC 1951 Inflate+Deflate (levels 0/1/6/9, stored/fixed/dynamic) + RFC 1950 Zlib/Adler-32");
+    }
+    rt.print_str("PASS [2/6]: RFC 1951 Inflate+Deflate (levels 0/1/6/9, stored/fixed/dynamic) + RFC 1950 Zlib");
+    rt.print_nl();
+
+    if !test_gzip_multi_member(&mut env_cap.alloc) {
+        return fail("RFC 1952 multi-member concatenated Gzip + CRC32/ISIZE validation");
+    }
+    rt.print_str("PASS [3/6]: RFC 1952 multi-member concatenated Gzip + CRC32/ISIZE mismatch rejection");
+    rt.print_nl();
+
+    if !test_tar_codec(&mut env_cap.alloc) {
+        return fail("TAR USTAR + PAX auto-emit (>100B) + GNU 'L' LongName + special skip + SUID strip");
+    }
+    rt.print_str("PASS [4/6]: TAR USTAR + PAX 'x'/'g' + GNU 'L' LongName + special skip + SUID strip");
+    rt.print_nl();
+
+    if !test_zip_and_unified(&mut env_cap.alloc) {
+        return fail("ZIP & ZIP64 O(1) EOCD + Store/Deflate + UTF-8 + Unix mode/mtime + unified ArchiveIndex");
+    }
+    rt.print_str("PASS [5/6]: ZIP & ZIP64 O(1) EOCD + Store/Deflate + UTF-8 + unified ArchiveIndex");
+    rt.print_nl();
+
+    if !test_adversarial_security(&mut env_cap.alloc) {
+        return fail("Adversarial security (zip-slip, backslash, drive prefix, colon log, depth 65, SUID, RatioMonitor bomb)");
+    }
+    if !test_fuzz_10k(&mut env_cap.alloc) {
+        return fail("10,000-iteration corrupt/truncated adversarial fuzz suite");
+    }
+    rt.print_str("PASS [6/6]: Adversarial security suite + RatioMonitor bomb + 10,000-iteration fuzz harness");
+    rt.print_nl();
+
+    let live = env_cap.alloc.live_allocs();
+    if live != 0_usize {
+        rt.eprint_str("FAIL: leaked allocations: ");
+        rt.print_u64(live.widen.[u64]());
+        rt.print_nl();
+        return 1_i32;
+    }
+    rt.print_str("ALL eon_archive TESTS PASSED (0 leaks!)");
+    rt.print_nl();
+    return 0_i32;
+}

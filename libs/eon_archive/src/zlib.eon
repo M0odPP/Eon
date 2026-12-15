@@ -1,0 +1,167 @@
+module eon_archive.zlib;
+
+import core.col;
+import eon_archive.security as sec;
+import eon_archive.inflate as inf;
+import eon_archive.deflate as def;
+
+// ============================================================================
+// Pure-Eon RFC 1950 Zlib Container + Adler-32 Checksum
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// ============================================================================
+
+const ADLER_MOD: u32 = 65521_u32;
+
+/// Streaming RFC 1950 Adler-32 checksum calculator.
+pub struct Adler32 {
+    s1: u32;
+    s2: u32;
+}
+
+impl Adler32 {
+    @inline
+    pub fn new() -> Adler32 @noalloc {
+        return Adler32.{ s1: 1_u32, s2: 0_u32 };
+    }
+
+    pub fn update(self: *mut Self, data: *[u8]) @noalloc {
+        var s1 = self.s1;
+        var s2 = self.s2;
+        var pos: usize = 0_usize;
+        while pos < data.len {
+            let rem = data.len - pos;
+            let chunk = if rem < 5552_usize { rem } else { 5552_usize };
+            let end = pos +% chunk;
+            var i = pos;
+            while i < end {
+                s1 = s1 +% data[i].widen.[u32]();
+                s2 = s2 +% s1;
+                i = i +% 1_usize;
+            }
+            s1 = s1 % ADLER_MOD;
+            s2 = s2 % ADLER_MOD;
+            pos = end;
+        }
+        self.s1 = s1;
+        self.s2 = s2;
+    }
+
+    @inline
+    pub fn finish(self: *Self) -> u32 @noalloc {
+        return (self.s2 <<% 16_u32) | self.s1;
+    }
+}
+
+/// One-shot RFC 1950 Adler-32 checksum.
+pub fn adler32(data: *[u8]) -> u32 @noalloc {
+    var h = Adler32.new();
+    h.update(data);
+    return h.finish();
+}
+
+/// Decompresses an RFC 1950 Zlib stream into `out`, enforcing `limits` and verifying Adler-32.
+pub fn zlib_decompress_into(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    limits: *sec.ArchiveLimits,
+    out: *mut col.DynBuf[u8],
+) -> usize ! sec.ArchiveError {
+    if src.len < 6_usize {
+        return .Truncated;
+    }
+    let cmf = src[0_usize];
+    let flg = src[1_usize];
+    let cm = cmf & 0x0F_u8;
+    let cinfo = cmf >> 4_u8;
+    if cm != 8_u8 || cinfo > 7_u8 {
+        return .CorruptHeader;
+    }
+    let check = (cmf.widen.[u32]() *% 256_u32) +% flg.widen.[u32]();
+    if (check % 31_u32) != 0_u32 {
+        return .CorruptHeader;
+    }
+    if (flg & 0x20_u8) != 0_u8 {
+        // Preset dictionary (FDICT) not supported
+        return .UnsupportedFormat;
+    }
+
+    let out_start = out.len();
+    let res = try inf.inflate_into(alloc, src, 2_usize, limits, out);
+    let trailer_pos = 2_usize +% res.bytes_consumed;
+    if src.len < 4_usize || trailer_pos > src.len - 4_usize {
+        return .Truncated;
+    }
+
+    let expected = (src[trailer_pos].widen.[u32]() <<% 24_u32)
+        | (src[trailer_pos +% 1_usize].widen.[u32]() <<% 16_u32)
+        | (src[trailer_pos +% 2_usize].widen.[u32]() <<% 8_u32)
+        | src[trailer_pos +% 3_usize].widen.[u32]();
+
+    let out_slice = out.as_slice();
+    let payload = out_slice.sub(out_start, out_slice.len) catch {
+        return .CorruptData;
+    };
+    if adler32(payload) != expected {
+        return .ChecksumMismatch;
+    }
+    return res.bytes_written;
+}
+
+/// Decompresses an RFC 1950 Zlib stream into a newly allocated `DynBuf[u8]`.
+pub fn zlib_decompress(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    limits: *sec.ArchiveLimits,
+) -> col.DynBuf[u8] ! sec.ArchiveError {
+    let cap_u64 = if limits.max_total_uncompressed < 4096_u64 {
+        limits.max_total_uncompressed
+    } else {
+        4096_u64
+    };
+    var init_cap = cap_u64.trunc.[usize]();
+    if init_cap < 16_usize {
+        init_cap = 16_usize;
+    }
+    var out = col.DynBuf.[u8].init(alloc, init_cap) catch {
+        return .OutOfMemory;
+    };
+    errdefer out.destroy(alloc);
+    _ = try zlib_decompress_into(alloc, src, limits, &mut out);
+    return out;
+}
+
+/// Compresses `data` into RFC 1950 Zlib format (level 0=store, 1=fast, 6=balanced, 9=max),
+/// appending bytes to `out`.
+pub fn zlib_compress(
+    alloc: *mut AllocCap,
+    data: *[u8],
+    level: u8,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    let cmf: u8 = 0x78_u8; // CM=8 (Deflate), CINFO=7 (32 KiB window)
+    let flevel: u8 = if level == 0_u8 {
+        0_u8
+    } else if level <= 5_u8 {
+        1_u8
+    } else if level <= 6_u8 {
+        2_u8
+    } else {
+        3_u8
+    };
+    let flg_base = (flevel <<% 6_u8).widen.[u32]();
+    let rem = ((cmf.widen.[u32]() *% 256_u32) +% flg_base) % 31_u32;
+    let fcheck = if rem == 0_u32 { 0_u32 } else { 31_u32 - rem };
+    let flg = (flg_base | fcheck).trunc.[u8]();
+
+    out.push(alloc, cmf) catch { return .OutOfMemory; };
+    out.push(alloc, flg) catch { return .OutOfMemory; };
+
+    try def.deflate_compress(alloc, data, level, out);
+
+    let chk = adler32(data);
+    out.push(alloc, ((chk >> 24_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((chk >> 16_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((chk >> 8_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, (chk & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    return;
+}

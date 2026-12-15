@@ -1,0 +1,979 @@
+module eon_json.toml_parse;
+
+import core.col;
+import core.math;
+import core.str;
+import eon_json.lib as dom;
+
+// ============================================================================
+// Pure Freestanding TOML v1.0 Parser (`libs/eon_json/src/toml_parse.eon`)
+// ============================================================================
+
+const FLAG_IMPLICIT: u8 = 1_u8;
+const FLAG_EXPLICIT: u8 = 2_u8;
+const FLAG_INLINE: u8   = 4_u8;
+const FLAG_DOTTED: u8   = 8_u8;
+const FLAG_AOT: u8      = 16_u8;
+
+struct NodeMeta { flags: u8; pad0: u8; depth: u16; first: u32; last: u32; count: u32; }
+struct LinkMember { obj_id: u32; key_off: u32; key_len: u32; val_id: u32; next: u32; hash_next: u32; }
+struct LinkElem { val_id: u32; next: u32; }
+
+linear struct TomlParser {
+    pos: usize;
+    max_depth: u16;
+    cur_table: u32;
+    doc: dom.Doc;
+    metas: col.DynBuf[NodeMeta];
+    lmembers: col.DynBuf[LinkMember];
+    lelems: col.DynBuf[LinkElem];
+    key_segs: col.DynBuf[dom.StrSpan];
+    buckets: col.DynBuf[u32];
+}
+
+fn hash_obj_key(obj_id: u32, key: *[u8]) -> u64 @noalloc {
+    var h: u64 = (obj_id.widen.[u64]() ^ 0x9E3779B97F4A7C15_u64) *% 0xBF58476D1CE4E5B9_u64;
+    h = h ^ key.len.widen.[u64]();
+    var i: usize = 0_usize;
+    while i < key.len {
+        h = (h ^ key[i].widen.[u64]()) *% 0x100000001B3_u64;
+        i = i +% 1_usize;
+    }
+    return h ^ (h >> 31_u64);
+}
+
+@inline
+fn is_hws(b: u8) -> bool @noalloc { return b == b' ' || b == b'\t'; }
+
+@inline
+fn is_digit(b: u8) -> bool @noalloc { return b >= b'0' && b <= b'9'; }
+
+@inline
+fn is_bare_key_char(b: u8) -> bool @noalloc {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-';
+}
+
+@inline
+fn is_bad_ctrl(b: u8) -> bool @noalloc {
+    return (b <= 0x08_u8) || (b >= 0x0A_u8 && b <= 0x1F_u8) || b == 0x7F_u8;
+}
+
+@inline
+fn is_val_delim(b: u8) -> bool @noalloc {
+    return b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+        || b == b'#' || b == b',' || b == b']' || b == b'}';
+}
+
+fn parse_2digits(s: *[u8], off: usize) -> ?u32 @noalloc {
+    if s.len < 2_usize || off > s.len - 2_usize { return null; }
+    let c0 = s[off];
+    let c1 = s[off + 1_usize];
+    if !is_digit(c0) || !is_digit(c1) { return null; }
+    return (c0 -% b'0').widen.[u32]() *% 10_u32 +% (c1 -% b'0').widen.[u32]();
+}
+
+fn check_time_part(s: *[u8], off: usize) -> ?usize @noalloc {
+    if s.len < 8_usize || off > s.len - 8_usize { return null; }
+    let hh = parse_2digits(s, off) orelse { return null; };
+    if s[off + 2_usize] != b':' || s[off + 5_usize] != b':' { return null; }
+    let mm = parse_2digits(s, off + 3_usize) orelse { return null; };
+    let ss = parse_2digits(s, off + 6_usize) orelse { return null; };
+    if hh > 23_u32 || mm > 59_u32 || ss > 60_u32 { return null; }
+    var p = off + 8_usize;
+    if p < s.len && s[p] == b'.' {
+        p = p + 1_usize;
+        if p >= s.len || !is_digit(s[p]) { return null; }
+        while p < s.len && is_digit(s[p]) { p = p + 1_usize; }
+    }
+    return p;
+}
+
+fn is_valid_rfc3339(s: *[u8]) -> bool @noalloc {
+    if s.len >= 8_usize && s[2_usize] == b':' {
+        let end = check_time_part(s, 0_usize) orelse { return false; };
+        return end == s.len;
+    }
+    if s.len < 10_usize { return false; }
+    let yhi = parse_2digits(s, 0_usize) orelse { return false; };
+    let ylo = parse_2digits(s, 2_usize) orelse { return false; };
+    let yr = yhi *% 100_u32 +% ylo;
+    if s[4_usize] != b'-' || s[7_usize] != b'-' { return false; }
+    let mo = parse_2digits(s, 5_usize) orelse { return false; };
+    let dy = parse_2digits(s, 8_usize) orelse { return false; };
+    if mo < 1_u32 || mo > 12_u32 || dy < 1_u32 { return false; }
+    let is_leap = ((yr % 4_u32) == 0_u32 && (yr % 100_u32) != 0_u32) || ((yr % 400_u32) == 0_u32);
+    let max_day: u32 = if mo == 2_u32 {
+        if is_leap { 29_u32 } else { 28_u32 }
+    } else if mo == 4_u32 || mo == 6_u32 || mo == 9_u32 || mo == 11_u32 {
+        30_u32
+    } else {
+        31_u32
+    };
+    if dy > max_day { return false; }
+    if s.len == 10_usize { return true; }
+    let sep = s[10_usize];
+    if sep != b'T' && sep != b't' && sep != b' ' { return false; }
+    let after_time = check_time_part(s, 11_usize) orelse { return false; };
+    if after_time >= s.len { return after_time == s.len; }
+    let tz = s[after_time];
+    if tz == b'Z' || tz == b'z' { return after_time +% 1_usize == s.len; }
+    if tz == b'+' || tz == b'-' {
+        if s.len < 6_usize || after_time != s.len - 6_usize { return false; }
+        if s[after_time + 3_usize] != b':' { return false; }
+        let th = parse_2digits(s, after_time + 1_usize) orelse { return false; };
+        let tm = parse_2digits(s, after_time + 4_usize) orelse { return false; };
+        return th <= 23_u32 && tm <= 59_u32;
+    }
+    return false;
+}
+
+impl TomlParser {
+    fn init(alloc: *mut AllocCap, max_depth: u16, input_len: usize) -> TomlParser ! dom.ParseError {
+        var est: usize = if input_len >= 64_usize { input_len / 12_usize } else { 16_usize };
+        if est > 4096_usize { est = 4096_usize; }
+        let est_strs: usize = if input_len < 65536_usize { input_len +% 16_usize } else { 65536_usize };
+        let doc = try dom.Doc.init_empty(alloc, est, est, est, est_strs);
+        errdefer doc.destroy(alloc);
+        let metas = col.DynBuf.[NodeMeta].init(alloc, est) catch { return .OutOfMemory; };
+        errdefer metas.destroy(alloc);
+        let lmembers = col.DynBuf.[LinkMember].init(alloc, est) catch { return .OutOfMemory; };
+        errdefer lmembers.destroy(alloc);
+        let lelems = col.DynBuf.[LinkElem].init(alloc, est) catch { return .OutOfMemory; };
+        errdefer lelems.destroy(alloc);
+        let key_segs = col.DynBuf.[dom.StrSpan].init(alloc, 16_usize) catch { return .OutOfMemory; };
+        errdefer key_segs.destroy(alloc);
+        var buckets = col.DynBuf.[u32].init(alloc, 64_usize) catch { return .OutOfMemory; };
+        errdefer buckets.destroy(alloc);
+        var bi: usize = 0_usize;
+        while bi < 64_usize {
+            buckets.push(alloc, dom.INVALID_NODE) catch { return .OutOfMemory; };
+            bi = bi +% 1_usize;
+        }
+        return TomlParser.{
+            pos: 0_usize,
+            max_depth: max_depth,
+            cur_table: 0_u32,
+            doc: doc,
+            metas: metas,
+            lmembers: lmembers,
+            lelems: lelems,
+            key_segs: key_segs,
+            buckets: buckets,
+        };
+    }
+
+    fn alloc_node(self: *mut Self, alloc: *mut AllocCap, node: dom.ValNode, flags: u8, depth: u16) -> u32 ! dom.ParseError {
+        let id = try self.doc.push_node(alloc, node);
+        self.metas.push(
+            alloc,
+            NodeMeta.{ flags: flags, pad0: 0_u8, depth: depth, first: dom.INVALID_NODE, last: dom.INVALID_NODE, count: 0_u32 },
+        ) catch { return .OutOfMemory; };
+        return id;
+    }
+
+    fn rehash_buckets(self: *mut Self, alloc: *mut AllocCap) -> !dom.ParseError {
+        let old_cap = self.buckets.len();
+        if old_cap >= 0x10000000_usize { return .OutOfMemory; }
+        let new_cap = if old_cap < 64_usize { 64_usize } else { old_cap *% 2_usize };
+        var new_bks = col.DynBuf.[u32].init(alloc, new_cap) catch { return .OutOfMemory; };
+        errdefer new_bks.destroy(alloc);
+        var bi: usize = 0_usize;
+        while bi < new_cap {
+            new_bks.push(alloc, dom.INVALID_NODE) catch { return .OutOfMemory; };
+            bi = bi +% 1_usize;
+        }
+        let mask = new_cap -% 1_usize;
+        let sb = self.doc.str_buf.as_slice();
+        let lms = self.lmembers.as_mut_slice();
+        let nb = new_bks.as_mut_slice();
+        var i: usize = 0_usize;
+        while i < lms.len {
+            let off = lms[i].key_off.widen.[usize]();
+            let klen = lms[i].key_len.widen.[usize]();
+            let kbytes = sb.sub(off, off +% klen) catch { "".as_bytes() };
+            let bidx = hash_obj_key(lms[i].obj_id, kbytes).trunc.[usize]() & mask;
+            if bidx < nb.len {
+                lms[i].hash_next = nb[bidx];
+                nb[bidx] = i.trunc.[u32]();
+            }
+            i = i +% 1_usize;
+        }
+        self.buckets.destroy(alloc);
+        self.buckets = new_bks;
+        return;
+    }
+
+    fn find_member(self: *Self, obj_id: u32, key: dom.StrSpan) -> ?u32 @noalloc {
+        let bks = self.buckets.as_slice();
+        if bks.len == 0_usize { return null; }
+        let sb = self.doc.str_buf.as_slice();
+        let k_off = key.off.widen.[usize]();
+        let k_len = key.len.widen.[usize]();
+        let k_bytes = sb.sub(k_off, k_off +% k_len) catch { return null; };
+        let bidx = hash_obj_key(obj_id, k_bytes).trunc.[usize]() & (bks.len -% 1_usize);
+        if bidx >= bks.len { return null; }
+        let lms = self.lmembers.as_slice();
+        var cur = bks[bidx];
+        while cur != dom.INVALID_NODE {
+            let ci = cur.widen.[usize]();
+            if ci >= lms.len { break; }
+            let lm = lms[ci];
+            if lm.obj_id == obj_id && lm.key_len == key.len {
+                let loff = lm.key_off.widen.[usize]();
+                let lbytes = sb.sub(loff, loff +% k_len) catch { cur = lm.hash_next; continue; };
+                if dom.slice_eq(lbytes, k_bytes) { return lm.val_id; }
+            }
+            cur = lm.hash_next;
+        }
+        return null;
+    }
+
+    fn append_member(self: *mut Self, alloc: *mut AllocCap, obj_id: u32, key: dom.StrSpan, val_id: u32) -> !dom.ParseError {
+        if let _ = self.find_member(obj_id, key) { return .DuplicateKey; }
+        if self.lmembers.len() *% 4_usize >= self.buckets.len() *% 3_usize {
+            try self.rehash_buckets(alloc);
+        }
+        let new_idx = self.lmembers.len();
+        if new_idx >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+        let bcap = self.buckets.len();
+        let sb = self.doc.str_buf.as_slice();
+        let k_off = key.off.widen.[usize]();
+        let k_len = key.len.widen.[usize]();
+        let k_bytes = sb.sub(k_off, k_off +% k_len) catch { "".as_bytes() };
+        let bidx = if bcap > 0_usize { hash_obj_key(obj_id, k_bytes).trunc.[usize]() & (bcap -% 1_usize) } else { 0_usize };
+        let bks_ro = self.buckets.as_slice();
+        let prev_head = if bidx < bks_ro.len { bks_ro[bidx] } else { dom.INVALID_NODE };
+
+        self.lmembers.push(
+            alloc,
+            LinkMember.{
+                obj_id: obj_id,
+                key_off: key.off,
+                key_len: key.len,
+                val_id: val_id,
+                next: dom.INVALID_NODE,
+                hash_next: prev_head,
+            },
+        ) catch { return .OutOfMemory; };
+        let m_idx = new_idx.trunc.[u32]();
+        let bks_mut = self.buckets.as_mut_slice();
+        if bidx < bks_mut.len { bks_mut[bidx] = m_idx; }
+
+        let oi = obj_id.widen.[usize]();
+        let metas_mut = self.metas.as_mut_slice();
+        if oi < metas_mut.len {
+            let prev_last = metas_mut[oi].last;
+            if prev_last == dom.INVALID_NODE {
+                metas_mut[oi].first = m_idx;
+                metas_mut[oi].last = m_idx;
+            } else {
+                let pi = prev_last.widen.[usize]();
+                let lms_mut = self.lmembers.as_mut_slice();
+                if pi < lms_mut.len { lms_mut[pi].next = m_idx; }
+                metas_mut[oi].last = m_idx;
+            }
+            metas_mut[oi].count = metas_mut[oi].count +% 1_u32;
+        }
+        return;
+    }
+
+    fn append_elem(self: *mut Self, alloc: *mut AllocCap, arr_id: u32, val_id: u32) -> !dom.ParseError {
+        let new_idx = self.lelems.len();
+        if new_idx >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+        self.lelems.push(alloc, LinkElem.{ val_id: val_id, next: dom.INVALID_NODE }) catch { return .OutOfMemory; };
+        let e_idx = new_idx.trunc.[u32]();
+        let ai = arr_id.widen.[usize]();
+        let metas_mut = self.metas.as_mut_slice();
+        if ai < metas_mut.len {
+            let prev_last = metas_mut[ai].last;
+            if prev_last == dom.INVALID_NODE {
+                metas_mut[ai].first = e_idx;
+                metas_mut[ai].last = e_idx;
+            } else {
+                let pi = prev_last.widen.[usize]();
+                let les_mut = self.lelems.as_mut_slice();
+                if pi < les_mut.len { les_mut[pi].next = e_idx; }
+                metas_mut[ai].last = e_idx;
+            }
+            metas_mut[ai].count = metas_mut[ai].count +% 1_u32;
+        }
+        return;
+    }
+
+    fn get_meta(self: *Self, id: u32) -> NodeMeta @noalloc {
+        let idx = id.widen.[usize]();
+        let ms = self.metas.as_slice();
+        if idx < ms.len { return ms[idx]; }
+        return NodeMeta.{ flags: 0_u8, pad0: 0_u8, depth: 0_u16, first: dom.INVALID_NODE, last: dom.INVALID_NODE, count: 0_u32 };
+    }
+
+    fn skip_hws(self: *mut Self, input: *[u8]) @noalloc {
+        while self.pos < input.len && is_hws(input[self.pos]) { self.pos = self.pos +% 1_usize; }
+    }
+
+    fn skip_comment(self: *mut Self, input: *[u8]) -> !dom.ParseError {
+        if self.pos >= input.len || input[self.pos] != b'#' { return; }
+        self.pos = self.pos +% 1_usize;
+        while self.pos < input.len {
+            let b = input[self.pos];
+            if b == b'\n' { return; }
+            if b == b'\r' {
+                let nxt = self.pos +% 1_usize;
+                if nxt < input.len && input[nxt] == b'\n' { return; }
+                return .UnexpectedToken;
+            }
+            if is_bad_ctrl(b) { return .UnexpectedToken; }
+            self.pos = self.pos +% 1_usize;
+        }
+        return;
+    }
+
+    fn skip_ws_and_comments(self: *mut Self, input: *[u8]) -> !dom.ParseError {
+        while self.pos < input.len {
+            let b = input[self.pos];
+            if is_hws(b) || b == b'\n' { self.pos = self.pos +% 1_usize; continue; }
+            if b == b'\r' {
+                let nxt = self.pos +% 1_usize;
+                if nxt < input.len && input[nxt] == b'\n' { self.pos = nxt +% 1_usize; continue; }
+                return .UnexpectedToken;
+            }
+            if b == b'#' { try self.skip_comment(input); continue; }
+            break;
+        }
+        return;
+    }
+
+    fn expect_line_end(self: *mut Self, input: *[u8]) -> !dom.ParseError {
+        self.skip_hws(input);
+        if self.pos >= input.len { return; }
+        if input[self.pos] == b'#' { try self.skip_comment(input); }
+        if self.pos >= input.len { return; }
+        if input[self.pos] == b'\n' { self.pos = self.pos +% 1_usize; return; }
+        if input[self.pos] == b'\r' {
+            let nxt = self.pos +% 1_usize;
+            if nxt < input.len && input[nxt] == b'\n' { self.pos = nxt +% 1_usize; return; }
+        }
+        return .TrailingGarbage;
+    }
+
+    fn parse_hex_n(self: *mut Self, input: *[u8], count: usize) -> u32 ! dom.ParseError {
+        if self.pos +% count > input.len { return .UnexpectedEof; }
+        var acc: u32 = 0_u32;
+        var i: usize = 0_usize;
+        while i < count {
+            let p = self.pos +% i;
+            if p >= input.len { return .UnexpectedEof; }
+            let hv = dom.hex_val(input[p]);
+            if hv == 0xFF_u8 { return .InvalidEscape; }
+            acc = (acc <<% 4_u32) | hv.widen.[u32]();
+            i = i +% 1_usize;
+        }
+        self.pos = self.pos +% count;
+        if acc > 0x10FFFF_u32 || (acc >= 0xD800_u32 && acc <= 0xDFFF_u32) { return .InvalidUnicode; }
+        return acc;
+    }
+
+    fn parse_basic_escape(self: *mut Self, alloc: *mut AllocCap, input: *[u8], allow_line_ending: bool) -> !dom.ParseError {
+        if self.pos >= input.len { return .UnexpectedEof; }
+        let esc = input[self.pos];
+        if allow_line_ending && (is_hws(esc) || esc == b'\n' || esc == b'\r') {
+            var saw_nl = false;
+            while self.pos < input.len {
+                let c = input[self.pos];
+                if is_hws(c) { self.pos = self.pos +% 1_usize; continue; }
+                if c == b'\n' { saw_nl = true; self.pos = self.pos +% 1_usize; continue; }
+                if c == b'\r' {
+                    let nxt = self.pos +% 1_usize;
+                    if nxt < input.len && input[nxt] == b'\n' { saw_nl = true; self.pos = nxt +% 1_usize; continue; }
+                    return .InvalidEscape;
+                }
+                break;
+            }
+            if !saw_nl { return .InvalidEscape; }
+            return;
+        }
+        self.pos = self.pos +% 1_usize;
+        if esc == b'b' { self.doc.str_buf.push(alloc, 0x08_u8) catch { return .OutOfMemory; }; }
+        else if esc == b't' { self.doc.str_buf.push(alloc, b'\t') catch { return .OutOfMemory; }; }
+        else if esc == b'n' { self.doc.str_buf.push(alloc, b'\n') catch { return .OutOfMemory; }; }
+        else if esc == b'f' { self.doc.str_buf.push(alloc, 0x0C_u8) catch { return .OutOfMemory; }; }
+        else if esc == b'r' { self.doc.str_buf.push(alloc, b'\r') catch { return .OutOfMemory; }; }
+        else if esc == b'"' { self.doc.str_buf.push(alloc, b'"') catch { return .OutOfMemory; }; }
+        else if esc == b'\\' { self.doc.str_buf.push(alloc, b'\\') catch { return .OutOfMemory; }; }
+        else if esc == b'u' || esc == b'U' {
+            let cp = try self.parse_hex_n(input, if esc == b'u' { 4_usize } else { 8_usize });
+            var enc: [4]u8 = [0_u8; 4];
+            let n = str.encode_utf8_char(cp, &mut enc);
+            if n == 0_usize || n > 4_usize { return .InvalidUnicode; }
+            let sl = enc.sub(0_usize, n) catch { return .InvalidUnicode; };
+            self.doc.str_buf.push_slice(alloc, sl) catch { return .OutOfMemory; };
+        } else {
+            return .InvalidEscape;
+        }
+        return;
+    }
+
+    fn parse_basic_str(self: *mut Self, alloc: *mut AllocCap, input: *[u8]) -> dom.StrSpan ! dom.ParseError {
+        self.pos = self.pos +% 1_usize;
+        let start_off = self.doc.str_buf.len();
+        var chunk_start = self.pos;
+        while self.pos < input.len {
+            let b = input[self.pos];
+            if b == b'"' {
+                if self.pos > chunk_start {
+                    let run = input.sub(chunk_start, self.pos) catch { return .UnexpectedEof; };
+                    self.doc.str_buf.push_slice(alloc, run) catch { return .OutOfMemory; };
+                }
+                self.pos = self.pos +% 1_usize;
+                return dom.StrSpan.{ off: start_off.trunc.[u32](), len: (self.doc.str_buf.len() -% start_off).trunc.[u32]() };
+            }
+            if b == b'\\' {
+                if self.pos > chunk_start {
+                    let run = input.sub(chunk_start, self.pos) catch { return .UnexpectedEof; };
+                    self.doc.str_buf.push_slice(alloc, run) catch { return .OutOfMemory; };
+                }
+                self.pos = self.pos +% 1_usize;
+                try self.parse_basic_escape(alloc, input, false);
+                chunk_start = self.pos;
+                continue;
+            }
+            if is_bad_ctrl(b) { return .InvalidEscape; }
+            self.pos = self.pos +% 1_usize;
+        }
+        return .UnexpectedEof;
+    }
+
+    fn parse_literal_str(self: *mut Self, alloc: *mut AllocCap, input: *[u8]) -> dom.StrSpan ! dom.ParseError {
+        self.pos = self.pos +% 1_usize;
+        let start = self.pos;
+        while self.pos < input.len {
+            let b = input[self.pos];
+            if b == b'\'' {
+                let sl = input.sub(start, self.pos) catch { return .UnexpectedEof; };
+                self.pos = self.pos +% 1_usize;
+                return try self.doc.push_str_bytes(alloc, sl);
+            }
+            if is_bad_ctrl(b) { return .InvalidEscape; }
+            self.pos = self.pos +% 1_usize;
+        }
+        return .UnexpectedEof;
+    }
+
+    fn parse_multiline_str(self: *mut Self, alloc: *mut AllocCap, input: *[u8], q: u8, is_basic: bool) -> dom.StrSpan ! dom.ParseError {
+        self.pos = self.pos +% 3_usize;
+        if self.pos < input.len {
+            if input[self.pos] == b'\n' {
+                self.pos = self.pos +% 1_usize;
+            } else if input[self.pos] == b'\r' {
+                let nxt = self.pos +% 1_usize;
+                if nxt < input.len && input[nxt] == b'\n' { self.pos = nxt +% 1_usize; }
+            }
+        }
+        let start_off = self.doc.str_buf.len();
+        while self.pos < input.len {
+            let b = input[self.pos];
+            if b == q {
+                var qcount: usize = 0_usize;
+                while self.pos < input.len && input[self.pos] == q {
+                    qcount = qcount +% 1_usize;
+                    self.pos = self.pos +% 1_usize;
+                }
+                if qcount < 3_usize {
+                    var k: usize = 0_usize;
+                    while k < qcount { self.doc.str_buf.push(alloc, q) catch { return .OutOfMemory; }; k = k +% 1_usize; }
+                    continue;
+                }
+                if qcount > 5_usize { return .UnexpectedToken; }
+                var k: usize = 0_usize;
+                while k < qcount -% 3_usize { self.doc.str_buf.push(alloc, q) catch { return .OutOfMemory; }; k = k +% 1_usize; }
+                return dom.StrSpan.{ off: start_off.trunc.[u32](), len: (self.doc.str_buf.len() -% start_off).trunc.[u32]() };
+            }
+            if is_basic && b == b'\\' {
+                self.pos = self.pos +% 1_usize;
+                try self.parse_basic_escape(alloc, input, true);
+                continue;
+            }
+            if b == b'\r' {
+                let nxt = self.pos +% 1_usize;
+                if nxt < input.len && input[nxt] == b'\n' {
+                    self.doc.str_buf.push(alloc, b'\n') catch { return .OutOfMemory; };
+                    self.pos = nxt +% 1_usize;
+                    continue;
+                }
+                return .InvalidEscape;
+            }
+            if b != b'\n' && is_bad_ctrl(b) { return .InvalidEscape; }
+            self.doc.str_buf.push(alloc, b) catch { return .OutOfMemory; };
+            self.pos = self.pos +% 1_usize;
+        }
+        return .UnexpectedEof;
+    }
+
+    fn starts_triple(self: *Self, input: *[u8], q: u8) -> bool @noalloc {
+        let p0 = self.pos;
+        if input.len < 3_usize || p0 > input.len - 3_usize { return false; }
+        return input[p0] == q && input[p0 + 1_usize] == q && input[p0 + 2_usize] == q;
+    }
+
+    fn parse_single_key(self: *mut Self, alloc: *mut AllocCap, input: *[u8]) -> dom.StrSpan ! dom.ParseError {
+        self.skip_hws(input);
+        if self.pos >= input.len { return .UnexpectedEof; }
+        let b = input[self.pos];
+        if b == b'"' {
+            if self.starts_triple(input, b'"') { return .InvalidKey; }
+            return try self.parse_basic_str(alloc, input);
+        }
+        if b == b'\'' {
+            if self.starts_triple(input, b'\'') { return .InvalidKey; }
+            return try self.parse_literal_str(alloc, input);
+        }
+        if !is_bare_key_char(b) { return .InvalidKey; }
+        let start = self.pos;
+        while self.pos < input.len && is_bare_key_char(input[self.pos]) { self.pos = self.pos +% 1_usize; }
+        let sl = input.sub(start, self.pos) catch { return .InvalidKey; };
+        return try self.doc.push_str_bytes(alloc, sl);
+    }
+
+    fn parse_dotted_key(self: *mut Self, alloc: *mut AllocCap, input: *[u8]) -> usize ! dom.ParseError {
+        let mark = self.key_segs.len();
+        loop {
+            let seg = try self.parse_single_key(alloc, input);
+            self.key_segs.push(alloc, seg) catch { return .OutOfMemory; };
+            self.skip_hws(input);
+            if self.pos < input.len && input[self.pos] == b'.' { self.pos = self.pos +% 1_usize; continue; }
+            break;
+        }
+        return mark;
+    }
+
+    fn pop_key_segs(self: *mut Self, mark: usize) @noalloc {
+        while self.key_segs.len() > mark { _ = self.key_segs.pop(); }
+    }
+
+    fn parse_radix_int(self: *mut Self, alloc: *mut AllocCap, tok: *[u8], radix: u64) -> u32 ! dom.ParseError {
+        if tok.len <= 2_usize || tok[2_usize] == b'_' { return .InvalidNumber; }
+        var acc: u64 = 0_u64;
+        var prev_us = false;
+        var i: usize = 2_usize;
+        while i < tok.len {
+            let ch = tok[i];
+            if ch == b'_' {
+                if prev_us || i +% 1_usize >= tok.len { return .InvalidNumber; }
+                prev_us = true;
+                i = i +% 1_usize;
+                continue;
+            }
+            prev_us = false;
+            let hv = dom.hex_val(ch);
+            if hv == 0xFF_u8 || hv.widen.[u64]() >= radix { return .InvalidNumber; }
+            let sh = (acc *? radix) catch { return .InvalidNumber; };
+            acc = (sh +? hv.widen.[u64]()) catch { return .InvalidNumber; };
+            i = i +% 1_usize;
+        }
+        if acc > 0x7FFFFFFFFFFFFFFF_u64 { return .InvalidNumber; }
+        return try self.alloc_node(alloc, dom.val_node(.Int, 0_u32, 0_u32, acc), 0_u8, 0_u16);
+    }
+
+    fn parse_scalar_token(self: *mut Self, alloc: *mut AllocCap, input: *[u8]) -> u32 ! dom.ParseError {
+        let start = self.pos;
+        while self.pos < input.len && !is_val_delim(input[self.pos]) { self.pos = self.pos +% 1_usize; }
+        if self.pos -% start == 10_usize && self.pos < input.len && input[self.pos] == b' ' {
+            let dpart = input.sub(start, self.pos) catch { return .UnexpectedToken; };
+            if is_valid_rfc3339(dpart) {
+                let tstart = self.pos +% 1_usize;
+                if tstart +% 2_usize < input.len && is_digit(input[tstart]) && is_digit(input[tstart +% 1_usize]) && input[tstart +% 2_usize] == b':' {
+                    self.pos = tstart;
+                    while self.pos < input.len && !is_val_delim(input[self.pos]) { self.pos = self.pos +% 1_usize; }
+                }
+            }
+        }
+        let tok = input.sub(start, self.pos) catch { return .UnexpectedToken; };
+        if tok.len == 0_usize { return .UnexpectedToken; }
+
+        if str.bytes_eq(tok, "true".as_bytes()) { return try self.alloc_node(alloc, dom.val_node(.Bool, 1_u32, 0_u32, 0_u64), 0_u8, 0_u16); }
+        if str.bytes_eq(tok, "false".as_bytes()) { return try self.alloc_node(alloc, dom.val_node(.Bool, 0_u32, 0_u32, 0_u64), 0_u8, 0_u16); }
+        if str.bytes_eq(tok, "inf".as_bytes()) || str.bytes_eq(tok, "+inf".as_bytes()) {
+            return try self.alloc_node(alloc, dom.val_node(.Float, 0_u32, 0_u32, 0x7FF0000000000000_u64), 0_u8, 0_u16);
+        }
+        if str.bytes_eq(tok, "-inf".as_bytes()) {
+            return try self.alloc_node(alloc, dom.val_node(.Float, 0_u32, 0_u32, 0xFFF0000000000000_u64), 0_u8, 0_u16);
+        }
+        if str.bytes_eq(tok, "nan".as_bytes()) || str.bytes_eq(tok, "+nan".as_bytes()) || str.bytes_eq(tok, "-nan".as_bytes()) {
+            return try self.alloc_node(alloc, dom.val_node(.Float, 0_u32, 0_u32, 0x7FF8000000000000_u64), 0_u8, 0_u16);
+        }
+        if is_valid_rfc3339(tok) {
+            let sp = try self.doc.push_str_bytes(alloc, tok);
+            return try self.alloc_node(alloc, dom.val_node(.Str, sp.off, sp.len, 0_u64), 0_u8, 0_u16);
+        }
+        if tok.len >= 2_usize && tok[0_usize] == b'0' {
+            if tok[1_usize] == b'x' { return try self.parse_radix_int(alloc, tok, 16_u64); }
+            if tok[1_usize] == b'o' { return try self.parse_radix_int(alloc, tok, 8_u64); }
+            if tok[1_usize] == b'b' { return try self.parse_radix_int(alloc, tok, 2_u64); }
+        }
+        let num = try dom.parse_decimal_num(tok, true, true, false, false);
+        if num.is_float {
+            return try self.alloc_node(alloc, dom.val_node(.Float, 0_u32, 0_u32, math.f64_to_bits(num.f64_val)), 0_u8, 0_u16);
+        }
+        return try self.alloc_node(alloc, dom.val_node(.Int, 0_u32, 0_u32, num.i64_val.bitcast.[u64]()), 0_u8, 0_u16);
+    }
+
+    @recursive
+    fn insert_dotted_kv(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        input: *[u8],
+        base_table: u32,
+        base_depth: u16,
+        seg_mark: usize,
+        seg_end: usize,
+        in_inline: bool,
+    ) -> !dom.ParseError {
+        if seg_end <= seg_mark { return .InvalidKey; }
+        var cur = base_table;
+        var depth = base_depth;
+        let last_idx = seg_end -% 1_usize;
+        var si = seg_mark;
+        while si < last_idx {
+            let segs = self.key_segs.as_slice();
+            if si >= segs.len { return .InvalidKey; }
+            let seg = segs[si];
+            if let existing = self.find_member(cur, seg) {
+                if self.doc.kind(existing) != .Object { return .DuplicateKey; }
+                let em = self.get_meta(existing);
+                if (em.flags & (FLAG_INLINE | FLAG_EXPLICIT)) != 0_u8 { return .DuplicateKey; }
+                if (em.flags & FLAG_IMPLICIT) != 0_u8 {
+                    let ei = existing.widen.[usize]();
+                    let ms = self.metas.as_mut_slice();
+                    if ei < ms.len { ms[ei].flags = FLAG_DOTTED; }
+                }
+                cur = existing;
+                depth = em.depth;
+            } else {
+                if depth >= self.max_depth { return .DepthExceeded; }
+                let next_d = depth +% 1_u16;
+                let sub_id = try self.alloc_node(alloc, dom.val_node(.Object, 0_u32, 0_u32, 0_u64), FLAG_DOTTED, next_d);
+                try self.append_member(alloc, cur, seg, sub_id);
+                cur = sub_id;
+                depth = next_d;
+            }
+            si = si +% 1_usize;
+        }
+        let segs_final = self.key_segs.as_slice();
+        if last_idx >= segs_final.len { return .InvalidKey; }
+        let final_key = segs_final[last_idx];
+        if let _ = self.find_member(cur, final_key) { return .DuplicateKey; }
+        let val_id = try self.parse_value(alloc, input, depth);
+        if in_inline && self.doc.kind(val_id) == .Object {
+            let vi = val_id.widen.[usize]();
+            let ms = self.metas.as_mut_slice();
+            if vi < ms.len { ms[vi].flags = ms[vi].flags | FLAG_INLINE; }
+        }
+        try self.append_member(alloc, cur, final_key, val_id);
+        return;
+    }
+
+    @recursive
+    fn parse_inline_array(self: *mut Self, alloc: *mut AllocCap, input: *[u8], depth: u16) -> u32 ! dom.ParseError {
+        if depth >= self.max_depth { return .DepthExceeded; }
+        let next_depth = depth +% 1_u16;
+        self.pos = self.pos +% 1_usize;
+        let arr_id = try self.alloc_node(alloc, dom.val_node(.Array, 0_u32, 0_u32, 0_u64), 0_u8, next_depth);
+        loop {
+            try self.skip_ws_and_comments(input);
+            if self.pos >= input.len { return .UnexpectedEof; }
+            if input[self.pos] == b']' { self.pos = self.pos +% 1_usize; return arr_id; }
+            let elem_id = try self.parse_value(alloc, input, next_depth);
+            try self.append_elem(alloc, arr_id, elem_id);
+            try self.skip_ws_and_comments(input);
+            if self.pos >= input.len { return .UnexpectedEof; }
+            let sep = input[self.pos];
+            if sep == b',' { self.pos = self.pos +% 1_usize; continue; }
+            if sep == b']' { self.pos = self.pos +% 1_usize; return arr_id; }
+            return .UnexpectedToken;
+        }
+    }
+
+    @recursive
+    fn parse_inline_table(self: *mut Self, alloc: *mut AllocCap, input: *[u8], depth: u16) -> u32 ! dom.ParseError {
+        if depth >= self.max_depth { return .DepthExceeded; }
+        let next_depth = depth +% 1_u16;
+        self.pos = self.pos +% 1_usize;
+        let tbl_id = try self.alloc_node(alloc, dom.val_node(.Object, 0_u32, 0_u32, 0_u64), FLAG_INLINE, next_depth);
+        self.skip_hws(input);
+        if self.pos >= input.len { return .UnexpectedEof; }
+        if input[self.pos] == b'}' { self.pos = self.pos +% 1_usize; return tbl_id; }
+        loop {
+            self.skip_hws(input);
+            if self.pos >= input.len { return .UnexpectedEof; }
+            if input[self.pos] == b'\n' || input[self.pos] == b'\r' { return .UnexpectedToken; }
+            let seg_mark = try self.parse_dotted_key(alloc, input);
+            let seg_end = self.key_segs.len();
+            self.skip_hws(input);
+            if self.pos >= input.len || input[self.pos] != b'=' { self.pop_key_segs(seg_mark); return .UnexpectedToken; }
+            self.pos = self.pos +% 1_usize;
+            self.skip_hws(input);
+            let res = self.insert_dotted_kv(alloc, input, tbl_id, next_depth, seg_mark, seg_end, true);
+            self.pop_key_segs(seg_mark);
+            try res;
+            self.skip_hws(input);
+            if self.pos >= input.len { return .UnexpectedEof; }
+            let sep = input[self.pos];
+            if sep == b',' {
+                self.pos = self.pos +% 1_usize;
+                self.skip_hws(input);
+                if self.pos >= input.len { return .UnexpectedEof; }
+                if input[self.pos] == b'}' { return .UnexpectedToken; }
+                continue;
+            }
+            if sep == b'}' { self.pos = self.pos +% 1_usize; return tbl_id; }
+            return .UnexpectedToken;
+        }
+    }
+
+    @recursive
+    fn parse_value(self: *mut Self, alloc: *mut AllocCap, input: *[u8], depth: u16) -> u32 ! dom.ParseError {
+        self.skip_hws(input);
+        if self.pos >= input.len { return .UnexpectedEof; }
+        let b = input[self.pos];
+        if b == b'"' {
+            let sp = if self.starts_triple(input, b'"') {
+                try self.parse_multiline_str(alloc, input, b'"', true)
+            } else {
+                try self.parse_basic_str(alloc, input)
+            };
+            return try self.alloc_node(alloc, dom.val_node(.Str, sp.off, sp.len, 0_u64), 0_u8, 0_u16);
+        }
+        if b == b'\'' {
+            let sp = if self.starts_triple(input, b'\'') {
+                try self.parse_multiline_str(alloc, input, b'\'', false)
+            } else {
+                try self.parse_literal_str(alloc, input)
+            };
+            return try self.alloc_node(alloc, dom.val_node(.Str, sp.off, sp.len, 0_u64), 0_u8, 0_u16);
+        }
+        if b == b'[' { return try self.parse_inline_array(alloc, input, depth); }
+        if b == b'{' { return try self.parse_inline_table(alloc, input, depth); }
+        return try self.parse_scalar_token(alloc, input);
+    }
+
+    fn apply_table_header(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        is_aot: bool,
+        seg_mark: usize,
+        seg_end: usize,
+    ) -> !dom.ParseError {
+        if seg_end <= seg_mark { return .InvalidKey; }
+        var cur = self.doc.root_id;
+        var depth: u16 = 0_u16;
+        let last_idx = seg_end -% 1_usize;
+        var si = seg_mark;
+        while si < last_idx {
+            let segs = self.key_segs.as_slice();
+            if si >= segs.len { return .InvalidKey; }
+            let seg = segs[si];
+            if let existing = self.find_member(cur, seg) {
+                let ek = self.doc.kind(existing);
+                let em = self.get_meta(existing);
+                if ek == .Object {
+                    if (em.flags & FLAG_INLINE) != 0_u8 { return .DuplicateKey; }
+                    cur = existing;
+                    depth = em.depth;
+                } else if ek == .Array && (em.flags & FLAG_AOT) != 0_u8 && em.last != dom.INVALID_NODE {
+                    let li = em.last.widen.[usize]();
+                    let les = self.lelems.as_slice();
+                    if li >= les.len { return .DuplicateKey; }
+                    cur = les[li].val_id;
+                    depth = self.get_meta(cur).depth;
+                } else {
+                    return .DuplicateKey;
+                }
+            } else {
+                if depth >= self.max_depth { return .DepthExceeded; }
+                let next_d = depth +% 1_u16;
+                let sub_id = try self.alloc_node(alloc, dom.val_node(.Object, 0_u32, 0_u32, 0_u64), FLAG_IMPLICIT, next_d);
+                try self.append_member(alloc, cur, seg, sub_id);
+                cur = sub_id;
+                depth = next_d;
+            }
+            si = si +% 1_usize;
+        }
+
+        let segs_last = self.key_segs.as_slice();
+        if last_idx >= segs_last.len { return .InvalidKey; }
+        let final_seg = segs_last[last_idx];
+
+        if is_aot {
+            var arr_id = dom.INVALID_NODE;
+            var arr_depth: u16 = 0_u16;
+            if let existing = self.find_member(cur, final_seg) {
+                let em = self.get_meta(existing);
+                if self.doc.kind(existing) != .Array || (em.flags & FLAG_AOT) == 0_u8 { return .DuplicateKey; }
+                arr_id = existing;
+                arr_depth = em.depth;
+            } else {
+                if depth >= self.max_depth { return .DepthExceeded; }
+                arr_depth = depth +% 1_u16;
+                arr_id = try self.alloc_node(alloc, dom.val_node(.Array, 0_u32, 0_u32, 0_u64), FLAG_AOT, arr_depth);
+                try self.append_member(alloc, cur, final_seg, arr_id);
+            }
+            if arr_depth >= self.max_depth { return .DepthExceeded; }
+            let elem_tbl = try self.alloc_node(alloc, dom.val_node(.Object, 0_u32, 0_u32, 0_u64), FLAG_EXPLICIT, arr_depth +% 1_u16);
+            try self.append_elem(alloc, arr_id, elem_tbl);
+            self.cur_table = elem_tbl;
+            return;
+        }
+
+        if let existing = self.find_member(cur, final_seg) {
+            if self.doc.kind(existing) != .Object { return .DuplicateKey; }
+            if self.get_meta(existing).flags != FLAG_IMPLICIT { return .DuplicateKey; }
+            let ei = existing.widen.[usize]();
+            let ms = self.metas.as_mut_slice();
+            if ei < ms.len { ms[ei].flags = FLAG_EXPLICIT; }
+            self.cur_table = existing;
+            return;
+        }
+        if depth >= self.max_depth { return .DepthExceeded; }
+        let new_tbl = try self.alloc_node(alloc, dom.val_node(.Object, 0_u32, 0_u32, 0_u64), FLAG_EXPLICIT, depth +% 1_u16);
+        try self.append_member(alloc, cur, final_seg, new_tbl);
+        self.cur_table = new_tbl;
+        return;
+    }
+
+    fn parse_table_header(self: *mut Self, alloc: *mut AllocCap, input: *[u8]) -> !dom.ParseError {
+        self.pos = self.pos +% 1_usize;
+        var is_aot = false;
+        if self.pos < input.len && input[self.pos] == b'[' {
+            is_aot = true;
+            self.pos = self.pos +% 1_usize;
+        }
+        let seg_mark = try self.parse_dotted_key(alloc, input);
+        let seg_end = self.key_segs.len();
+        self.skip_hws(input);
+        if is_aot {
+            let p0 = self.pos;
+            if input.len < 2_usize || p0 > input.len - 2_usize || input[p0] != b']' || input[p0 + 1_usize] != b']' {
+                self.pop_key_segs(seg_mark);
+                return .UnexpectedToken;
+            }
+            self.pos = p0 + 2_usize;
+        } else {
+            if self.pos >= input.len || input[self.pos] != b']' {
+                self.pop_key_segs(seg_mark);
+                return .UnexpectedToken;
+            }
+            self.pos = self.pos +% 1_usize;
+        }
+        try self.expect_line_end(input);
+        let apply_res = self.apply_table_header(alloc, is_aot, seg_mark, seg_end);
+        self.pop_key_segs(seg_mark);
+        try apply_res;
+        return;
+    }
+
+    fn compact_into_doc(self: *mut Self, alloc: *mut AllocCap) -> !dom.ParseError {
+        let n_nodes = self.doc.nodes.len();
+        var nid: usize = 0_usize;
+        while nid < n_nodes {
+            let id32 = nid.trunc.[u32]();
+            let meta = self.get_meta(id32);
+            let kind = self.doc.kind(id32);
+            if kind == .Object {
+                let start = self.doc.members.len();
+                if start >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+                var cur = meta.first;
+                let lms = self.lmembers.as_slice();
+                while cur != dom.INVALID_NODE {
+                    let ci = cur.widen.[usize]();
+                    if ci >= lms.len { break; }
+                    let lm = lms[ci];
+                    self.doc.members.push(
+                        alloc,
+                        dom.ObjMember.{ key_off: lm.key_off, key_len: lm.key_len, val_id: lm.val_id },
+                    ) catch { return .OutOfMemory; };
+                    cur = lm.next;
+                }
+                let ns = self.doc.nodes.as_mut_slice();
+                if nid < ns.len { ns[nid].a = start.trunc.[u32](); ns[nid].b = meta.count; }
+            } else if kind == .Array {
+                let start = self.doc.elems.len();
+                if start >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+                var cur = meta.first;
+                let les = self.lelems.as_slice();
+                while cur != dom.INVALID_NODE {
+                    let ci = cur.widen.[usize]();
+                    if ci >= les.len { break; }
+                    let le = les[ci];
+                    self.doc.elems.push(alloc, le.val_id) catch { return .OutOfMemory; };
+                    cur = le.next;
+                }
+                let ns = self.doc.nodes.as_mut_slice();
+                if nid < ns.len { ns[nid].a = start.trunc.[u32](); ns[nid].b = meta.count; }
+            }
+            nid = nid +% 1_usize;
+        }
+        return;
+    }
+
+    fn destroy(self: TomlParser, alloc: *mut AllocCap) {
+        let TomlParser.{ pos: _, max_depth: _, cur_table: _, doc, metas, lmembers, lelems, key_segs, buckets } = self;
+        doc.destroy(alloc);
+        metas.destroy(alloc);
+        lmembers.destroy(alloc);
+        lelems.destroy(alloc);
+        key_segs.destroy(alloc);
+        buckets.destroy(alloc);
+    }
+}
+
+/// TOML v1.0 parser returning the same flat arena-indexed `dom.Doc` as `parse_json`.
+pub fn parse_toml(alloc: *mut AllocCap, input: *[u8], max_depth: u16) -> dom.Doc ! dom.ParseError {
+    str.validate_utf8(input) catch { return .InvalidUtf8; };
+    let eff_depth = dom.effective_max_depth(max_depth);
+    var p = try TomlParser.init(alloc, eff_depth, input.len);
+    errdefer p.destroy(alloc);
+
+    let root_id = try p.alloc_node(alloc, dom.val_node(.Object, 0_u32, 0_u32, 0_u64), FLAG_EXPLICIT, 0_u16);
+    p.doc.root_id = root_id;
+    p.cur_table = root_id;
+
+    loop {
+        try p.skip_ws_and_comments(input);
+        if p.pos >= input.len { break; }
+        if input[p.pos] == b'[' {
+            try p.parse_table_header(alloc, input);
+            continue;
+        }
+        let seg_mark = try p.parse_dotted_key(alloc, input);
+        let seg_end = p.key_segs.len();
+        p.skip_hws(input);
+        if p.pos >= input.len || input[p.pos] != b'=' {
+            p.pop_key_segs(seg_mark);
+            return .UnexpectedToken;
+        }
+        p.pos = p.pos +% 1_usize;
+        p.skip_hws(input);
+        let cur_depth = p.get_meta(p.cur_table).depth;
+        let kv_res = p.insert_dotted_kv(alloc, input, p.cur_table, cur_depth, seg_mark, seg_end, false);
+        p.pop_key_segs(seg_mark);
+        try kv_res;
+        try p.expect_line_end(input);
+    }
+
+    try p.compact_into_doc(alloc);
+
+    let TomlParser.{ pos: _, max_depth: _, cur_table: _, doc: out_doc, metas: ms, lmembers: lm, lelems: le, key_segs: ks, buckets: bk } = p;
+    ms.destroy(alloc);
+    lm.destroy(alloc);
+    le.destroy(alloc);
+    ks.destroy(alloc);
+    bk.destroy(alloc);
+    return out_doc;
+}
+
+impl dom.Doc {
+    pub fn parse_toml(alloc: *mut AllocCap, input: *[u8], max_depth: u16) -> dom.Doc ! dom.ParseError {
+        return try parse_toml(alloc, input, max_depth);
+    }
+}

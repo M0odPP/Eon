@@ -1,17 +1,22 @@
 module eon_text.atlas;
 
 import core.col;
+import eon_text.raster;
 
 // ============================================================================
 // Shelf-Packed Dynamic R8 Glyph Atlas (`libs/eon_text/src/atlas.eon`)
-// 100% safe `core/`-only — caches rasterized `(font_id, gid, px_tenths)`
-// glyphs in a linear R8 pixel buffer with open-addressed hashing, dirty-rect
-// tracking, and `generation: u64` bumps for zero-redundant GPU texture uploads.
-// Compact 24-byte `GlyphEntry` & 48-byte `GlyphAtlasCore` (zero stack bloat!).
+// 100% safe `core/`-only — caches rasterized `(font_id, gid, px_tenths,
+// subpx_phase, gamma_mode)` glyphs in a linear R8 pixel buffer with
+// open-addressed hashing, dirty-rect tracking, and `generation: u64` bumps
+// for zero-redundant GPU texture uploads.
 // ============================================================================
 
 const ATLAS_PADDING: u32 = 1_u32;
 const KEY_OCCUPIED_BIT: u64 = 0x8000000000000000_u64;
+
+pub const GAMMA_LINEAR: u8   = raster.GAMMA_LINEAR;
+pub const GAMMA_DARK_UI: u8  = raster.GAMMA_DARK_UI;
+pub const GAMMA_LIGHT_UI: u8 = raster.GAMMA_LIGHT_UI;
 
 /// Compact 24-byte cached glyph descriptor (stores exact integer atlas pixel origin).
 pub struct GlyphEntry {
@@ -67,6 +72,18 @@ pub fn pack_glyph_key(font_id: u16, gid: u16, px_tenths: u16) -> u64 {
         | px_tenths.widen.[u64]();
 }
 
+/// Pack glyph cache key including 2-bit horizontal subpixel phase (`0..3`) and 2-bit gamma mode (`0..2`).
+@inline
+pub fn pack_glyph_key_ex(font_id: u16, gid: u16, px_tenths: u16, subpx_phase: u8, gamma_mode: u8) -> u64 {
+    let flags: u64 = ((subpx_phase & 3_u8).widen.[u64]() << 48_u64)
+        | ((gamma_mode & 3_u8).widen.[u64]() << 50_u64);
+    return KEY_OCCUPIED_BIT
+        | flags
+        | (font_id.widen.[u64]() << 32_u64)
+        | (gid.widen.[u64]() << 16_u64)
+        | px_tenths.widen.[u64]();
+}
+
 @inline
 fn hash_key(k: u64, cap: usize) -> usize {
     if cap == 0_usize { return 0_usize; }
@@ -90,6 +107,7 @@ pub struct GlyphAtlasCore {
     pub frame_num: u32;
     pub count: usize;
     pub dirty: bool;
+    pub gamma_mode: u8;
     pub dirty_x0: u32;
     pub dirty_y0: u32;
     pub dirty_x1: u32;
@@ -108,11 +126,20 @@ impl GlyphAtlasCore {
             frame_num: 0_u32,
             count: 0_usize,
             dirty: false,
+            gamma_mode: raster.GAMMA_DARK_UI,
             dirty_x0: width,
             dirty_y0: height,
             dirty_x1: 0_u32,
             dirty_y1: 0_u32,
         };
+    }
+
+    /// Update active gamma stem-darkening profile (`GAMMA_LINEAR`, `GAMMA_DARK_UI`, `GAMMA_LIGHT_UI`).
+    /// Non-destructive: `gamma_mode` is encoded in bits 50..51 of `pack_glyph_key_ex`, so light-on-dark
+    /// labels and dark-on-light inverted controls coexist in the same frame without flushing the atlas.
+    pub fn set_gamma_mode(self: *mut Self, mode: u8) @noalloc {
+        let clamped = if mode <= raster.GAMMA_LIGHT_UI { mode } else { raster.GAMMA_DARK_UI };
+        self.gamma_mode = clamped;
     }
 
     pub fn begin_frame(self: *mut Self) {
@@ -292,7 +319,7 @@ impl GlyphAtlasCore {
     }
 }
 
-/// Heap-backed owned `GlyphAtlas` for hosted apps (`AllocCap`-managed pixels + 2048-slot table).
+/// Heap-backed owned `GlyphAtlas` for hosted apps (`AllocCap`-managed pixels + 4096-slot table).
 /// Stack size: ~104 bytes!
 pub linear struct GlyphAtlas {
     pub core: GlyphAtlasCore;
@@ -310,10 +337,10 @@ impl GlyphAtlas {
             try pixels.push(alloc, 0_u8);
             i = i +% 1_usize;
         }
-        var entries = try col.DynBuf.[GlyphEntry].init(alloc, 2048_usize);
+        var entries = try col.DynBuf.[GlyphEntry].init(alloc, 4096_usize);
         errdefer entries.destroy(alloc);
         var ei: usize = 0_usize;
-        while ei < 2048_usize {
+        while ei < 4096_usize {
             try entries.push(alloc, GlyphEntry.empty());
             ei = ei +% 1_usize;
         }
@@ -328,6 +355,10 @@ impl GlyphAtlas {
         let GlyphAtlas.{ core: _, pixels, entries } = self;
         pixels.destroy(alloc);
         entries.destroy(alloc);
+    }
+
+    pub fn set_gamma_mode(self: *mut Self, mode: u8) @noalloc {
+        self.core.set_gamma_mode(mode);
     }
 
     pub view fn as_pixels(self: *Self) -> *[u8] {

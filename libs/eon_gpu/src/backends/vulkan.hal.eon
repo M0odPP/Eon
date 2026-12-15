@@ -2,6 +2,7 @@ module eon_gpu.backends.vulkan @hal;
 
 import core.color;
 import eon_win.events;
+import eon_gpu.atlas;
 import eon_gpu.scene;
 
 // ============================================================================
@@ -66,6 +67,21 @@ const VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR: u32 = 1000005000_u32;
 const VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1000006000_u32;
 const VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR: u32 = 1000008000_u32;
 const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1000009000_u32;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001_u32;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT: u32 = 1000353000_u32;
+
+const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0_u32;
+const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1_u32;
+const VK_PRESENT_MODE_FIFO_KHR: u32 = 2_u32;
+const VK_PRESENT_MODE_FIFO_RELAXED_KHR: u32 = 3_u32;
+
+const VK_PHYSICAL_DEVICE_TYPE_OTHER: u32 = 0_u32;
+const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1_u32;
+const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2_u32;
+const VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: u32 = 3_u32;
+const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4_u32;
+
+const MAX_FRAMES_IN_FLIGHT: usize = 2_usize;
 
 const VK_FORMAT_R8_UNORM: u32 = 9_u32;
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37_u32;
@@ -96,7 +112,14 @@ const VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT: u32 = 128_u32;
 const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 1024_u32;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 4096_u32;
 
-const SSBO_CAPACITY_BYTES: u64 = 131072_u64; // 128 KiB per layer (~1024 quads/shadows/sprites)
+const SSBO_CAPACITY_BYTES: u64 = 524288_u64; // 512 KiB per layer (~4096 quads / 6553 sprites)
+const ATLAS_CHUNK_MAX_BYTES: u64 = 4194304_u64; // 4 MiB strip limit for chunked >4 MiB atlas uploads
+const ATLAS_SLOT_COUNT: usize = 13_usize; // [0]=R8 mono, [1..=12]=TOTAL_POLY_SLOTS RGBA8
+const POLY_SLOT_COUNT: usize = 12_usize;  // 0..3 shelf pages + 4..11 full-res slots (atlas_id 16..23)
+const VK_SUBOPTIMAL_KHR: i32 = 1000001003_i32;
+const VK_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004_i32;
+const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 1_u32;
+const VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 2_u32;
 
 // ----------------------------------------------------------------------------
 // ABI-exact C-call trampolines (SysV x86_64, AAPCS64, RV64 LP64D, Win64)
@@ -297,12 +320,37 @@ pub fn vk_c8_sysv(_a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _f
     return 0_u64;
 }
 
+// Stash indirect C target pointer in an arch-specific caller-saved scratch register
+// untouched by Eon's AArch64 (`X12`) and RISC-V 64 (`T3`) call argument setup.
 @naked
-pub fn vk_c8_reg(_fp: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 {
+fn vk_reg_set_fp(_fp: u64) {
     comptime if @target_arch() == .AArch64 {
-        raw { asm("mov x16, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; mov x4, x5; mov x5, x6; mov x6, x7; br x16", options(noreturn)); }
+        raw { asm("mov x12, x0; ret", options(noreturn)); }
     } else comptime if @target_arch() == .RiscV64 {
-        raw { asm("mv t0, a0; mv a0, a1; mv a1, a2; mv a2, a3; mv a3, a4; mv a4, a5; mv a5, a6; mv a6, a7; jr t0", options(noreturn)); }
+        raw { asm("mv t3, a0; ret", options(noreturn)); }
+    } else {
+        raw { asm("ret", options(noreturn)); }
+    }
+}
+
+@naked
+pub fn vk_c8_reg(_a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64) -> u64 {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("br x12", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("jr t3", options(noreturn)); }
+    } else {
+        raw { asm("ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+pub fn vk_c10_reg(_a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64, _a7: u64, _a8: u64, _a9: u64) -> u64 {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("br x12", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("jr t3", options(noreturn)); }
     } else {
         raw { asm("ret", options(noreturn)); }
     }
@@ -321,6 +369,7 @@ pub fn vk_call_win64_buf(_fp: u64, _args_ptr: u64) -> u64 {
     return 0_u64;
 }
 
+@noinline
 pub fn vk_c8(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> u64 {
     comptime if @target_os() == .Windows {
         var buf: [80]u8 = [0_u8; 80];
@@ -336,7 +385,8 @@ pub fn vk_c8(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: 
     } else comptime if @target_arch() == .X86_64 {
         return vk_c8_sysv(a0, a1, a2, a3, a4, a5, fp, 0_u64, a6, a7);
     } else {
-        return vk_c8_reg(fp, a0, a1, a2, a3, a4, a5, a6, a7);
+        vk_reg_set_fp(fp);
+        return vk_c8_reg(a0, a1, a2, a3, a4, a5, a6, a7);
     }
 }
 
@@ -351,6 +401,7 @@ pub fn vk_c10_sysv(_a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _
     return 0_u64;
 }
 
+@noinline
 pub fn vk_c10(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64, a9: u64) -> u64 {
     comptime if @target_os() == .Windows {
         var buf: [80]u8 = [0_u8; 80];
@@ -368,8 +419,8 @@ pub fn vk_c10(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6:
     } else comptime if @target_arch() == .X86_64 {
         return vk_c10_sysv(a0, a1, a2, a3, a4, a5, fp, 0_u64, a6, a7, a8, a9);
     } else {
-        _ = fp; _ = a0; _ = a1; _ = a2; _ = a3; _ = a4; _ = a5; _ = a6; _ = a7; _ = a8; _ = a9;
-        return 0_u64;
+        vk_reg_set_fp(fp);
+        return vk_c10_reg(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);
     }
 }
 
@@ -473,6 +524,54 @@ pub fn load_vk_sym(lib: u64, name_z: *[u8]) -> u64 {
     }
 }
 
+pub fn linux_dev_major(dev: u64) -> i64 {
+    let m = ((dev >> 8_u64) & 0xFFF_u64) | ((dev >> 32_u64) & 0xFFFFF000_u64);
+    return m.bitcast.[i64]();
+}
+
+pub fn linux_dev_minor(dev: u64) -> i64 {
+    let m = (dev & 0xFF_u64) | ((dev >> 12_u64) & 0xFFFFFF00_u64);
+    return m.bitcast.[i64]();
+}
+
+pub fn score_physical_device(dev_type: u32, drm_match: bool) -> u32 {
+    var base: u32 = 50_u32;
+    if dev_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+        base = 400_u32;
+    } else if dev_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU {
+        base = 300_u32;
+    } else if dev_type == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU {
+        base = 200_u32;
+    } else if dev_type == VK_PHYSICAL_DEVICE_TYPE_OTHER {
+        base = 100_u32;
+    } else if dev_type == VK_PHYSICAL_DEVICE_TYPE_CPU {
+        base = 10_u32;
+    }
+    return if drm_match { base +% 10000_u32 } else { base };
+}
+
+pub fn select_present_mode(is_wayland: bool, modes: *[u32]) -> u32 {
+    var has_mailbox = false;
+    var has_fifo_relaxed = false;
+    var i: usize = 0_usize;
+    while i < modes.len {
+        let m = modes[i];
+        if m == VK_PRESENT_MODE_MAILBOX_KHR {
+            has_mailbox = true;
+        } else if m == VK_PRESENT_MODE_FIFO_RELAXED_KHR {
+            has_fifo_relaxed = true;
+        }
+        i = i +% 1_usize;
+    }
+    if is_wayland {
+        if has_mailbox { return VK_PRESENT_MODE_MAILBOX_KHR; }
+        if has_fifo_relaxed { return VK_PRESENT_MODE_FIFO_RELAXED_KHR; }
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
+    if has_fifo_relaxed { return VK_PRESENT_MODE_FIFO_RELAXED_KHR; }
+    return VK_PRESENT_MODE_FIFO_KHR;
+}
+
 // ----------------------------------------------------------------------------
 // Vulkan 1.1+ Renderer State (Zero Allocations Per Frame!)
 // ----------------------------------------------------------------------------
@@ -490,44 +589,56 @@ pub struct VulkanRenderer {
     pub queue: u64;
     pub queue_family: u32;
     pub swap_format: u32;
+    pub swap_cs: u32;
+    pub swap_pre_tf: u32;
+    pub swap_comp_alpha: u32;
+    pub swap_present_mode: u32;
     pub swapchain: u64;
     pub swap_w: u32;
     pub swap_h: u32;
+    pub last_req_w: u32;
+    pub last_req_h: u32;
     pub swap_count: u32;
     pub swap_images: [8]u64;
     pub swap_views: [8]u64;
     pub framebuffers: [8]u64;
+    pub images_in_flight: [8]u64;
     pub render_pass: u64;
 
     // Descriptors & Pipelines (0=quad, 1=shadow, 2=underline, 3=mono, 4=poly, 5=path)
+    // Double-buffered per frame-in-flight (`cur_frame * 6 + layer` / `cur_frame * 12 + slot`).
     pub desc_layout: u64;
     pub pipe_layout: u64;
     pub desc_pool: u64;
-    pub desc_sets: [6]u64;
+    pub desc_sets: [12]u64;
+    pub poly_desc_sets: [24]u64;
     pub pipelines: [6]u64;
-    pub ssbo_bufs: [6]u64;
-    pub ssbo_mems: [6]u64;
-    pub ssbo_ptrs: [6]u64;
+    pub ssbo_bufs: [12]u64;
+    pub ssbo_mems: [12]u64;
+    pub ssbo_ptrs: [12]u64;
 
-    // Atlas textures (0 = R8 mono, 1 = RGBA8 poly)
+    // Atlas textures (0 = R8 mono, 1..4 = poly shelf pages 0..3, 5..12 = full-res slots 16..23)
     pub sampler: u64;
-    pub atlas_imgs: [2]u64;
-    pub atlas_mems: [2]u64;
-    pub atlas_views: [2]u64;
-    pub atlas_w: [2]u32;
-    pub atlas_h: [2]u32;
-    pub atlas_gen: [2]u64;
+    pub atlas_imgs: [13]u64;
+    pub atlas_mems: [13]u64;
+    pub atlas_views: [13]u64;
+    pub atlas_w: [13]u32;
+    pub atlas_h: [13]u32;
+    pub atlas_gen: [13]u64;
+    pub atlas_init: [13]bool;
     pub staging_buf: u64;
     pub staging_mem: u64;
     pub staging_ptr: u64;
     pub staging_cap: u64;
+    pub staging_off: u64;
 
-    // Command & sync
+    // Command & sync (2 frames-in-flight + per-swapchain-image present semaphores)
     pub cmd_pool: u64;
-    pub cmd_buf: u64;
-    pub sem_avail: u64;
-    pub sem_done: u64;
-    pub fence: u64;
+    pub cmd_bufs: [2]u64;
+    pub sem_avail: [2]u64;
+    pub sem_done: [8]u64;
+    pub fences: [2]u64;
+    pub cur_frame: usize;
 
     // Function pointers
     pub fn_destroy_inst: u64;
@@ -574,6 +685,11 @@ pub struct VulkanRenderer {
     pub fn_bind_img_mem: u64;
     pub fn_create_view: u64;
     pub fn_get_mem_props: u64;
+    pub fn_surf_caps: u64;
+    pub fn_create_swap: u64;
+    pub fn_get_swap_imgs: u64;
+    pub fn_create_fb: u64;
+    pub fn_queue_wait_idle: u64;
 
     pub frame_count: u64;
     pub ready: bool;
@@ -584,17 +700,20 @@ impl VulkanRenderer {
         return VulkanRenderer.{
             lib_vk: 0_u64, fn_get_inst_proc: 0_u64, fn_get_dev_proc: 0_u64,
             instance: 0_u64, surface: 0_u64, phys_dev: 0_u64, device: 0_u64, queue: 0_u64,
-            queue_family: 0_u32, swap_format: VK_FORMAT_B8G8R8A8_UNORM, swapchain: 0_u64,
-            swap_w: 0_u32, swap_h: 0_u32, swap_count: 0_u32,
+            queue_family: 0_u32, swap_format: VK_FORMAT_B8G8R8A8_UNORM, swap_cs: 0_u32,
+            swap_pre_tf: 1_u32, swap_comp_alpha: VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            swap_present_mode: VK_PRESENT_MODE_FIFO_KHR, swapchain: 0_u64,
+            swap_w: 0_u32, swap_h: 0_u32, last_req_w: 0_u32, last_req_h: 0_u32, swap_count: 0_u32,
             swap_images: [0_u64; 8], swap_views: [0_u64; 8], framebuffers: [0_u64; 8],
-            render_pass: 0_u64,
+            images_in_flight: [0_u64; 8], render_pass: 0_u64,
             desc_layout: 0_u64, pipe_layout: 0_u64, desc_pool: 0_u64,
-            desc_sets: [0_u64; 6], pipelines: [0_u64; 6],
-            ssbo_bufs: [0_u64; 6], ssbo_mems: [0_u64; 6], ssbo_ptrs: [0_u64; 6],
-            sampler: 0_u64, atlas_imgs: [0_u64; 2], atlas_mems: [0_u64; 2], atlas_views: [0_u64; 2],
-            atlas_w: [0_u32; 2], atlas_h: [0_u32; 2], atlas_gen: [0_u64; 2],
-            staging_buf: 0_u64, staging_mem: 0_u64, staging_ptr: 0_u64, staging_cap: 0_u64,
-            cmd_pool: 0_u64, cmd_buf: 0_u64, sem_avail: 0_u64, sem_done: 0_u64, fence: 0_u64,
+            desc_sets: [0_u64; 12], poly_desc_sets: [0_u64; 24], pipelines: [0_u64; 6],
+            ssbo_bufs: [0_u64; 12], ssbo_mems: [0_u64; 12], ssbo_ptrs: [0_u64; 12],
+            sampler: 0_u64, atlas_imgs: [0_u64; 13], atlas_mems: [0_u64; 13], atlas_views: [0_u64; 13],
+            atlas_w: [0_u32; 13], atlas_h: [0_u32; 13], atlas_gen: [0_u64; 13], atlas_init: [false; 13],
+            staging_buf: 0_u64, staging_mem: 0_u64, staging_ptr: 0_u64, staging_cap: 0_u64, staging_off: 0_u64,
+            cmd_pool: 0_u64, cmd_bufs: [0_u64; 2], sem_avail: [0_u64; 2], sem_done: [0_u64; 8],
+            fences: [0_u64; 2], cur_frame: 0_usize,
             fn_destroy_inst: 0_u64, fn_destroy_surf: 0_u64, fn_destroy_dev: 0_u64,
             fn_dev_wait_idle: 0_u64, fn_destroy_swap: 0_u64, fn_destroy_view: 0_u64,
             fn_destroy_fb: 0_u64, fn_destroy_rp: 0_u64, fn_destroy_pipe: 0_u64,
@@ -609,6 +728,8 @@ impl VulkanRenderer {
             fn_pipeline_barrier: 0_u64, fn_copy_buf_to_img: 0_u64, fn_create_img: 0_u64,
             fn_get_img_req: 0_u64, fn_alloc_mem: 0_u64, fn_bind_img_mem: 0_u64,
             fn_create_view: 0_u64, fn_get_mem_props: 0_u64,
+            fn_surf_caps: 0_u64, fn_create_swap: 0_u64, fn_get_swap_imgs: 0_u64,
+            fn_create_fb: 0_u64, fn_queue_wait_idle: 0_u64,
             frame_count: 0_u64,
             ready: false,
         };
@@ -792,10 +913,14 @@ impl VulkanRenderer {
             return false;
         }
         if vk_c4(fn_bind_mem, self.device, buf, mem, 0_u64).trunc.[i32]() != 0_i32 {
+            _ = vk_c3(self.fn_destroy_buf, self.device, buf, 0_u64);
+            _ = vk_c3(self.fn_free_mem, self.device, mem, 0_u64);
             return false;
         }
         var mapped: u64 = 0_u64;
-        if vk_c6(fn_map_mem, self.device, mem, 0_u64, size, 0_u64, ptr_u64(&mut mapped)).trunc.[i32]() != 0_i32 {
+        if vk_c6(fn_map_mem, self.device, mem, 0_u64, size, 0_u64, ptr_u64(&mut mapped)).trunc.[i32]() != 0_i32 || mapped == 0_u64 {
+            _ = vk_c3(self.fn_destroy_buf, self.device, buf, 0_u64);
+            _ = vk_c3(self.fn_free_mem, self.device, mem, 0_u64);
             return false;
         }
         out_buf.* = buf;
@@ -805,7 +930,7 @@ impl VulkanRenderer {
     }
 
     pub fn ensure_atlas_texture(self: *mut Self, slot: usize, w: u32, h: u32, is_r8: bool) -> bool {
-        if slot >= 2_usize || w == 0_u32 || h == 0_u32 { return false; }
+        if slot >= ATLAS_SLOT_COUNT || w == 0_u32 || h == 0_u32 { return false; }
         if self.atlas_imgs[slot] != 0_u64 && self.atlas_w[slot] == w && self.atlas_h[slot] == h {
             return true;
         }
@@ -821,6 +946,10 @@ impl VulkanRenderer {
             _ = vk_c3(self.fn_free_mem, self.device, self.atlas_mems[slot], 0_u64);
             self.atlas_mems[slot] = 0_u64;
         }
+        self.atlas_w[slot] = 0_u32;
+        self.atlas_h[slot] = 0_u32;
+        self.atlas_gen[slot] = 0_u64;
+        self.atlas_init[slot] = false;
         let fmt: u32 = if is_r8 { VK_FORMAT_R8_UNORM } else { VK_FORMAT_R8G8B8A8_UNORM };
         var ici: [88]u8 = [0_u8; 88];
         w32(&mut ici, 0_usize, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
@@ -847,9 +976,14 @@ impl VulkanRenderer {
         w32(&mut mai, 24_usize, mt);
         var mem: u64 = 0_u64;
         if vk_c4(self.fn_alloc_mem, self.device, ptr_mut_u8(&mut mai), 0_u64, ptr_u64(&mut mem)).trunc.[i32]() != 0_i32 {
+            _ = vk_c3(self.fn_destroy_img, self.device, img, 0_u64);
             return false;
         }
-        _ = vk_c4(self.fn_bind_img_mem, self.device, img, mem, 0_u64);
+        if vk_c4(self.fn_bind_img_mem, self.device, img, mem, 0_u64).trunc.[i32]() != 0_i32 {
+            _ = vk_c3(self.fn_destroy_img, self.device, img, 0_u64);
+            _ = vk_c3(self.fn_free_mem, self.device, mem, 0_u64);
+            return false;
+        }
         var ivci: [80]u8 = [0_u8; 80];
         w32(&mut ivci, 0_usize, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
         w64(&mut ivci, 24_usize, img);
@@ -860,6 +994,8 @@ impl VulkanRenderer {
         w32(&mut ivci, 72_usize, 1_u32); // layerCount
         var view_h: u64 = 0_u64;
         if vk_c4(self.fn_create_view, self.device, ptr_mut_u8(&mut ivci), 0_u64, ptr_u64(&mut view_h)).trunc.[i32]() != 0_i32 {
+            _ = vk_c3(self.fn_destroy_img, self.device, img, 0_u64);
+            _ = vk_c3(self.fn_free_mem, self.device, mem, 0_u64);
             return false;
         }
         self.atlas_imgs[slot] = img;
@@ -867,42 +1003,143 @@ impl VulkanRenderer {
         self.atlas_views[slot] = view_h;
         self.atlas_w[slot] = w;
         self.atlas_h[slot] = h;
+        self.atlas_init[slot] = false;
         return true;
     }
 
+    @inline
+    fn active_frame(self: *Self) -> usize {
+        return if self.cur_frame == 0_usize { 0_usize } else { 1_usize };
+    }
+
+    @inline
+    fn cmd_buf_at(self: *Self, fi: usize) -> u64 {
+        return if fi == 0_usize { self.cmd_bufs[0_usize] } else { self.cmd_bufs[1_usize] };
+    }
+
+    @inline
+    fn fence_at(self: *Self, fi: usize) -> u64 {
+        return if fi == 0_usize { self.fences[0_usize] } else { self.fences[1_usize] };
+    }
+
+    @inline
+    fn sem_avail_at(self: *Self, fi: usize) -> u64 {
+        return if fi == 0_usize { self.sem_avail[0_usize] } else { self.sem_avail[1_usize] };
+    }
+
+    @inline
+    fn ssbo_buf_at(self: *Self, fi: usize, layer: usize) -> u64 {
+        let idx = (if fi == 0_usize { 0_usize } else { 6_usize }) +% layer;
+        return if idx < 12_usize { self.ssbo_bufs[idx] } else { 0_u64 };
+    }
+
+    @inline
+    fn ssbo_ptr_at(self: *Self, fi: usize, layer: usize) -> u64 {
+        let idx = (if fi == 0_usize { 0_usize } else { 6_usize }) +% layer;
+        return if idx < 12_usize { self.ssbo_ptrs[idx] } else { 0_u64 };
+    }
+
+    @inline
+    fn desc_set_at(self: *Self, fi: usize, layer: usize) -> u64 {
+        let idx = (if fi == 0_usize { 0_usize } else { 6_usize }) +% layer;
+        return if idx < 12_usize { self.desc_sets[idx] } else { 0_u64 };
+    }
+
+    @inline
+    fn poly_desc_set_at(self: *Self, fi: usize, slot: usize) -> u64 {
+        let idx = (if fi == 0_usize { 0_usize } else { POLY_SLOT_COUNT }) +% slot;
+        return if idx < 24_usize { self.poly_desc_sets[idx] } else { 0_u64 };
+    }
+
     pub fn update_descriptor_sets(self: *Self) {
-        var si: usize = 0_usize;
-        while si < 6_usize {
-            var bi: [24]u8 = [0_u8; 24];
-            w64(&mut bi, 0_usize, self.ssbo_bufs[si]);
-            w64(&mut bi, 8_usize, 0_u64);
-            w64(&mut bi, 16_usize, SSBO_CAPACITY_BYTES);
+        var fi: usize = 0_usize;
+        while fi < MAX_FRAMES_IN_FLIGHT {
+            var si: usize = 0_usize;
+            while si < 6_usize {
+                let dset = self.desc_set_at(fi, si);
+                var bi: [24]u8 = [0_u8; 24];
+                w64(&mut bi, 0_usize, self.ssbo_buf_at(fi, si));
+                w64(&mut bi, 8_usize, 0_u64);
+                w64(&mut bi, 16_usize, SSBO_CAPACITY_BYTES);
 
-            let img_slot: usize = if si == 4_usize { 1_usize } else { 0_usize };
-            var ii: [24]u8 = [0_u8; 24];
-            w64(&mut ii, 0_usize, self.sampler);
-            w64(&mut ii, 8_usize, self.atlas_views[img_slot]);
-            w32(&mut ii, 16_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                let img_slot: usize = if si == 4_usize { 1_usize } else { 0_usize };
+                var ii: [24]u8 = [0_u8; 24];
+                w64(&mut ii, 0_usize, self.sampler);
+                w64(&mut ii, 8_usize, self.atlas_views[img_slot]);
+                w32(&mut ii, 16_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-            var writes: [128]u8 = [0_u8; 128];
-            // Write 0: binding 0 = SSBO
-            w32(&mut writes, 0_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-            w64(&mut writes, 16_usize, self.desc_sets[si]);
-            w32(&mut writes, 24_usize, 0_u32);
-            w32(&mut writes, 32_usize, 1_u32);
-            w32(&mut writes, 36_usize, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-            w64(&mut writes, 48_usize, ptr_mut_u8(&mut bi));
+                var writes: [128]u8 = [0_u8; 128];
+                // Write 0: binding 0 = SSBO
+                w32(&mut writes, 0_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+                w64(&mut writes, 16_usize, dset);
+                w32(&mut writes, 24_usize, 0_u32);
+                w32(&mut writes, 32_usize, 1_u32);
+                w32(&mut writes, 36_usize, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                w64(&mut writes, 48_usize, ptr_mut_u8(&mut bi));
 
-            // Write 1: binding 1 = COMBINED_IMAGE_SAMPLER
-            w32(&mut writes, 64_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-            w64(&mut writes, 80_usize, self.desc_sets[si]);
-            w32(&mut writes, 88_usize, 1_u32);
-            w32(&mut writes, 96_usize, 1_u32);
-            w32(&mut writes, 100_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            w64(&mut writes, 104_usize, ptr_mut_u8(&mut ii));
+                // Write 1: binding 1 = COMBINED_IMAGE_SAMPLER (only when imageView is valid)
+                if self.atlas_views[img_slot] != 0_u64 {
+                    w32(&mut writes, 64_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+                    w64(&mut writes, 80_usize, dset);
+                    w32(&mut writes, 88_usize, 1_u32);
+                    w32(&mut writes, 96_usize, 1_u32);
+                    w32(&mut writes, 100_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                    w64(&mut writes, 104_usize, ptr_mut_u8(&mut ii));
+                    _ = vk_c5(self.fn_update_ds, self.device, 2_u64, ptr_mut_u8(&mut writes), 0_u64, 0_u64);
+                } else {
+                    _ = vk_c5(self.fn_update_ds, self.device, 1_u64, ptr_mut_u8(&mut writes), 0_u64, 0_u64);
+                }
+                si = si +% 1_usize;
+            }
+            // Update 12 multi-page + full-res poly descriptor sets for this frame-in-flight
+            var pi: usize = 0_usize;
+            while pi < POLY_SLOT_COUNT {
+                let pds = self.poly_desc_set_at(fi, pi);
+                let vk_slot = 1_usize +% pi;
+                let img_view = if vk_slot < ATLAS_SLOT_COUNT && self.atlas_views[vk_slot] != 0_u64 {
+                    self.atlas_views[vk_slot]
+                } else {
+                    self.atlas_views[1_usize]
+                };
+                if pds != 0_u64 && img_view != 0_u64 {
+                    var bi: [24]u8 = [0_u8; 24];
+                    w64(&mut bi, 0_usize, self.ssbo_buf_at(fi, 4_usize));
+                    w64(&mut bi, 8_usize, 0_u64);
+                    w64(&mut bi, 16_usize, SSBO_CAPACITY_BYTES);
 
-            _ = vk_c5(self.fn_update_ds, self.device, 2_u64, ptr_mut_u8(&mut writes), 0_u64, 0_u64);
-            si = si +% 1_usize;
+                    var ii: [24]u8 = [0_u8; 24];
+                    w64(&mut ii, 0_usize, self.sampler);
+                    w64(&mut ii, 8_usize, img_view);
+                    w32(&mut ii, 16_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+                    var writes: [128]u8 = [0_u8; 128];
+                    w32(&mut writes, 0_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+                    w64(&mut writes, 16_usize, pds);
+                    w32(&mut writes, 24_usize, 0_u32);
+                    w32(&mut writes, 32_usize, 1_u32);
+                    w32(&mut writes, 36_usize, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    w64(&mut writes, 48_usize, ptr_mut_u8(&mut bi));
+
+                    w32(&mut writes, 64_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+                    w64(&mut writes, 80_usize, pds);
+                    w32(&mut writes, 88_usize, 1_u32);
+                    w32(&mut writes, 96_usize, 1_u32);
+                    w32(&mut writes, 100_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                    w64(&mut writes, 104_usize, ptr_mut_u8(&mut ii));
+
+                    _ = vk_c5(self.fn_update_ds, self.device, 2_u64, ptr_mut_u8(&mut writes), 0_u64, 0_u64);
+                }
+                pi = pi +% 1_usize;
+            }
+            fi = fi +% 1_usize;
+        }
+    }
+
+    fn wait_other_frame_idle(self: *Self, fi: usize) {
+        let other: usize = if fi == 0_usize { 1_usize } else { 0_usize };
+        var other_f = self.fence_at(other);
+        if other_f != 0_u64 && self.fn_wait_fences != 0_u64 {
+            _ = vk_c5(self.fn_wait_fences, self.device, 1_u64, ptr_u64(&mut other_f), 1_u64, 0xFFFFFFFFFFFFFFFF_u64);
         }
     }
 
@@ -1005,14 +1242,18 @@ impl VulkanRenderer {
             }
             self.surface = vk_surf;
 
-            // Enumerate physical devices & find Graphics + Present queue
+            // Enumerate physical devices & pick best GPU (exact Wayland DRM device match > discrete > integrated > virtual > other > CPU)
             let fn_enum_pd = self.inst_proc("vkEnumeratePhysicalDevices\0".as_bytes());
             let fn_qfp = self.inst_proc("vkGetPhysicalDeviceQueueFamilyProperties\0".as_bytes());
             let fn_surf_sup = self.inst_proc("vkGetPhysicalDeviceSurfaceSupportKHR\0".as_bytes());
             let fn_create_dev = self.inst_proc("vkCreateDevice\0".as_bytes());
             let fn_surf_caps = self.inst_proc("vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0".as_bytes());
             let fn_surf_fmts = self.inst_proc("vkGetPhysicalDeviceSurfaceFormatsKHR\0".as_bytes());
-            if fn_enum_pd == 0_u64 || fn_create_dev == 0_u64 { self.destroy(); return false; }
+            let fn_surf_modes = self.inst_proc("vkGetPhysicalDeviceSurfacePresentModesKHR\0".as_bytes());
+            let fn_pd_props = self.inst_proc("vkGetPhysicalDeviceProperties\0".as_bytes());
+            let fn_pd_props2 = self.inst_proc("vkGetPhysicalDeviceProperties2\0".as_bytes());
+            self.fn_surf_caps = fn_surf_caps;
+            if fn_enum_pd == 0_u64 || fn_create_dev == 0_u64 || fn_surf_caps == 0_u64 { self.destroy(); return false; }
 
             var pd_count: u32 = 8_u32;
             var pds: [64]u8 = [0_u8; 64];
@@ -1022,27 +1263,74 @@ impl VulkanRenderer {
                 return false;
             }
 
+            let want_drm = surf.drm_device_id != 0_u64;
+            let want_maj = if want_drm { linux_dev_major(surf.drm_device_id) } else { -1_i64 };
+            let want_min = if want_drm { linux_dev_minor(surf.drm_device_id) } else { -1_i64 };
+
             var found_dev = false;
+            var best_score: u32 = 0_u32;
             var pi: u32 = 0_u32;
-            while pi < pd_count && pi < 8_u32 && !found_dev {
+            while pi < pd_count && pi < 8_u32 {
                 let pd = r64(&pds, pi.widen.[usize]() *% 8_usize);
                 var qf_count: u32 = 16_u32;
                 var qfs: [384]u8 = [0_u8; 384];
                 _ = vk_c3(fn_qfp, pd, ptr_u32(&mut qf_count), ptr_mut_u8(&mut qfs));
                 var qi: u32 = 0_u32;
+                var cand_q: u32 = 0_u32;
+                var cand_ok = false;
                 while qi < qf_count && qi < 16_u32 {
                     let qflags = r32(&qfs, qi.widen.[usize]() *% 24_usize);
                     if (qflags & 1_u32) != 0_u32 {
                         var sup: u32 = 0_u32;
                         _ = vk_c4(fn_surf_sup, pd, qi.widen.[u64](), self.surface, ptr_u32(&mut sup));
                         if sup != 0_u32 {
-                            self.phys_dev = pd;
-                            self.queue_family = qi;
-                            found_dev = true;
+                            cand_q = qi;
+                            cand_ok = true;
                             break;
                         }
                     }
                     qi = qi +% 1_u32;
+                }
+                if cand_ok {
+                    var dev_type: u32 = VK_PHYSICAL_DEVICE_TYPE_OTHER;
+                    var drm_match = false;
+                    if fn_pd_props2 != 0_u64 {
+                        var drm_props: [56]u8 = [0_u8; 56];
+                        w32(&mut drm_props, 0_usize, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
+                        var props2: [1024]u8 = [0_u8; 1024];
+                        w32(&mut props2, 0_usize, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+                        comptime if @target_os() == .Linux {
+                            if want_drm {
+                                w64(&mut props2, 8_usize, ptr_mut_u8(&mut drm_props));
+                            }
+                        }
+                        _ = vk_c2(fn_pd_props2, pd, ptr_mut_u8(&mut props2));
+                        dev_type = r32(&props2, 32_usize);
+                        if want_drm {
+                            let has_pri = r32(&drm_props, 16_usize);
+                            let has_ren = r32(&drm_props, 20_usize);
+                            let pri_maj = r64(&drm_props, 24_usize).bitcast.[i64]();
+                            let pri_min = r64(&drm_props, 32_usize).bitcast.[i64]();
+                            let ren_maj = r64(&drm_props, 40_usize).bitcast.[i64]();
+                            let ren_min = r64(&drm_props, 48_usize).bitcast.[i64]();
+                            if (has_pri != 0_u32 && pri_maj == want_maj && pri_min == want_min)
+                                || (has_ren != 0_u32 && ren_maj == want_maj && ren_min == want_min)
+                            {
+                                drm_match = true;
+                            }
+                        }
+                    } else if fn_pd_props != 0_u64 {
+                        var props1: [1024]u8 = [0_u8; 1024];
+                        _ = vk_c2(fn_pd_props, pd, ptr_mut_u8(&mut props1));
+                        dev_type = r32(&props1, 16_usize);
+                    }
+                    let sc = score_physical_device(dev_type, drm_match);
+                    if !found_dev || sc > best_score {
+                        self.phys_dev = pd;
+                        self.queue_family = cand_q;
+                        best_score = sc;
+                        found_dev = true;
+                    }
                 }
                 pi = pi +% 1_u32;
             }
@@ -1139,7 +1427,30 @@ impl VulkanRenderer {
             self.fn_bind_img_mem = self.dev_proc("vkBindImageMemory\0".as_bytes());
             self.fn_create_view = self.dev_proc("vkCreateImageView\0".as_bytes());
 
+            self.fn_create_swap = fn_create_swap;
+            self.fn_get_swap_imgs = fn_get_swap_imgs;
+            self.fn_create_fb = fn_create_fb;
+            self.fn_queue_wait_idle = self.dev_proc("vkQueueWaitIdle\0".as_bytes());
+
             _ = vk_c4(fn_get_queue, self.device, self.queue_family.widen.[u64](), 0_u64, ptr_u64(&mut self.queue));
+
+            // Query surface present modes (MAILBOX on Wayland -> zero WSI blocking alongside wl_surface.frame!)
+            self.swap_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+            if fn_surf_modes != 0_u64 {
+                var pm_cnt: u32 = 16_u32;
+                var pm_raw: [64]u8 = [0_u8; 64];
+                let pm_rc = vk_c4(fn_surf_modes, self.phys_dev, self.surface, ptr_u32(&mut pm_cnt), ptr_mut_u8(&mut pm_raw)).trunc.[i32]();
+                if (pm_rc == 0_i32 || pm_rc == 5_i32) && pm_cnt > 0_u32 {
+                    let n_pm: usize = if pm_cnt > 16_u32 { 16_usize } else { pm_cnt.widen.[usize]() };
+                    var pmodes: [16]u32 = [VK_PRESENT_MODE_FIFO_KHR; 16];
+                    var pmi: usize = 0_usize;
+                    while pmi < n_pm {
+                        pmodes[pmi] = r32(&pm_raw, pmi *% 4_usize);
+                        pmi = pmi +% 1_usize;
+                    }
+                    self.swap_present_mode = select_present_mode(surf.kind == .Wayland, pmodes[0_usize..n_pm]);
+                }
+            }
 
             // Query surface capabilities & preferred UNORM format
             var caps: [56]u8 = [0_u8; 56];
@@ -1147,15 +1458,56 @@ impl VulkanRenderer {
             let min_imgs = r32(&caps, 0_usize);
             let max_imgs = r32(&caps, 4_usize);
             var img_cnt = min_imgs +% 1_u32;
+            if self.swap_present_mode == VK_PRESENT_MODE_MAILBOX_KHR && img_cnt < 3_u32 {
+                img_cnt = 3_u32;
+            }
             if max_imgs > 0_u32 && img_cnt > max_imgs { img_cnt = max_imgs; }
             if img_cnt < 2_u32 { img_cnt = 2_u32; }
             if img_cnt > 4_u32 { img_cnt = 4_u32; }
             let cur_w = r32(&caps, 8_usize);
             let cur_h = r32(&caps, 12_usize);
-            self.swap_w = if cur_w != 0xFFFFFFFF_u32 && cur_w > 0_u32 { cur_w } else if surf.width > 0_u32 { surf.width } else { 640_u32 };
-            self.swap_h = if cur_h != 0xFFFFFFFF_u32 && cur_h > 0_u32 { cur_h } else if surf.height > 0_u32 { surf.height } else { 480_u32 };
+            let min_ew = r32(&caps, 16_usize);
+            let min_eh = r32(&caps, 20_usize);
+            let max_ew = r32(&caps, 24_usize);
+            let max_eh = r32(&caps, 28_usize);
+            if (cur_w != 0xFFFFFFFF_u32 && (cur_w == 0_u32 || cur_h == 0_u32)) || max_ew == 0_u32 || max_eh == 0_u32 {
+                self.destroy();
+                return false;
+            }
+            // Physical pixel extent (critical on Wayland HiDPI where currentExtent == 0xFFFFFFFF!)
+            let surf_scale = if surf.scale_factor > 0.25_f32 { surf.scale_factor } else { 1.0_f32 };
+            let phys_w_i = (surf.width.to_float.[f32]() * surf_scale + 0.5_f32).trunc_to_int.[i32]();
+            let phys_h_i = (surf.height.to_float.[f32]() * surf_scale + 0.5_f32).trunc_to_int.[i32]();
+            let phys_w: u32 = if surf.width > 0_u32 && phys_w_i > 0_i32 {
+                phys_w_i.bitcast.[u32]()
+            } else {
+                640_u32
+            };
+            let phys_h: u32 = if surf.height > 0_u32 && phys_h_i > 0_i32 {
+                phys_h_i.bitcast.[u32]()
+            } else {
+                480_u32
+            };
+            var sw_w = if cur_w != 0xFFFFFFFF_u32 && cur_w > 0_u32 { cur_w } else { phys_w };
+            var sw_h = if cur_h != 0xFFFFFFFF_u32 && cur_h > 0_u32 { cur_h } else { phys_h };
+            if min_ew > 0_u32 && sw_w < min_ew { sw_w = min_ew; }
+            if max_ew > 0_u32 && sw_w > max_ew { sw_w = max_ew; }
+            if min_eh > 0_u32 && sw_h < min_eh { sw_h = min_eh; }
+            if max_eh > 0_u32 && sw_h > max_eh { sw_h = max_eh; }
+            self.swap_w = sw_w;
+            self.swap_h = sw_h;
+            self.last_req_w = phys_w;
+            self.last_req_h = phys_h;
             let cur_tf = r32(&caps, 40_usize);
             let pre_tf: u32 = if cur_tf != 0_u32 { cur_tf } else { 1_u32 };
+            let sup_alpha = r32(&caps, 44_usize);
+            let comp_alpha: u32 = if (sup_alpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0_u32 {
+                VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+            } else {
+                VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+            };
+            self.swap_pre_tf = pre_tf;
+            self.swap_comp_alpha = comp_alpha;
 
             var fmt_cnt: u32 = 16_u32;
             var fmts: [128]u8 = [0_u8; 128];
@@ -1176,6 +1528,7 @@ impl VulkanRenderer {
                     fi = fi +% 1_u32;
                 }
             }
+            self.swap_cs = swap_cs;
 
             // Create VkSwapchainKHR (104 bytes)
             var swci: [104]u8 = [0_u8; 104];
@@ -1190,8 +1543,8 @@ impl VulkanRenderer {
             w32(&mut swci, 56_usize, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
             w32(&mut swci, 60_usize, 0_u32); // SHARING_MODE_EXCLUSIVE
             w32(&mut swci, 80_usize, pre_tf);
-            w32(&mut swci, 84_usize, 1_u32); // COMPOSITE_ALPHA_OPAQUE_BIT_KHR
-            w32(&mut swci, 88_usize, 2_u32); // PRESENT_MODE_FIFO_KHR (guaranteed everywhere)
+            w32(&mut swci, 84_usize, comp_alpha);
+            w32(&mut swci, 88_usize, self.swap_present_mode);
             w32(&mut swci, 92_usize, 1_u32); // clipped = VK_TRUE
 
             if vk_c4(fn_create_swap, self.device, ptr_mut_u8(&mut swci), 0_u64, ptr_u64(&mut self.swapchain)).trunc.[i32]() != 0_i32 {
@@ -1219,7 +1572,10 @@ impl VulkanRenderer {
                     w32(&mut ivci, 64_usize, 1_u32);
                     w32(&mut ivci, 72_usize, 1_u32);
                     var vh: u64 = 0_u64;
-                    _ = vk_c4(self.fn_create_view, self.device, ptr_mut_u8(&mut ivci), 0_u64, ptr_u64(&mut vh));
+                    if vk_c4(self.fn_create_view, self.device, ptr_mut_u8(&mut ivci), 0_u64, ptr_u64(&mut vh)).trunc.[i32]() != 0_i32 || vh == 0_u64 {
+                        self.destroy();
+                        return false;
+                    }
                     self.swap_views[sidx] = vh;
                 }
                 si = si +% 1_u32;
@@ -1280,7 +1636,10 @@ impl VulkanRenderer {
                     w32(&mut fbci, 52_usize, self.swap_h);
                     w32(&mut fbci, 56_usize, 1_u32);
                     var fbh: u64 = 0_u64;
-                    _ = vk_c4(fn_create_fb, self.device, ptr_mut_u8(&mut fbci), 0_u64, ptr_u64(&mut fbh));
+                    if vk_c4(fn_create_fb, self.device, ptr_mut_u8(&mut fbci), 0_u64, ptr_u64(&mut fbh)).trunc.[i32]() != 0_i32 || fbh == 0_u64 {
+                        self.destroy();
+                        return false;
+                    }
                     self.framebuffers[sidx] = fbh;
                 }
                 si = si +% 1_u32;
@@ -1332,14 +1691,20 @@ impl VulkanRenderer {
             self.pipelines[3_usize] = self.create_gpui_pipeline(fn_create_sm, fn_destroy_sm, fn_create_gp, @embed_gpu_spirv("mono_vs"), "mono_vs\0".as_bytes(), @embed_gpu_spirv("mono_fs"), "mono_fs\0".as_bytes());
             self.pipelines[4_usize] = self.create_gpui_pipeline(fn_create_sm, fn_destroy_sm, fn_create_gp, @embed_gpu_spirv("poly_vs"), "poly_vs\0".as_bytes(), @embed_gpu_spirv("poly_fs"), "poly_fs\0".as_bytes());
             self.pipelines[5_usize] = self.create_gpui_pipeline(fn_create_sm, fn_destroy_sm, fn_create_gp, @embed_gpu_spirv("path_vs"), "path_vs\0".as_bytes(), @embed_gpu_spirv("path_fs"), "path_fs\0".as_bytes());
-            if self.pipelines[0_usize] == 0_u64 || self.pipelines[1_usize] == 0_u64 || self.pipelines[3_usize] == 0_u64 {
+            if self.pipelines[0_usize] == 0_u64
+                || self.pipelines[1_usize] == 0_u64
+                || self.pipelines[2_usize] == 0_u64
+                || self.pipelines[3_usize] == 0_u64
+                || self.pipelines[4_usize] == 0_u64
+                || self.pipelines[5_usize] == 0_u64
+            {
                 self.destroy();
                 return false;
             }
 
-            // Create 6 persistent mapped SSBOs + staging buffer (1 MiB)
+            // Create 12 persistent mapped SSBOs (2 frames-in-flight x 6 layers) + 8 MiB staging buffer
             var bi: usize = 0_usize;
-            while bi < 6_usize {
+            while bi < 12_usize {
                 var bh: u64 = 0_u64;
                 var mh: u64 = 0_u64;
                 var mp: u64 = 0_u64;
@@ -1352,11 +1717,17 @@ impl VulkanRenderer {
                 self.ssbo_ptrs[bi] = mp;
                 bi = bi +% 1_usize;
             }
-            self.staging_cap = 1048576_u64;
+            self.staging_cap = 8388608_u64; // 8 MiB ring staging buffer for R8 + RGBA8 atlas uploads
+            self.staging_off = 0_u64;
             var st_buf: u64 = 0_u64;
             var st_mem: u64 = 0_u64;
             var st_ptr: u64 = 0_u64;
-            _ = self.create_host_buffer(fn_create_buf, fn_get_buf_req, fn_bind_buf_mem, fn_map_mem, self.staging_cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &mut st_buf, &mut st_mem, &mut st_ptr);
+            if !self.create_host_buffer(fn_create_buf, fn_get_buf_req, fn_bind_buf_mem, fn_map_mem, self.staging_cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &mut st_buf, &mut st_mem, &mut st_ptr)
+                || st_buf == 0_u64 || st_ptr == 0_u64
+            {
+                self.destroy();
+                return false;
+            }
             self.staging_buf = st_buf;
             self.staging_mem = st_mem;
             self.staging_ptr = st_ptr;
@@ -1369,57 +1740,76 @@ impl VulkanRenderer {
             w32(&mut smpci, 32_usize, 2_u32); // CLAMP_TO_EDGE U
             w32(&mut smpci, 36_usize, 2_u32); // CLAMP_TO_EDGE V
             w32(&mut smpci, 40_usize, 2_u32); // CLAMP_TO_EDGE W
-            _ = vk_c4(fn_create_smp, self.device, ptr_mut_u8(&mut smpci), 0_u64, ptr_u64(&mut self.sampler));
-            _ = self.ensure_atlas_texture(0_usize, 2_u32, 2_u32, true);
-            _ = self.ensure_atlas_texture(1_usize, 2_u32, 2_u32, false);
+            if vk_c4(fn_create_smp, self.device, ptr_mut_u8(&mut smpci), 0_u64, ptr_u64(&mut self.sampler)).trunc.[i32]() != 0_i32
+                || self.sampler == 0_u64
+                || !self.ensure_atlas_texture(0_usize, 2_u32, 2_u32, true)
+                || !self.ensure_atlas_texture(1_usize, 2_u32, 2_u32, false)
+            {
+                self.destroy();
+                return false;
+            }
 
-            // Descriptor pool & 6 descriptor sets
+            // Descriptor pool & 36 descriptor sets (2 frames-in-flight x (6 pipeline + 12 poly pool sets))
             var psizes: [16]u8 = [0_u8; 16];
             w32(&mut psizes, 0_usize, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-            w32(&mut psizes, 4_usize, 6_u32);
+            w32(&mut psizes, 4_usize, 36_u32);
             w32(&mut psizes, 8_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-            w32(&mut psizes, 12_usize, 6_u32);
+            w32(&mut psizes, 12_usize, 36_u32);
 
             var dpci: [40]u8 = [0_u8; 40];
             w32(&mut dpci, 0_usize, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-            w32(&mut dpci, 20_usize, 6_u32); // maxSets
+            w32(&mut dpci, 20_usize, 36_u32); // maxSets
             w32(&mut dpci, 24_usize, 2_u32); // poolSizeCount
             w64(&mut dpci, 32_usize, ptr_mut_u8(&mut psizes));
             if vk_c4(fn_create_dpool, self.device, ptr_mut_u8(&mut dpci), 0_u64, ptr_u64(&mut self.desc_pool)).trunc.[i32]() != 0_i32 {
                 self.destroy();
                 return false;
             }
-            var layouts6: [48]u8 = [0_u8; 48];
+            var layouts12: [96]u8 = [0_u8; 96];
             var di: usize = 0_usize;
-            while di < 6_usize {
-                w64(&mut layouts6, di *% 8_usize, self.desc_layout);
+            while di < 12_usize {
+                w64(&mut layouts12, di *% 8_usize, self.desc_layout);
                 di = di +% 1_usize;
             }
-            var dsai: [32]u8 = [0_u8; 32];
-            w32(&mut dsai, 0_usize, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
-            w64(&mut dsai, 16_usize, self.desc_pool);
-            w32(&mut dsai, 24_usize, 6_u32);
-            w64(&mut dsai, 24_usize, 6_u64); // reset cleanly below
-            w32(&mut dsai, 24_usize, 6_u32);
-            // VkDescriptorSetAllocateInfo: sType(0), pNext(8), descriptorPool(16), descriptorSetCount(24), pSetLayouts(32) -> 40 bytes!
             var dsai40: [40]u8 = [0_u8; 40];
             w32(&mut dsai40, 0_usize, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
             w64(&mut dsai40, 16_usize, self.desc_pool);
-            w32(&mut dsai40, 24_usize, 6_u32);
-            w64(&mut dsai40, 32_usize, ptr_mut_u8(&mut layouts6));
-            var ds_out: [48]u8 = [0_u8; 48];
+            w32(&mut dsai40, 24_usize, 12_u32);
+            w64(&mut dsai40, 32_usize, ptr_mut_u8(&mut layouts12));
+            var ds_out: [96]u8 = [0_u8; 96];
             if vk_c3(fn_alloc_ds, self.device, ptr_mut_u8(&mut dsai40), ptr_mut_u8(&mut ds_out)).trunc.[i32]() != 0_i32 {
                 self.destroy();
                 return false;
             }
             di = 0_usize;
-            while di < 6_usize {
+            while di < 12_usize {
                 self.desc_sets[di] = r64(&ds_out, di *% 8_usize);
                 di = di +% 1_usize;
             }
+            var layouts24: [192]u8 = [0_u8; 192];
+            var pdi: usize = 0_usize;
+            while pdi < 24_usize {
+                w64(&mut layouts24, pdi *% 8_usize, self.desc_layout);
+                pdi = pdi +% 1_usize;
+            }
+            var pdsai40: [40]u8 = [0_u8; 40];
+            w32(&mut pdsai40, 0_usize, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+            w64(&mut pdsai40, 16_usize, self.desc_pool);
+            w32(&mut pdsai40, 24_usize, 24_u32);
+            w64(&mut pdsai40, 32_usize, ptr_mut_u8(&mut layouts24));
+            var pds_out: [192]u8 = [0_u8; 192];
+            if vk_c3(fn_alloc_ds, self.device, ptr_mut_u8(&mut pdsai40), ptr_mut_u8(&mut pds_out)).trunc.[i32]() != 0_i32 {
+                self.destroy();
+                return false;
+            }
+            pdi = 0_usize;
+            while pdi < 24_usize {
+                self.poly_desc_sets[pdi] = r64(&pds_out, pdi *% 8_usize);
+                pdi = pdi +% 1_usize;
+            }
             self.update_descriptor_sets();
 
-            // Command pool, command buffer, semaphores, signaled fence
+            // Command pool, 2 primary command buffers, per-frame acquire semaphores/fences, per-swapchain-image present semaphores
             var cpci: [24]u8 = [0_u8; 24];
             w32(&mut cpci, 0_usize, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
             w32(&mut cpci, 16_usize, 2_u32); // RESET_COMMAND_BUFFER_BIT
@@ -1430,41 +1820,386 @@ impl VulkanRenderer {
             w32(&mut cbai, 0_usize, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
             w64(&mut cbai, 16_usize, self.cmd_pool);
             w32(&mut cbai, 24_usize, 0_u32); // PRIMARY
-            w32(&mut cbai, 28_usize, 1_u32);
-            _ = vk_c3(fn_alloc_cmd, self.device, ptr_mut_u8(&mut cbai), ptr_u64(&mut self.cmd_buf));
+            w32(&mut cbai, 28_usize, 2_u32);
+            var cbs_out: [16]u8 = [0_u8; 16];
+            _ = vk_c3(fn_alloc_cmd, self.device, ptr_mut_u8(&mut cbai), ptr_mut_u8(&mut cbs_out));
+            self.cmd_bufs[0_usize] = r64(&cbs_out, 0_usize);
+            self.cmd_bufs[1_usize] = r64(&cbs_out, 8_usize);
 
             var semci: [24]u8 = [0_u8; 24];
             w32(&mut semci, 0_usize, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-            _ = vk_c4(fn_create_sem, self.device, ptr_mut_u8(&mut semci), 0_u64, ptr_u64(&mut self.sem_avail));
-            _ = vk_c4(fn_create_sem, self.device, ptr_mut_u8(&mut semci), 0_u64, ptr_u64(&mut self.sem_done));
-
             var fci: [24]u8 = [0_u8; 24];
             w32(&mut fci, 0_usize, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
             w32(&mut fci, 16_usize, 1_u32); // VK_FENCE_CREATE_SIGNALED_BIT
-            _ = vk_c4(fn_create_fence, self.device, ptr_mut_u8(&mut fci), 0_u64, ptr_u64(&mut self.fence));
+            var sync_ok = self.cmd_pool != 0_u64;
+            var fi_sync: usize = 0_usize;
+            while fi_sync < MAX_FRAMES_IN_FLIGHT {
+                var sa: u64 = 0_u64;
+                var fn_h: u64 = 0_u64;
+                _ = vk_c4(fn_create_sem, self.device, ptr_mut_u8(&mut semci), 0_u64, ptr_u64(&mut sa));
+                _ = vk_c4(fn_create_fence, self.device, ptr_mut_u8(&mut fci), 0_u64, ptr_u64(&mut fn_h));
+                self.sem_avail[fi_sync] = sa;
+                self.fences[fi_sync] = fn_h;
+                if self.cmd_bufs[fi_sync] == 0_u64 || sa == 0_u64 || fn_h == 0_u64 {
+                    sync_ok = false;
+                }
+                fi_sync = fi_sync +% 1_usize;
+            }
+            var sd_i: usize = 0_usize;
+            while sd_i < 8_usize {
+                var sd: u64 = 0_u64;
+                _ = vk_c4(fn_create_sem, self.device, ptr_mut_u8(&mut semci), 0_u64, ptr_u64(&mut sd));
+                self.sem_done[sd_i] = sd;
+                if sd == 0_u64 { sync_ok = false; }
+                self.images_in_flight[sd_i] = 0_u64;
+                sd_i = sd_i +% 1_usize;
+            }
+            self.cur_frame = 0_usize;
 
-            self.ready = self.cmd_buf != 0_u64 && self.fence != 0_u64;
-            return self.ready;
+            if !sync_ok {
+                self.destroy();
+                return false;
+            }
+            self.ready = true;
+            return true;
         } else {
             _ = self; _ = surf;
             return false;
         }
     }
 
+    /// Recreate the swapchain, image views, and framebuffers for physical dimensions `(req_w, req_h)`.
+    /// Safely waits for device idle and cleans up replaced swapchain/views/framebuffers.
+    pub fn recreate_swapchain(self: *mut Self, req_w: u32, req_h: u32) -> bool {
+        comptime if @target_os() == .Linux || @target_os() == .Windows || @target_os() == .Android {
+            if !self.ready || self.device == 0_u64 || self.surface == 0_u64 || self.render_pass == 0_u64
+                || self.fn_surf_caps == 0_u64 || self.fn_create_swap == 0_u64
+                || self.fn_get_swap_imgs == 0_u64 || self.fn_create_fb == 0_u64
+            {
+                return false;
+            }
+            if self.fn_dev_wait_idle != 0_u64 {
+                _ = vk_c1(self.fn_dev_wait_idle, self.device);
+            }
+
+            var caps: [56]u8 = [0_u8; 56];
+            if vk_c3(self.fn_surf_caps, self.phys_dev, self.surface, ptr_mut_u8(&mut caps)).trunc.[i32]() != 0_i32 {
+                return false;
+            }
+            let min_imgs = r32(&caps, 0_usize);
+            let max_imgs = r32(&caps, 4_usize);
+            var img_cnt = min_imgs +% 1_u32;
+            if self.swap_present_mode == VK_PRESENT_MODE_MAILBOX_KHR && img_cnt < 3_u32 {
+                img_cnt = 3_u32;
+            }
+            if max_imgs > 0_u32 && img_cnt > max_imgs { img_cnt = max_imgs; }
+            if img_cnt < 2_u32 { img_cnt = 2_u32; }
+            if img_cnt > 4_u32 { img_cnt = 4_u32; }
+
+            let cur_w = r32(&caps, 8_usize);
+            let cur_h = r32(&caps, 12_usize);
+            let min_ew = r32(&caps, 16_usize);
+            let min_eh = r32(&caps, 20_usize);
+            let max_ew = r32(&caps, 24_usize);
+            let max_eh = r32(&caps, 28_usize);
+            if (cur_w != 0xFFFFFFFF_u32 && (cur_w == 0_u32 || cur_h == 0_u32)) || max_ew == 0_u32 || max_eh == 0_u32 {
+                return false;
+            }
+            var new_w = if cur_w != 0xFFFFFFFF_u32 && cur_w > 0_u32 { cur_w } else if req_w > 0_u32 { req_w } else { self.swap_w };
+            var new_h = if cur_h != 0xFFFFFFFF_u32 && cur_h > 0_u32 { cur_h } else if req_h > 0_u32 { req_h } else { self.swap_h };
+            if min_ew > 0_u32 && new_w < min_ew { new_w = min_ew; }
+            if max_ew > 0_u32 && new_w > max_ew { new_w = max_ew; }
+            if min_eh > 0_u32 && new_h < min_eh { new_h = min_eh; }
+            if max_eh > 0_u32 && new_h > max_eh { new_h = max_eh; }
+            if new_w == 0_u32 || new_h == 0_u32 {
+                return false;
+            }
+            let cur_tf = r32(&caps, 40_usize);
+            let pre_tf: u32 = if cur_tf != 0_u32 { cur_tf } else { self.swap_pre_tf };
+            let sup_alpha = r32(&caps, 44_usize);
+            let comp_alpha: u32 = if (sup_alpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0_u32 {
+                VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+            } else {
+                VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+            };
+            self.swap_pre_tf = pre_tf;
+            self.swap_comp_alpha = comp_alpha;
+
+            // Destroy old framebuffers & swapchain image views before creating replacement swapchain
+            var di: usize = 0_usize;
+            while di < 8_usize {
+                if self.framebuffers[di] != 0_u64 && self.fn_destroy_fb != 0_u64 {
+                    _ = vk_c3(self.fn_destroy_fb, self.device, self.framebuffers[di], 0_u64);
+                    self.framebuffers[di] = 0_u64;
+                }
+                if self.swap_views[di] != 0_u64 && self.fn_destroy_view != 0_u64 {
+                    _ = vk_c3(self.fn_destroy_view, self.device, self.swap_views[di], 0_u64);
+                    self.swap_views[di] = 0_u64;
+                }
+                self.swap_images[di] = 0_u64;
+                self.images_in_flight[di] = 0_u64;
+                di = di +% 1_usize;
+            }
+            self.swap_count = 0_u32;
+
+            let old_swap = self.swapchain;
+            var swci: [104]u8 = [0_u8; 104];
+            w32(&mut swci, 0_usize, VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+            w64(&mut swci, 24_usize, self.surface);
+            w32(&mut swci, 32_usize, img_cnt);
+            w32(&mut swci, 36_usize, self.swap_format);
+            w32(&mut swci, 40_usize, self.swap_cs);
+            w32(&mut swci, 44_usize, new_w);
+            w32(&mut swci, 48_usize, new_h);
+            w32(&mut swci, 52_usize, 1_u32);
+            w32(&mut swci, 56_usize, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+            w32(&mut swci, 60_usize, 0_u32);
+            w32(&mut swci, 80_usize, pre_tf);
+            w32(&mut swci, 84_usize, comp_alpha);
+            w32(&mut swci, 88_usize, self.swap_present_mode);
+            w32(&mut swci, 92_usize, 1_u32);
+            w64(&mut swci, 96_usize, old_swap);
+
+            var new_swap: u64 = 0_u64;
+            if vk_c4(self.fn_create_swap, self.device, ptr_mut_u8(&mut swci), 0_u64, ptr_u64(&mut new_swap)).trunc.[i32]() != 0_i32 || new_swap == 0_u64 {
+                if old_swap != 0_u64 && self.fn_destroy_swap != 0_u64 {
+                    _ = vk_c3(self.fn_destroy_swap, self.device, old_swap, 0_u64);
+                }
+                self.swapchain = 0_u64;
+                self.swap_count = 0_u32;
+                return false;
+            }
+            if old_swap != 0_u64 && self.fn_destroy_swap != 0_u64 {
+                _ = vk_c3(self.fn_destroy_swap, self.device, old_swap, 0_u64);
+            }
+            self.swapchain = new_swap;
+            self.swap_w = new_w;
+            self.swap_h = new_h;
+            self.last_req_w = req_w;
+            self.last_req_h = req_h;
+
+            var sc_cnt: u32 = 8_u32;
+            var sc_imgs: [64]u8 = [0_u8; 64];
+            _ = vk_c4(self.fn_get_swap_imgs, self.device, self.swapchain, ptr_u32(&mut sc_cnt), ptr_mut_u8(&mut sc_imgs));
+            if sc_cnt == 0_u32 {
+                return false;
+            }
+            let cnt = if sc_cnt > 8_u32 { 8_u32 } else { sc_cnt };
+            var si: u32 = 0_u32;
+            while si < cnt {
+                let sidx = si.widen.[usize]();
+                let img = r64(&sc_imgs, sidx *% 8_usize);
+                self.swap_images[sidx] = img;
+                var ivci: [80]u8 = [0_u8; 80];
+                w32(&mut ivci, 0_usize, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+                w64(&mut ivci, 24_usize, img);
+                w32(&mut ivci, 32_usize, 1_u32);
+                w32(&mut ivci, 36_usize, self.swap_format);
+                w32(&mut ivci, 56_usize, 1_u32);
+                w32(&mut ivci, 64_usize, 1_u32);
+                w32(&mut ivci, 72_usize, 1_u32);
+                var vh: u64 = 0_u64;
+                if vk_c4(self.fn_create_view, self.device, ptr_mut_u8(&mut ivci), 0_u64, ptr_u64(&mut vh)).trunc.[i32]() != 0_i32 || vh == 0_u64 {
+                    return false;
+                }
+                self.swap_views[sidx] = vh;
+
+                var att_h = vh;
+                var fbci: [64]u8 = [0_u8; 64];
+                w32(&mut fbci, 0_usize, VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+                w64(&mut fbci, 24_usize, self.render_pass);
+                w32(&mut fbci, 32_usize, 1_u32);
+                w64(&mut fbci, 40_usize, ptr_u64(&mut att_h));
+                w32(&mut fbci, 48_usize, self.swap_w);
+                w32(&mut fbci, 52_usize, self.swap_h);
+                w32(&mut fbci, 56_usize, 1_u32);
+                var fbh: u64 = 0_u64;
+                if vk_c4(self.fn_create_fb, self.device, ptr_mut_u8(&mut fbci), 0_u64, ptr_u64(&mut fbh)).trunc.[i32]() != 0_i32 || fbh == 0_u64 {
+                    return false;
+                }
+                self.framebuffers[sidx] = fbh;
+                si = si +% 1_u32;
+            }
+            self.swap_count = cnt;
+            return true;
+        } else {
+            _ = self; _ = req_w; _ = req_h;
+            return false;
+        }
+    }
+
+    /// Upload an atlas region in `<= 4 MiB` row strips via synchronous transfer submits
+    /// (MUST be called while `self.cmd_buf` & `self.staging_buf` are idle after `vkWaitForFences`).
+    /// Guarantees even `2048x2048` (`16 MiB`) RGBA8 `PolyAtlas` uploads completely inside `8 MiB` staging.
+    fn upload_atlas_region_chunked_sync(
+        self: *mut Self,
+        slot: usize,
+        pixels: *[u8],
+        atlas_w: u32,
+        atlas_h: u32,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        gen: u64,
+        is_r8: bool,
+        is_full: bool,
+    ) -> bool {
+        if slot >= ATLAS_SLOT_COUNT || self.staging_buf == 0_u64 || self.staging_ptr == 0_u64 || self.staging_cap == 0_u64 {
+            return false;
+        }
+        if atlas_w == 0_u32 || atlas_h == 0_u32 || rw == 0_u32 || rh == 0_u32 || pixels.len == 0_usize {
+            return false;
+        }
+        if rx > atlas_w || rw > atlas_w - rx || ry > atlas_h || rh > atlas_h - ry {
+            return false;
+        }
+        let bpp: usize = if is_r8 { 1_usize } else { 4_usize };
+        let aw_bytes = atlas_w.widen.[usize]() *% bpp;
+        let row_bytes = rw.widen.[usize]() *% bpp;
+        if row_bytes == 0_usize || aw_bytes *% atlas_h.widen.[usize]() > pixels.len {
+            return false;
+        }
+        if is_full || !self.atlas_init[slot] || self.atlas_w[slot] != atlas_w || self.atlas_h[slot] != atlas_h {
+            if self.atlas_w[slot] != atlas_w || self.atlas_h[slot] != atlas_h || self.atlas_imgs[slot] == 0_u64 {
+                if !self.ensure_atlas_texture(slot, atlas_w, atlas_h, is_r8) {
+                    return false;
+                }
+                self.update_descriptor_sets();
+            }
+        }
+        if self.atlas_imgs[slot] == 0_u64 {
+            return false;
+        }
+
+        let chunk_cap = if self.staging_cap < ATLAS_CHUNK_MAX_BYTES { self.staging_cap } else { ATLAS_CHUNK_MAX_BYTES };
+        let max_rows_u64 = chunk_cap / row_bytes.widen.[u64]();
+        if max_rows_u64 == 0_u64 {
+            return false;
+        }
+        let rows_per_chunk: u32 = max_rows_u64.trunc.[u32]();
+        let src_base = ptr_u8(pixels);
+        let old_layout: u32 = if is_full || !self.atlas_init[slot] { VK_IMAGE_LAYOUT_UNDEFINED } else { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        let old_src_access: u32 = if old_layout == VK_IMAGE_LAYOUT_UNDEFINED { 0_u32 } else { 0x20_u32 };
+        let old_src_stage: u64 = if old_layout == VK_IMAGE_LAYOUT_UNDEFINED {
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT.widen.[u64]()
+        } else {
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.widen.[u64]()
+        };
+
+        var cur_y: u32 = 0_u32;
+        while cur_y < rh {
+            let rem_h = rh - cur_y;
+            let strip_h = if rem_h < rows_per_chunk { rem_h } else { rows_per_chunk };
+            let img_y = ry +% cur_y;
+
+            if rx == 0_u32 && rw == atlas_w {
+                let src_off = img_y.widen.[usize]() *% aw_bytes;
+                let strip_bytes = strip_h.widen.[usize]() *% row_bytes;
+                if src_off <= pixels.len && strip_bytes <= pixels.len - src_off {
+                    memcpy_raw(self.staging_ptr, src_base +% src_off.widen.[u64](), strip_bytes);
+                }
+            } else {
+                var sy: u32 = 0_u32;
+                while sy < strip_h {
+                    let src_off = ((img_y +% sy).widen.[usize]() *% aw_bytes) +% (rx.widen.[usize]() *% bpp);
+                    if src_off <= pixels.len && row_bytes <= pixels.len - src_off {
+                        memcpy_raw(
+                            self.staging_ptr +% (sy.widen.[usize]() *% row_bytes).widen.[u64](),
+                            src_base +% src_off.widen.[u64](),
+                            row_bytes,
+                        );
+                    }
+                    sy = sy +% 1_u32;
+                }
+            }
+
+            let cmd_buf = self.cmd_buf_at(self.active_frame());
+            _ = vk_c2(self.fn_reset_cmd, cmd_buf, 0_u64);
+            var cbbi: [32]u8 = [0_u8; 32];
+            w32(&mut cbbi, 0_usize, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+            w32(&mut cbbi, 16_usize, 1_u32);
+            _ = vk_c2(self.fn_begin_cmd, cmd_buf, ptr_mut_u8(&mut cbbi));
+
+            var bar: [72]u8 = [0_u8; 72];
+            w32(&mut bar, 0_usize, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+            w32(&mut bar, 32_usize, 0xFFFFFFFF_u32);
+            w32(&mut bar, 36_usize, 0xFFFFFFFF_u32);
+            w64(&mut bar, 40_usize, self.atlas_imgs[slot]);
+            w32(&mut bar, 48_usize, 1_u32);
+            w32(&mut bar, 56_usize, 1_u32);
+            w32(&mut bar, 64_usize, 1_u32);
+
+            if cur_y == 0_u32 {
+                w32(&mut bar, 16_usize, old_src_access);
+                w32(&mut bar, 20_usize, 0x1000_u32);
+                w32(&mut bar, 24_usize, old_layout);
+                w32(&mut bar, 28_usize, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                _ = vk_c10(self.fn_pipeline_barrier, cmd_buf, old_src_stage, VK_PIPELINE_STAGE_TRANSFER_BIT.widen.[u64](), 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, ptr_mut_u8(&mut bar));
+            }
+
+            var reg: [56]u8 = [0_u8; 56];
+            w64(&mut reg, 0_usize, 0_u64);
+            w32(&mut reg, 16_usize, 1_u32);
+            w32(&mut reg, 28_usize, 1_u32);
+            w32(&mut reg, 32_usize, rx);
+            w32(&mut reg, 36_usize, img_y);
+            w32(&mut reg, 44_usize, rw);
+            w32(&mut reg, 48_usize, strip_h);
+            w32(&mut reg, 52_usize, 1_u32);
+            _ = vk_c6(self.fn_copy_buf_to_img, cmd_buf, self.staging_buf, self.atlas_imgs[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.widen.[u64](), 1_u64, ptr_mut_u8(&mut reg));
+
+            if cur_y +% strip_h >= rh {
+                w32(&mut bar, 16_usize, 0x1000_u32);
+                w32(&mut bar, 20_usize, 0x20_u32);
+                w32(&mut bar, 24_usize, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                w32(&mut bar, 28_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                _ = vk_c10(self.fn_pipeline_barrier, cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT.widen.[u64](), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.widen.[u64](), 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, ptr_mut_u8(&mut bar));
+            }
+
+            _ = vk_c1(self.fn_end_cmd, cmd_buf);
+            var cb_h = cmd_buf;
+            var sub: [72]u8 = [0_u8; 72];
+            w32(&mut sub, 0_usize, VK_STRUCTURE_TYPE_SUBMIT_INFO);
+            w32(&mut sub, 40_usize, 1_u32);
+            w64(&mut sub, 48_usize, ptr_u64(&mut cb_h));
+            if vk_c4(self.fn_submit, self.queue, 1_u64, ptr_mut_u8(&mut sub), 0_u64).trunc.[i32]() != 0_i32 {
+                self.atlas_init[slot] = false;
+                return false;
+            }
+            if self.fn_queue_wait_idle != 0_u64 {
+                _ = vk_c1(self.fn_queue_wait_idle, self.queue);
+            } else if self.fn_dev_wait_idle != 0_u64 {
+                _ = vk_c1(self.fn_dev_wait_idle, self.device);
+            }
+            cur_y = cur_y +% strip_h;
+        }
+
+        self.atlas_gen[slot] = gen;
+        self.atlas_init[slot] = true;
+        return true;
+    }
+
     pub fn record_atlas_upload(self: *mut Self, slot: usize, pixels: *[u8], w: u32, h: u32, gen: u64, is_r8: bool) {
-        if slot >= 2_usize || w == 0_u32 || h == 0_u32 || pixels.len == 0_usize { return; }
-        if self.atlas_gen[slot] == gen && self.atlas_w[slot] == w && self.atlas_h[slot] == h && gen != 0_u64 {
+        if slot >= ATLAS_SLOT_COUNT || w == 0_u32 || h == 0_u32 || pixels.len == 0_usize { return; }
+        if self.staging_buf == 0_u64 || self.staging_ptr == 0_u64 { return; }
+        if self.atlas_gen[slot] == gen && self.atlas_w[slot] == w && self.atlas_h[slot] == h && gen != 0_u64 && self.atlas_init[slot] {
             return;
         }
         let bpp: usize = if is_r8 { 1_usize } else { 4_usize };
         let bytes = w.widen.[usize]() *% h.widen.[usize]() *% bpp;
-        if bytes.widen.[u64]() > self.staging_cap || bytes > pixels.len { return; }
-        let resized = self.atlas_w[slot] != w || self.atlas_h[slot] != h;
+        let off = (self.staging_off +% 15_u64) & (~15_u64);
+        if off > self.staging_cap || bytes.widen.[u64]() > self.staging_cap - off || bytes > pixels.len { return; }
+        let resized = self.atlas_w[slot] != w || self.atlas_h[slot] != h || self.atlas_imgs[slot] == 0_u64;
         if resized {
-            _ = self.ensure_atlas_texture(slot, w, h, is_r8);
+            if !self.ensure_atlas_texture(slot, w, h, is_r8) {
+                return;
+            }
             self.update_descriptor_sets();
         }
-        memcpy_raw(self.staging_ptr, ptr_u8(pixels), bytes);
+        if self.atlas_imgs[slot] == 0_u64 { return; }
+        memcpy_raw(self.staging_ptr +% off, ptr_u8(pixels), bytes);
+        self.staging_off = off +% bytes.widen.[u64]();
 
         // Transition UNDEFINED -> TRANSFER_DST_OPTIMAL
         var bar: [72]u8 = [0_u8; 72];
@@ -1479,23 +2214,112 @@ impl VulkanRenderer {
         w32(&mut bar, 48_usize, 1_u32); // COLOR
         w32(&mut bar, 56_usize, 1_u32);
         w32(&mut bar, 64_usize, 1_u32);
-        _ = vk_c10(self.fn_pipeline_barrier, self.cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT.widen.[u64](), VK_PIPELINE_STAGE_TRANSFER_BIT.widen.[u64](), 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, ptr_mut_u8(&mut bar));
+        let cmd_buf = self.cmd_buf_at(self.active_frame());
+        _ = vk_c10(self.fn_pipeline_barrier, cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT.widen.[u64](), VK_PIPELINE_STAGE_TRANSFER_BIT.widen.[u64](), 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, ptr_mut_u8(&mut bar));
 
-        // Copy staging buffer -> image
+        // Copy staging buffer -> image (using non-overlapping `bufferOffset = off`)
         var reg: [56]u8 = [0_u8; 56];
+        w64(&mut reg, 0_usize, off);
         w32(&mut reg, 16_usize, 1_u32); // aspectMask = COLOR
         w32(&mut reg, 28_usize, 1_u32); // layerCount = 1
         w32(&mut reg, 44_usize, w);
         w32(&mut reg, 48_usize, h);
         w32(&mut reg, 52_usize, 1_u32);
-        _ = vk_c6(self.fn_copy_buf_to_img, self.cmd_buf, self.staging_buf, self.atlas_imgs[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.widen.[u64](), 1_u64, ptr_mut_u8(&mut reg));
+        _ = vk_c6(self.fn_copy_buf_to_img, cmd_buf, self.staging_buf, self.atlas_imgs[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.widen.[u64](), 1_u64, ptr_mut_u8(&mut reg));
 
         // Transition TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
         w32(&mut bar, 16_usize, 0x1000_u32);
         w32(&mut bar, 20_usize, 0x20_u32); // SHADER_READ
         w32(&mut bar, 24_usize, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         w32(&mut bar, 28_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        _ = vk_c10(self.fn_pipeline_barrier, self.cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT.widen.[u64](), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.widen.[u64](), 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, ptr_mut_u8(&mut bar));
+        _ = vk_c10(self.fn_pipeline_barrier, cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT.widen.[u64](), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.widen.[u64](), 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, ptr_mut_u8(&mut bar));
+        self.atlas_gen[slot] = gen;
+        self.atlas_init[slot] = true;
+    }
+
+    /// Incremental dirty sub-rectangle upload for an already-initialized atlas image
+    /// (transfers only `rw x rh` rows instead of the entire atlas).
+    pub fn record_atlas_subrect_upload(
+        self: *mut Self,
+        slot: usize,
+        pixels: *[u8],
+        atlas_w: u32,
+        atlas_h: u32,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+        gen: u64,
+        is_r8: bool,
+    ) {
+        if slot >= ATLAS_SLOT_COUNT || self.staging_buf == 0_u64 || self.staging_ptr == 0_u64 {
+            return;
+        }
+        if rw == 0_u32 || rh == 0_u32 || rx > atlas_w || rw > atlas_w - rx || ry > atlas_h || rh > atlas_h - ry {
+            return;
+        }
+        if !self.atlas_init[slot] || self.atlas_w[slot] != atlas_w || self.atlas_h[slot] != atlas_h || self.atlas_imgs[slot] == 0_u64 {
+            self.record_atlas_upload(slot, pixels, atlas_w, atlas_h, gen, is_r8);
+            return;
+        }
+        if self.atlas_gen[slot] == gen && gen != 0_u64 {
+            return;
+        }
+        let bpp: usize = if is_r8 { 1_usize } else { 4_usize };
+        let row_bytes = rw.widen.[usize]() *% bpp;
+        let total_bytes = row_bytes *% rh.widen.[usize]();
+        let off = (self.staging_off +% 15_u64) & (~15_u64);
+        if off > self.staging_cap || total_bytes.widen.[u64]() > self.staging_cap - off {
+            return;
+        }
+        let src_base = ptr_u8(pixels);
+        let aw_bytes = atlas_w.widen.[usize]() *% bpp;
+        var y: u32 = 0_u32;
+        while y < rh {
+            let src_off = ((ry +% y).widen.[usize]() *% aw_bytes) +% (rx.widen.[usize]() *% bpp);
+            if src_off <= pixels.len && row_bytes <= pixels.len - src_off {
+                memcpy_raw(
+                    self.staging_ptr +% off +% (y.widen.[usize]() *% row_bytes).widen.[u64](),
+                    src_base +% src_off.widen.[u64](),
+                    row_bytes,
+                );
+            }
+            y = y +% 1_u32;
+        }
+        self.staging_off = off +% total_bytes.widen.[u64]();
+
+        // Transition SHADER_READ_ONLY_OPTIMAL -> TRANSFER_DST_OPTIMAL (preserving untouched texels!)
+        var bar: [72]u8 = [0_u8; 72];
+        w32(&mut bar, 0_usize, VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+        w32(&mut bar, 16_usize, 0x20_u32); // SHADER_READ
+        w32(&mut bar, 20_usize, 0x1000_u32); // TRANSFER_WRITE
+        w32(&mut bar, 24_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        w32(&mut bar, 28_usize, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        w32(&mut bar, 32_usize, 0xFFFFFFFF_u32);
+        w32(&mut bar, 36_usize, 0xFFFFFFFF_u32);
+        w64(&mut bar, 40_usize, self.atlas_imgs[slot]);
+        w32(&mut bar, 48_usize, 1_u32);
+        w32(&mut bar, 56_usize, 1_u32);
+        w32(&mut bar, 64_usize, 1_u32);
+        let cmd_buf = self.cmd_buf_at(self.active_frame());
+        _ = vk_c10(self.fn_pipeline_barrier, cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.widen.[u64](), VK_PIPELINE_STAGE_TRANSFER_BIT.widen.[u64](), 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, ptr_mut_u8(&mut bar));
+
+        var reg: [56]u8 = [0_u8; 56];
+        w64(&mut reg, 0_usize, off);
+        w32(&mut reg, 16_usize, 1_u32); // aspectMask = COLOR
+        w32(&mut reg, 28_usize, 1_u32); // layerCount = 1
+        w32(&mut reg, 32_usize, rx);    // imageOffset.x
+        w32(&mut reg, 36_usize, ry);    // imageOffset.y
+        w32(&mut reg, 44_usize, rw);    // imageExtent.width
+        w32(&mut reg, 48_usize, rh);    // imageExtent.height
+        w32(&mut reg, 52_usize, 1_u32);
+        _ = vk_c6(self.fn_copy_buf_to_img, cmd_buf, self.staging_buf, self.atlas_imgs[slot], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL.widen.[u64](), 1_u64, ptr_mut_u8(&mut reg));
+
+        w32(&mut bar, 16_usize, 0x1000_u32);
+        w32(&mut bar, 20_usize, 0x20_u32);
+        w32(&mut bar, 24_usize, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        w32(&mut bar, 28_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        _ = vk_c10(self.fn_pipeline_barrier, cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT.widen.[u64](), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT.widen.[u64](), 0_u64, 0_u64, 0_u64, 0_u64, 0_u64, 1_u64, ptr_mut_u8(&mut bar));
         self.atlas_gen[slot] = gen;
     }
 
@@ -1517,18 +2341,127 @@ impl VulkanRenderer {
         atlas_rgba_h: u32,
         atlas_rgba_gen: u64,
     ) -> bool {
+        return self.render_batches_ex(
+            self.swap_w, self.swap_h, clear_col,
+            quads, shadows, underlines, mono_sprites, poly_sprites, path_verts,
+            atlas_r8, atlas_r8_w, atlas_r8_h, atlas_r8_gen,
+            atlas_rgba, atlas_rgba_w, atlas_rgba_h, atlas_rgba_gen,
+            0_u32, 0_u32, 0_u32, 0_u32,
+        );
+    }
+
+    pub fn render_batches_ex(
+        self: *mut Self,
+        target_w: u32,
+        target_h: u32,
+        clear_col: color.Rgba,
+        quads: *[scene.Quad],
+        shadows: *[scene.Shadow],
+        underlines: *[scene.Underline],
+        mono_sprites: *[scene.MonoSprite],
+        poly_sprites: *[scene.PolySprite],
+        path_verts: *[scene.PathVertex],
+        atlas_r8: *[u8],
+        atlas_r8_w: u32,
+        atlas_r8_h: u32,
+        atlas_r8_gen: u64,
+        atlas_rgba: *[u8],
+        atlas_rgba_w: u32,
+        atlas_rgba_h: u32,
+        atlas_rgba_gen: u64,
+        poly_dx: u32,
+        poly_dy: u32,
+        poly_dw: u32,
+        poly_dh: u32,
+    ) -> bool {
         comptime if @target_os() == .Linux || @target_os() == .Windows || @target_os() == .Android {
             if !self.ready { return false; }
 
-            var fence_h = self.fence;
+            let eff_w = if target_w > 0_u32 { target_w } else { self.swap_w };
+            let eff_h = if target_h > 0_u32 { target_h } else { self.swap_h };
+            let need_recreate = self.swap_count == 0_u32
+                || (eff_w > 0_u32 && eff_h > 0_u32
+                    && ((eff_w != self.swap_w && eff_w != self.last_req_w)
+                        || (eff_h != self.swap_h && eff_h != self.last_req_h)));
+            if need_recreate {
+                if !self.recreate_swapchain(eff_w, eff_h) {
+                    return false;
+                }
+            }
+
+            // Wait only for THIS frame-in-flight's fence so CPU prepares frame N+1 while GPU finishes frame N.
+            // CRITICAL: Do NOT call `vkResetFences` here — reset strictly AFTER acquire succeeds!
+            let fi = self.active_frame();
+            let cmd_buf = self.cmd_buf_at(fi);
+            var fence_h = self.fence_at(fi);
             _ = vk_c5(self.fn_wait_fences, self.device, 1_u64, ptr_u64(&mut fence_h), 1_u64, 0xFFFFFFFFFFFFFFFF_u64);
-            _ = vk_c3(self.fn_reset_fences, self.device, 1_u64, ptr_u64(&mut fence_h));
 
+            // Pre-pass chunked <=4 MiB strip upload for oversized atlases (e.g. 2048x2048 = 16 MiB RGBA8)
+            let r8_need = atlas_r8_w > 0_u32 && atlas_r8_h > 0_u32 && atlas_r8.len > 0_usize
+                && !(self.atlas_gen[0_usize] == atlas_r8_gen && self.atlas_w[0_usize] == atlas_r8_w && self.atlas_h[0_usize] == atlas_r8_h && atlas_r8_gen != 0_u64 && self.atlas_init[0_usize]);
+            let r8_bytes: u64 = if r8_need { atlas_r8_w.widen.[u64]() *% atlas_r8_h.widen.[u64]() } else { 0_u64 };
+
+            let poly_need = atlas_rgba_w > 0_u32 && atlas_rgba_h > 0_u32 && atlas_rgba.len > 0_usize
+                && !(self.atlas_gen[1_usize] == atlas_rgba_gen && self.atlas_w[1_usize] == atlas_rgba_w && self.atlas_h[1_usize] == atlas_rgba_h && atlas_rgba_gen != 0_u64 && self.atlas_init[1_usize]);
+            if r8_need || poly_need {
+                // Only sync the other frame-in-flight when mutating shared staging/atlas GPU images!
+                self.wait_other_frame_idle(fi);
+            }
+            if r8_need && r8_bytes > ATLAS_CHUNK_MAX_BYTES {
+                _ = self.upload_atlas_region_chunked_sync(0_usize, atlas_r8, atlas_r8_w, atlas_r8_h, 0_u32, 0_u32, atlas_r8_w, atlas_r8_h, atlas_r8_gen, true, true);
+            }
+
+            var poly_can_subrect = false;
+            if poly_need && self.atlas_init[1_usize]
+                && self.atlas_w[1_usize] == atlas_rgba_w && self.atlas_h[1_usize] == atlas_rgba_h
+                && poly_dw > 0_u32 && poly_dh > 0_u32
+                && poly_dx <= atlas_rgba_w && poly_dy <= atlas_rgba_h
+            {
+                if poly_dw <= atlas_rgba_w - poly_dx && poly_dh <= atlas_rgba_h - poly_dy {
+                    poly_can_subrect = true;
+                }
+            }
+            if poly_need {
+                let p_bytes: u64 = if poly_can_subrect {
+                    poly_dw.widen.[u64]() *% poly_dh.widen.[u64]() *% 4_u64
+                } else {
+                    atlas_rgba_w.widen.[u64]() *% atlas_rgba_h.widen.[u64]() *% 4_u64
+                };
+                let r8_inline: u64 = if r8_need && r8_bytes <= ATLAS_CHUNK_MAX_BYTES { (r8_bytes +% 15_u64) & (~15_u64) } else { 0_u64 };
+                if p_bytes > ATLAS_CHUNK_MAX_BYTES || r8_inline +% p_bytes > self.staging_cap {
+                    if poly_can_subrect {
+                        _ = self.upload_atlas_region_chunked_sync(1_usize, atlas_rgba, atlas_rgba_w, atlas_rgba_h, poly_dx, poly_dy, poly_dw, poly_dh, atlas_rgba_gen, false, false);
+                    } else {
+                        _ = self.upload_atlas_region_chunked_sync(1_usize, atlas_rgba, atlas_rgba_w, atlas_rgba_h, 0_u32, 0_u32, atlas_rgba_w, atlas_rgba_h, atlas_rgba_gen, false, true);
+                    }
+                }
+            }
+
+            // Acquire swapchain image (handle OUT_OF_DATE via swapchain recreation + single retry)
             var img_idx: u32 = 0_u32;
-            let acq = vk_c6(self.fn_acquire, self.device, self.swapchain, 0xFFFFFFFFFFFFFFFF_u64, self.sem_avail, 0_u64, ptr_u32(&mut img_idx)).trunc.[i32]();
-            if acq < 0_i32 || img_idx >= self.swap_count { return false; }
+            let sem_acq = self.sem_avail_at(fi);
+            var acq = vk_c6(self.fn_acquire, self.device, self.swapchain, 0xFFFFFFFFFFFFFFFF_u64, sem_acq, 0_u64, ptr_u32(&mut img_idx)).trunc.[i32]();
+            if acq == VK_ERROR_OUT_OF_DATE_KHR {
+                if !self.recreate_swapchain(eff_w, eff_h) {
+                    return false;
+                }
+                acq = vk_c6(self.fn_acquire, self.device, self.swapchain, 0xFFFFFFFFFFFFFFFF_u64, sem_acq, 0_u64, ptr_u32(&mut img_idx)).trunc.[i32]();
+            }
+            if acq < 0_i32 || img_idx >= self.swap_count {
+                // Fence was NOT reset — next frame will not deadlock on `vkWaitForFences`!
+                return false;
+            }
+            let acq_suboptimal = acq == VK_SUBOPTIMAL_KHR;
+            let fb_idx = img_idx.widen.[usize]();
+            if fb_idx < 8_usize {
+                var img_fence = self.images_in_flight[fb_idx];
+                if img_fence != 0_u64 && img_fence != fence_h {
+                    _ = vk_c5(self.fn_wait_fences, self.device, 1_u64, ptr_u64(&mut img_fence), 1_u64, 0xFFFFFFFFFFFFFFFF_u64);
+                }
+                self.images_in_flight[fb_idx] = fence_h;
+            }
 
-            // Upload primitive batches into persistent host-mapped SSBOs
+            // Upload primitive batches into this frame's persistent host-mapped SSBOs
             let n_quads = if quads.len *% 128_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { quads.len } else { (SSBO_CAPACITY_BYTES / 128_u64).trunc.[usize]() };
             let n_shadows = if shadows.len *% 80_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { shadows.len } else { (SSBO_CAPACITY_BYTES / 80_u64).trunc.[usize]() };
             let n_ul = if underlines.len *% 64_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { underlines.len } else { (SSBO_CAPACITY_BYTES / 64_u64).trunc.[usize]() };
@@ -1536,31 +2469,36 @@ impl VulkanRenderer {
             let n_poly = if poly_sprites.len *% 96_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { poly_sprites.len } else { (SSBO_CAPACITY_BYTES / 96_u64).trunc.[usize]() };
             let n_path = if path_verts.len *% 48_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { path_verts.len } else { (SSBO_CAPACITY_BYTES / 48_u64).trunc.[usize]() };
 
-            if n_quads > 0_usize { memcpy_raw(self.ssbo_ptrs[0_usize], ptr_quads(quads), n_quads *% 128_usize); }
-            if n_shadows > 0_usize { memcpy_raw(self.ssbo_ptrs[1_usize], ptr_shadows(shadows), n_shadows *% 80_usize); }
-            if n_ul > 0_usize { memcpy_raw(self.ssbo_ptrs[2_usize], ptr_underlines(underlines), n_ul *% 64_usize); }
-            if n_mono > 0_usize { memcpy_raw(self.ssbo_ptrs[3_usize], ptr_monos(mono_sprites), n_mono *% 80_usize); }
-            if n_poly > 0_usize { memcpy_raw(self.ssbo_ptrs[4_usize], ptr_polys(poly_sprites), n_poly *% 96_usize); }
-            if n_path > 0_usize { memcpy_raw(self.ssbo_ptrs[5_usize], ptr_paths(path_verts), n_path *% 48_usize); }
+            if n_quads > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 0_usize), ptr_quads(quads), n_quads *% 128_usize); }
+            if n_shadows > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 1_usize), ptr_shadows(shadows), n_shadows *% 80_usize); }
+            if n_ul > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 2_usize), ptr_underlines(underlines), n_ul *% 64_usize); }
+            if n_mono > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 3_usize), ptr_monos(mono_sprites), n_mono *% 80_usize); }
+            if n_poly > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 4_usize), ptr_polys(poly_sprites), n_poly *% 96_usize); }
+            if n_path > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 5_usize), ptr_paths(path_verts), n_path *% 48_usize); }
 
-            _ = vk_c2(self.fn_reset_cmd, self.cmd_buf, 0_u64);
+            _ = vk_c2(self.fn_reset_cmd, cmd_buf, 0_u64);
             var cbbi: [32]u8 = [0_u8; 32];
             w32(&mut cbbi, 0_usize, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
             w32(&mut cbbi, 16_usize, 1_u32); // ONE_TIME_SUBMIT
-            _ = vk_c2(self.fn_begin_cmd, self.cmd_buf, ptr_mut_u8(&mut cbbi));
+            _ = vk_c2(self.fn_begin_cmd, cmd_buf, ptr_mut_u8(&mut cbbi));
 
-            // Upload dirty glyph/sprite atlas textures before render pass
+            // Upload dirty glyph/sprite atlas textures inline (sub-rect for PolyAtlas when initialized!)
+            self.staging_off = 0_u64;
             self.record_atlas_upload(0_usize, atlas_r8, atlas_r8_w, atlas_r8_h, atlas_r8_gen, true);
-            self.record_atlas_upload(1_usize, atlas_rgba, atlas_rgba_w, atlas_rgba_h, atlas_rgba_gen, false);
+            if poly_can_subrect {
+                self.record_atlas_subrect_upload(1_usize, atlas_rgba, atlas_rgba_w, atlas_rgba_h, poly_dx, poly_dy, poly_dw, poly_dh, atlas_rgba_gen, false);
+            } else {
+                self.record_atlas_upload(1_usize, atlas_rgba, atlas_rgba_w, atlas_rgba_h, atlas_rgba_gen, false);
+            }
 
-            // Begin RenderPass
+            // Begin RenderPass (premultiply straight clear_col for VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
             var clr: [16]u8 = [0_u8; 16];
-            wf32(&mut clr, 0_usize, clear_col.r);
-            wf32(&mut clr, 4_usize, clear_col.g);
-            wf32(&mut clr, 8_usize, clear_col.b);
-            wf32(&mut clr, 12_usize, clear_col.a);
+            let ca = clear_col.a;
+            wf32(&mut clr, 0_usize, clear_col.r * ca);
+            wf32(&mut clr, 4_usize, clear_col.g * ca);
+            wf32(&mut clr, 8_usize, clear_col.b * ca);
+            wf32(&mut clr, 12_usize, ca);
 
-            let fb_idx = img_idx.widen.[usize]();
             let fb_h = if fb_idx < 8_usize { self.framebuffers[fb_idx] } else { self.framebuffers[0_usize] };
             var rpbi: [64]u8 = [0_u8; 64];
             w32(&mut rpbi, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
@@ -1570,57 +2508,159 @@ impl VulkanRenderer {
             w32(&mut rpbi, 44_usize, self.swap_h);
             w32(&mut rpbi, 48_usize, 1_u32);
             w64(&mut rpbi, 56_usize, ptr_mut_u8(&mut clr));
-            _ = vk_c3(self.fn_begin_rp, self.cmd_buf, ptr_mut_u8(&mut rpbi), 0_u64);
+            _ = vk_c3(self.fn_begin_rp, cmd_buf, ptr_mut_u8(&mut rpbi), 0_u64);
 
             // Dynamic viewport + scissor
             var vp: [24]u8 = [0_u8; 24];
             wf32(&mut vp, 8_usize, self.swap_w.to_float.[f32]());
             wf32(&mut vp, 12_usize, self.swap_h.to_float.[f32]());
             wf32(&mut vp, 20_usize, 1.0_f32);
-            _ = vk_c4(self.fn_set_vp, self.cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut vp));
+            _ = vk_c4(self.fn_set_vp, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut vp));
 
             var sc_rect: [16]u8 = [0_u8; 16];
             w32(&mut sc_rect, 8_usize, self.swap_w);
             w32(&mut sc_rect, 12_usize, self.swap_h);
-            _ = vk_c4(self.fn_set_sc, self.cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut sc_rect));
+            _ = vk_c4(self.fn_set_sc, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut sc_rect));
 
-            // Push viewport push constants (f32x4)
+            // Push viewport + RGBA8 poly atlas dimensions push constants (f32x4)
             var pc: [16]u8 = [0_u8; 16];
             wf32(&mut pc, 0_usize, self.swap_w.to_float.[f32]());
             wf32(&mut pc, 4_usize, self.swap_h.to_float.[f32]());
-            wf32(&mut pc, 8_usize, 1.0_f32);
-            _ = vk_c6(self.fn_push_const, self.cmd_buf, self.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
+            wf32(&mut pc, 8_usize, self.atlas_w[1_usize].to_float.[f32]());
+            wf32(&mut pc, 12_usize, self.atlas_h[1_usize].to_float.[f32]());
+            _ = vk_c6(self.fn_push_const, cmd_buf, self.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
 
-            // Draw layers: Shadows(1) -> Quads(0) -> Paths(5) -> PolySprites(4) -> Underlines(2) -> MonoSprites(3)
-            let order_slots: [6]usize = [1_usize, 0_usize, 5_usize, 4_usize, 2_usize, 3_usize];
-            let counts: [6]usize = [n_quads, n_shadows, n_ul, n_mono, n_poly, n_path];
-            var li: usize = 0_usize;
-            while li < 6_usize {
-                let sl = order_slots[li];
-                if sl < 6_usize {
-                    let cnt = counts[sl];
-                    if cnt > 0_usize && self.pipelines[sl] != 0_u64 {
-                        _ = vk_c3(self.fn_bind_pipe, self.cmd_buf, 0_u64, self.pipelines[sl]);
-                        var ds_h = self.desc_sets[sl];
-                        _ = vk_c8(self.fn_bind_ds, self.cmd_buf, 0_u64, self.pipe_layout, 0_u64, 1_u64, ptr_u64(&mut ds_h), 0_u64, 0_u64);
-                        if sl == 5_usize {
-                            _ = vk_c5(self.fn_draw, self.cmd_buf, cnt.widen.[u64](), 1_u64, 0_u64, 0_u64);
-                        } else {
-                            _ = vk_c5(self.fn_draw, self.cmd_buf, 6_u64, cnt.widen.[u64](), 0_u64, 0_u64);
+            // Exact `order: u32` k-way run-coalescing painter's merge (matching `soft.eon`!).
+            // Modals, menus, popovers, and tooltips ALWAYS paint on top of background text & icons!
+            var qi: usize = 0_usize;
+            var si: usize = 0_usize;
+            var ui: usize = 0_usize;
+            var mi: usize = 0_usize;
+            var pi_idx: usize = 0_usize;
+            var cur_pipe: usize = 99_usize;
+            loop {
+                var best_slot: usize = 99_usize;
+                var best_order: u32 = 0xFFFFFFFF_u32;
+                if si < n_shadows && si < shadows.len && shadows[si].order < best_order {
+                    best_order = shadows[si].order;
+                    best_slot = 1_usize;
+                }
+                if qi < n_quads && qi < quads.len && quads[qi].order < best_order {
+                    best_order = quads[qi].order;
+                    best_slot = 0_usize;
+                }
+                if pi_idx < n_poly && pi_idx < poly_sprites.len && poly_sprites[pi_idx].order < best_order {
+                    best_order = poly_sprites[pi_idx].order;
+                    best_slot = 4_usize;
+                }
+                if ui < n_ul && ui < underlines.len && underlines[ui].order < best_order {
+                    best_order = underlines[ui].order;
+                    best_slot = 2_usize;
+                }
+                if mi < n_mono && mi < mono_sprites.len && mono_sprites[mi].order < best_order {
+                    best_order = mono_sprites[mi].order;
+                    best_slot = 3_usize;
+                }
+                if best_slot == 99_usize {
+                    break;
+                }
+
+                var next_other_order: u32 = 0xFFFFFFFF_u32;
+                if best_slot != 1_usize && si < n_shadows && si < shadows.len && shadows[si].order < next_other_order {
+                    next_other_order = shadows[si].order;
+                }
+                if best_slot != 0_usize && qi < n_quads && qi < quads.len && quads[qi].order < next_other_order {
+                    next_other_order = quads[qi].order;
+                }
+                if best_slot != 4_usize && pi_idx < n_poly && pi_idx < poly_sprites.len && poly_sprites[pi_idx].order < next_other_order {
+                    next_other_order = poly_sprites[pi_idx].order;
+                }
+                if best_slot != 2_usize && ui < n_ul && ui < underlines.len && underlines[ui].order < next_other_order {
+                    next_other_order = underlines[ui].order;
+                }
+                if best_slot != 3_usize && mi < n_mono && mi < mono_sprites.len && mono_sprites[mi].order < next_other_order {
+                    next_other_order = mono_sprites[mi].order;
+                }
+
+                var run_start: usize = 0_usize;
+                var run_len: usize = 0_usize;
+                if best_slot == 1_usize && si < n_shadows && si < shadows.len {
+                    run_start = si;
+                    si = si +% 1_usize;
+                    while si < n_shadows && si < shadows.len && shadows[si].order < next_other_order {
+                        si = si +% 1_usize;
+                    }
+                    run_len = si - run_start;
+                } else if best_slot == 0_usize && qi < n_quads && qi < quads.len {
+                    run_start = qi;
+                    qi = qi +% 1_usize;
+                    while qi < n_quads && qi < quads.len && quads[qi].order < next_other_order {
+                        qi = qi +% 1_usize;
+                    }
+                    run_len = qi - run_start;
+                } else if best_slot == 4_usize && pi_idx < n_poly && pi_idx < poly_sprites.len {
+                    run_start = pi_idx;
+                    pi_idx = pi_idx +% 1_usize;
+                    while pi_idx < n_poly && pi_idx < poly_sprites.len && poly_sprites[pi_idx].order < next_other_order {
+                        pi_idx = pi_idx +% 1_usize;
+                    }
+                    run_len = pi_idx - run_start;
+                } else if best_slot == 2_usize && ui < n_ul && ui < underlines.len {
+                    run_start = ui;
+                    ui = ui +% 1_usize;
+                    while ui < n_ul && ui < underlines.len && underlines[ui].order < next_other_order {
+                        ui = ui +% 1_usize;
+                    }
+                    run_len = ui - run_start;
+                } else if best_slot == 3_usize && mi < n_mono && mi < mono_sprites.len {
+                    run_start = mi;
+                    mi = mi +% 1_usize;
+                    while mi < n_mono && mi < mono_sprites.len && mono_sprites[mi].order < next_other_order {
+                        mi = mi +% 1_usize;
+                    }
+                    run_len = mi - run_start;
+                } else {
+                    break;
+                }
+
+                if run_len > 0_usize && best_slot < 6_usize && self.pipelines[best_slot] != 0_u64 {
+                    let slot_ready = if best_slot == 3_usize {
+                        self.atlas_init[0_usize] && self.atlas_views[0_usize] != 0_u64
+                    } else if best_slot == 4_usize {
+                        self.atlas_init[1_usize] && self.atlas_views[1_usize] != 0_u64
+                    } else {
+                        true
+                    };
+                    if slot_ready {
+                        if cur_pipe != best_slot {
+                            _ = vk_c3(self.fn_bind_pipe, cmd_buf, 0_u64, self.pipelines[best_slot]);
+                            var ds_h = self.desc_set_at(fi, best_slot);
+                            _ = vk_c8(self.fn_bind_ds, cmd_buf, 0_u64, self.pipe_layout, 0_u64, 1_u64, ptr_u64(&mut ds_h), 0_u64, 0_u64);
+                            cur_pipe = best_slot;
                         }
+                        _ = vk_c5(self.fn_draw, cmd_buf, 6_u64, run_len.widen.[u64](), 0_u64, run_start.widen.[u64]());
                     }
                 }
-                li = li +% 1_usize;
             }
 
-            _ = vk_c1(self.fn_end_rp, self.cmd_buf);
-            _ = vk_c1(self.fn_end_cmd, self.cmd_buf);
+            if n_path > 0_usize && self.pipelines[5_usize] != 0_u64 {
+                _ = vk_c3(self.fn_bind_pipe, cmd_buf, 0_u64, self.pipelines[5_usize]);
+                var ds_p = self.desc_set_at(fi, 5_usize);
+                _ = vk_c8(self.fn_bind_ds, cmd_buf, 0_u64, self.pipe_layout, 0_u64, 1_u64, ptr_u64(&mut ds_p), 0_u64, 0_u64);
+                _ = vk_c5(self.fn_draw, cmd_buf, n_path.widen.[u64](), 1_u64, 0_u64, 0_u64);
+            }
+
+            _ = vk_c1(self.fn_end_rp, cmd_buf);
+            _ = vk_c1(self.fn_end_cmd, cmd_buf);
+
+            // Reset fence STRICTLY after acquire succeeded, immediately before `vkQueueSubmit`!
+            _ = vk_c3(self.fn_reset_fences, self.device, 1_u64, ptr_u64(&mut fence_h));
 
             // Submit
             var wait_stage: u32 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            var wait_sem = self.sem_avail;
-            var sig_sem = self.sem_done;
-            var cb_h = self.cmd_buf;
+            var wait_sem = sem_acq;
+            var sig_sem = if fb_idx < 8_usize { self.sem_done[fb_idx] } else { self.sem_done[0_usize] };
+            var cb_h = cmd_buf;
             var sub: [72]u8 = [0_u8; 72];
             w32(&mut sub, 0_usize, VK_STRUCTURE_TYPE_SUBMIT_INFO);
             w32(&mut sub, 16_usize, 1_u32);
@@ -1630,27 +2670,446 @@ impl VulkanRenderer {
             w64(&mut sub, 48_usize, ptr_u64(&mut cb_h));
             w32(&mut sub, 56_usize, 1_u32);
             w64(&mut sub, 64_usize, ptr_u64(&mut sig_sem));
-            if vk_c4(self.fn_submit, self.queue, 1_u64, ptr_mut_u8(&mut sub), self.fence).trunc.[i32]() != 0_i32 {
+            if vk_c4(self.fn_submit, self.queue, 1_u64, ptr_mut_u8(&mut sub), fence_h).trunc.[i32]() != 0_i32 {
+                self.ready = false;
                 return false;
             }
 
-            // Present
+            // Present (recreate swapchain on OUT_OF_DATE or SUBOPTIMAL for next frame)
             var sw_h = self.swapchain;
-            var pi: [64]u8 = [0_u8; 64];
-            w32(&mut pi, 0_usize, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
-            w32(&mut pi, 16_usize, 1_u32);
-            w64(&mut pi, 24_usize, ptr_u64(&mut sig_sem));
-            w32(&mut pi, 32_usize, 1_u32);
-            w64(&mut pi, 40_usize, ptr_u64(&mut sw_h));
-            w64(&mut pi, 48_usize, ptr_u32(&mut img_idx));
-            _ = vk_c2(self.fn_present, self.queue, ptr_mut_u8(&mut pi));
+            var pres_info: [64]u8 = [0_u8; 64];
+            w32(&mut pres_info, 0_usize, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+            w32(&mut pres_info, 16_usize, 1_u32);
+            w64(&mut pres_info, 24_usize, ptr_u64(&mut sig_sem));
+            w32(&mut pres_info, 32_usize, 1_u32);
+            w64(&mut pres_info, 40_usize, ptr_u64(&mut sw_h));
+            w64(&mut pres_info, 48_usize, ptr_u32(&mut img_idx));
+            let pres = vk_c2(self.fn_present, self.queue, ptr_mut_u8(&mut pres_info)).trunc.[i32]();
+            if pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || acq_suboptimal {
+                _ = self.recreate_swapchain(eff_w, eff_h);
+            }
+            self.cur_frame = (fi +% 1_usize) & 1_usize;
             self.frame_count = self.frame_count +% 1_u64;
             return true;
         } else {
-            _ = self; _ = clear_col; _ = quads; _ = shadows; _ = underlines;
+            _ = self; _ = target_w; _ = target_h; _ = clear_col;
+            _ = quads; _ = shadows; _ = underlines;
             _ = mono_sprites; _ = poly_sprites; _ = path_verts;
             _ = atlas_r8; _ = atlas_r8_w; _ = atlas_r8_h; _ = atlas_r8_gen;
             _ = atlas_rgba; _ = atlas_rgba_w; _ = atlas_rgba_h; _ = atlas_rgba_gen;
+            _ = poly_dx; _ = poly_dy; _ = poly_dw; _ = poly_dh;
+            return false;
+        }
+    }
+
+    /// Render all GPUI primitive batches with multi-page + full-res `PolyAtlasPool` support.
+    /// Uploads only dirty slots (incremental sub-rect when dimensions unchanged, chunked `<=4 MiB` strips
+    /// for oversized newly allocated pages/full-res textures) and coalesces contiguous `(order, atlas_id)` runs.
+    pub fn render_batches_pool(
+        self: *mut Self,
+        target_w: u32,
+        target_h: u32,
+        clear_col: color.Rgba,
+        quads: *[scene.Quad],
+        shadows: *[scene.Shadow],
+        underlines: *[scene.Underline],
+        mono_sprites: *[scene.MonoSprite],
+        poly_sprites: *[scene.PolySprite],
+        path_verts: *[scene.PathVertex],
+        atlas_r8: *[u8],
+        atlas_r8_w: u32,
+        atlas_r8_h: u32,
+        atlas_r8_gen: u64,
+        atlas_pool: *atlas.PolyAtlasPool,
+    ) -> bool {
+        comptime if @target_os() == .Linux || @target_os() == .Windows || @target_os() == .Android {
+            if !self.ready { return false; }
+
+            let eff_w = if target_w > 0_u32 { target_w } else { self.swap_w };
+            let eff_h = if target_h > 0_u32 { target_h } else { self.swap_h };
+            let need_recreate = self.swap_count == 0_u32
+                || (eff_w > 0_u32 && eff_h > 0_u32
+                    && ((eff_w != self.swap_w && eff_w != self.last_req_w)
+                        || (eff_h != self.swap_h && eff_h != self.last_req_h)));
+            if need_recreate {
+                if !self.recreate_swapchain(eff_w, eff_h) {
+                    return false;
+                }
+            }
+
+            let fi = self.active_frame();
+            let cmd_buf = self.cmd_buf_at(fi);
+            var fence_h = self.fence_at(fi);
+            _ = vk_c5(self.fn_wait_fences, self.device, 1_u64, ptr_u64(&mut fence_h), 1_u64, 0xFFFFFFFFFFFFFFFF_u64);
+
+            // Phase A: check if any atlas slot is dirty; only sync other frame-in-flight on dirty atlas updates!
+            var inline_budget: u64 = 0_u64;
+            let r8_need = atlas_r8_w > 0_u32 && atlas_r8_h > 0_u32 && atlas_r8.len > 0_usize
+                && !(self.atlas_gen[0_usize] == atlas_r8_gen && self.atlas_w[0_usize] == atlas_r8_w && self.atlas_h[0_usize] == atlas_r8_h && atlas_r8_gen != 0_u64 && self.atlas_init[0_usize]);
+            var any_atlas_dirty = r8_need;
+            if !any_atlas_dirty {
+                var ps_chk: usize = 0_usize;
+                while ps_chk < POLY_SLOT_COUNT {
+                    let vk_slot = 1_usize +% ps_chk;
+                    let (sw, sh) = atlas_pool.slot_dims(ps_chk);
+                    let sgen = atlas_pool.slot_generation(ps_chk);
+                    let spx = atlas_pool.slot_pixels(ps_chk);
+                    let full_bytes = sw.widen.[u64]() *% sh.widen.[u64]() *% 4_u64;
+                    if sw > 0_u32 && sh > 0_u32 && full_bytes > 0_u64 && spx.len.widen.[u64]() >= full_bytes
+                        && !(self.atlas_gen[vk_slot] == sgen && self.atlas_w[vk_slot] == sw && self.atlas_h[vk_slot] == sh && sgen != 0_u64 && self.atlas_init[vk_slot])
+                    {
+                        any_atlas_dirty = true;
+                        break;
+                    }
+                    ps_chk = ps_chk +% 1_usize;
+                }
+            }
+            if any_atlas_dirty {
+                self.wait_other_frame_idle(fi);
+            }
+            if r8_need {
+                let r8_bytes = atlas_r8_w.widen.[u64]() *% atlas_r8_h.widen.[u64]();
+                let r8_aligned = (r8_bytes +% 15_u64) & (~15_u64);
+                if r8_bytes > ATLAS_CHUNK_MAX_BYTES || r8_aligned > self.staging_cap || inline_budget > self.staging_cap - r8_aligned {
+                    _ = self.upload_atlas_region_chunked_sync(0_usize, atlas_r8, atlas_r8_w, atlas_r8_h, 0_u32, 0_u32, atlas_r8_w, atlas_r8_h, atlas_r8_gen, true, true);
+                } else {
+                    inline_budget = inline_budget +% r8_aligned;
+                }
+            }
+
+            var ps_pre: usize = 0_usize;
+            while ps_pre < POLY_SLOT_COUNT {
+                let vk_slot = 1_usize +% ps_pre;
+                let (sw, sh) = atlas_pool.slot_dims(ps_pre);
+                let sgen = atlas_pool.slot_generation(ps_pre);
+                let spx = atlas_pool.slot_pixels(ps_pre);
+                let full_bytes = sw.widen.[u64]() *% sh.widen.[u64]() *% 4_u64;
+                let s_need = sw > 0_u32 && sh > 0_u32 && full_bytes > 0_u64 && spx.len.widen.[u64]() >= full_bytes
+                    && !(self.atlas_gen[vk_slot] == sgen && self.atlas_w[vk_slot] == sw && self.atlas_h[vk_slot] == sh && sgen != 0_u64 && self.atlas_init[vk_slot]);
+                if s_need {
+                    let dr = atlas_pool.slot_dirty(ps_pre);
+                    var can_sub = false;
+                    if self.atlas_init[vk_slot] && self.atlas_w[vk_slot] == sw && self.atlas_h[vk_slot] == sh
+                        && dr.w > 0_u32 && dr.h > 0_u32 && dr.x <= sw && dr.y <= sh
+                    {
+                        if dr.w <= sw - dr.x && dr.h <= sh - dr.y {
+                            can_sub = true;
+                        }
+                    }
+                    let need_bytes: u64 = if can_sub {
+                        dr.w.widen.[u64]() *% dr.h.widen.[u64]() *% 4_u64
+                    } else {
+                        full_bytes
+                    };
+                    let aligned = (need_bytes +% 15_u64) & (~15_u64);
+                    if need_bytes > ATLAS_CHUNK_MAX_BYTES || aligned > self.staging_cap || inline_budget > self.staging_cap - aligned {
+                        if can_sub {
+                            _ = self.upload_atlas_region_chunked_sync(vk_slot, spx, sw, sh, dr.x, dr.y, dr.w, dr.h, sgen, false, false);
+                        } else {
+                            _ = self.upload_atlas_region_chunked_sync(vk_slot, spx, sw, sh, 0_u32, 0_u32, sw, sh, sgen, false, true);
+                        }
+                    } else {
+                        inline_budget = inline_budget +% aligned;
+                    }
+                }
+                ps_pre = ps_pre +% 1_usize;
+            }
+
+            // Acquire swapchain image (handle OUT_OF_DATE via swapchain recreation + single retry)
+            var img_idx: u32 = 0_u32;
+            let sem_acq = self.sem_avail_at(fi);
+            var acq = vk_c6(self.fn_acquire, self.device, self.swapchain, 0xFFFFFFFFFFFFFFFF_u64, sem_acq, 0_u64, ptr_u32(&mut img_idx)).trunc.[i32]();
+            if acq == VK_ERROR_OUT_OF_DATE_KHR {
+                if !self.recreate_swapchain(eff_w, eff_h) {
+                    return false;
+                }
+                acq = vk_c6(self.fn_acquire, self.device, self.swapchain, 0xFFFFFFFFFFFFFFFF_u64, sem_acq, 0_u64, ptr_u32(&mut img_idx)).trunc.[i32]();
+            }
+            if acq < 0_i32 || img_idx >= self.swap_count {
+                return false;
+            }
+            let acq_suboptimal = acq == VK_SUBOPTIMAL_KHR;
+            let fb_idx = img_idx.widen.[usize]();
+            if fb_idx < 8_usize {
+                var img_fence = self.images_in_flight[fb_idx];
+                if img_fence != 0_u64 && img_fence != fence_h {
+                    _ = vk_c5(self.fn_wait_fences, self.device, 1_u64, ptr_u64(&mut img_fence), 1_u64, 0xFFFFFFFFFFFFFFFF_u64);
+                }
+                self.images_in_flight[fb_idx] = fence_h;
+            }
+
+            let n_quads = if quads.len *% 128_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { quads.len } else { (SSBO_CAPACITY_BYTES / 128_u64).trunc.[usize]() };
+            let n_shadows = if shadows.len *% 80_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { shadows.len } else { (SSBO_CAPACITY_BYTES / 80_u64).trunc.[usize]() };
+            let n_ul = if underlines.len *% 64_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { underlines.len } else { (SSBO_CAPACITY_BYTES / 64_u64).trunc.[usize]() };
+            let n_mono = if mono_sprites.len *% 80_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { mono_sprites.len } else { (SSBO_CAPACITY_BYTES / 80_u64).trunc.[usize]() };
+            let n_poly = if poly_sprites.len *% 96_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { poly_sprites.len } else { (SSBO_CAPACITY_BYTES / 96_u64).trunc.[usize]() };
+            let n_path = if path_verts.len *% 48_usize <= SSBO_CAPACITY_BYTES.trunc.[usize]() { path_verts.len } else { (SSBO_CAPACITY_BYTES / 48_u64).trunc.[usize]() };
+
+            if n_quads > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 0_usize), ptr_quads(quads), n_quads *% 128_usize); }
+            if n_shadows > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 1_usize), ptr_shadows(shadows), n_shadows *% 80_usize); }
+            if n_ul > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 2_usize), ptr_underlines(underlines), n_ul *% 64_usize); }
+            if n_mono > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 3_usize), ptr_monos(mono_sprites), n_mono *% 80_usize); }
+            if n_poly > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 4_usize), ptr_polys(poly_sprites), n_poly *% 96_usize); }
+            if n_path > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 5_usize), ptr_paths(path_verts), n_path *% 48_usize); }
+
+            _ = vk_c2(self.fn_reset_cmd, cmd_buf, 0_u64);
+            var cbbi: [32]u8 = [0_u8; 32];
+            w32(&mut cbbi, 0_usize, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+            w32(&mut cbbi, 16_usize, 1_u32);
+            _ = vk_c2(self.fn_begin_cmd, cmd_buf, ptr_mut_u8(&mut cbbi));
+
+            // Phase B: inline dirty uploads for R8 mono + all 12 poly pool slots
+            self.staging_off = 0_u64;
+            self.record_atlas_upload(0_usize, atlas_r8, atlas_r8_w, atlas_r8_h, atlas_r8_gen, true);
+            var ps_up: usize = 0_usize;
+            while ps_up < POLY_SLOT_COUNT {
+                let vk_slot = 1_usize +% ps_up;
+                let (sw, sh) = atlas_pool.slot_dims(ps_up);
+                let sgen = atlas_pool.slot_generation(ps_up);
+                let spx = atlas_pool.slot_pixels(ps_up);
+                if sw > 0_u32 && sh > 0_u32 && spx.len > 0_usize {
+                    let dirty_need = !(self.atlas_gen[vk_slot] == sgen && self.atlas_w[vk_slot] == sw && self.atlas_h[vk_slot] == sh && sgen != 0_u64 && self.atlas_init[vk_slot]);
+                    if dirty_need {
+                        let dr = atlas_pool.slot_dirty(ps_up);
+                        var can_sub = false;
+                        if self.atlas_init[vk_slot] && self.atlas_w[vk_slot] == sw && self.atlas_h[vk_slot] == sh
+                            && dr.w > 0_u32 && dr.h > 0_u32 && dr.x <= sw && dr.y <= sh
+                        {
+                            if dr.w <= sw - dr.x && dr.h <= sh - dr.y {
+                                can_sub = true;
+                            }
+                        }
+                        if can_sub {
+                            self.record_atlas_subrect_upload(vk_slot, spx, sw, sh, dr.x, dr.y, dr.w, dr.h, sgen, false);
+                        } else {
+                            self.record_atlas_upload(vk_slot, spx, sw, sh, sgen, false);
+                        }
+                    }
+                }
+                ps_up = ps_up +% 1_usize;
+            }
+
+            // Begin RenderPass
+            var clr: [16]u8 = [0_u8; 16];
+            let ca = clear_col.a;
+            wf32(&mut clr, 0_usize, clear_col.r * ca);
+            wf32(&mut clr, 4_usize, clear_col.g * ca);
+            wf32(&mut clr, 8_usize, clear_col.b * ca);
+            wf32(&mut clr, 12_usize, ca);
+
+            let fb_h = if fb_idx < 8_usize { self.framebuffers[fb_idx] } else { self.framebuffers[0_usize] };
+            var rpbi: [64]u8 = [0_u8; 64];
+            w32(&mut rpbi, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+            w64(&mut rpbi, 16_usize, self.render_pass);
+            w64(&mut rpbi, 24_usize, fb_h);
+            w32(&mut rpbi, 40_usize, self.swap_w);
+            w32(&mut rpbi, 44_usize, self.swap_h);
+            w32(&mut rpbi, 48_usize, 1_u32);
+            w64(&mut rpbi, 56_usize, ptr_mut_u8(&mut clr));
+            _ = vk_c3(self.fn_begin_rp, cmd_buf, ptr_mut_u8(&mut rpbi), 0_u64);
+
+            var vp: [24]u8 = [0_u8; 24];
+            wf32(&mut vp, 8_usize, self.swap_w.to_float.[f32]());
+            wf32(&mut vp, 12_usize, self.swap_h.to_float.[f32]());
+            wf32(&mut vp, 20_usize, 1.0_f32);
+            _ = vk_c4(self.fn_set_vp, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut vp));
+
+            var sc_rect: [16]u8 = [0_u8; 16];
+            w32(&mut sc_rect, 8_usize, self.swap_w);
+            w32(&mut sc_rect, 12_usize, self.swap_h);
+            _ = vk_c4(self.fn_set_sc, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut sc_rect));
+
+            var pc: [16]u8 = [0_u8; 16];
+            wf32(&mut pc, 0_usize, self.swap_w.to_float.[f32]());
+            wf32(&mut pc, 4_usize, self.swap_h.to_float.[f32]());
+            wf32(&mut pc, 8_usize, self.atlas_w[1_usize].to_float.[f32]());
+            wf32(&mut pc, 12_usize, self.atlas_h[1_usize].to_float.[f32]());
+            _ = vk_c6(self.fn_push_const, cmd_buf, self.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
+
+            // Exact `order: u32` k-way run-coalescing painter's merge with per-atlas PolySprite batching
+            var qi: usize = 0_usize;
+            var si: usize = 0_usize;
+            var ui: usize = 0_usize;
+            var mi: usize = 0_usize;
+            var pi_idx: usize = 0_usize;
+            var cur_pipe: usize = 99_usize;
+            var cur_poly_slot: usize = 99_usize;
+            loop {
+                var best_slot: usize = 99_usize;
+                var best_order: u32 = 0xFFFFFFFF_u32;
+                if si < n_shadows && si < shadows.len && shadows[si].order < best_order {
+                    best_order = shadows[si].order;
+                    best_slot = 1_usize;
+                }
+                if qi < n_quads && qi < quads.len && quads[qi].order < best_order {
+                    best_order = quads[qi].order;
+                    best_slot = 0_usize;
+                }
+                if pi_idx < n_poly && pi_idx < poly_sprites.len && poly_sprites[pi_idx].order < best_order {
+                    best_order = poly_sprites[pi_idx].order;
+                    best_slot = 4_usize;
+                }
+                if ui < n_ul && ui < underlines.len && underlines[ui].order < best_order {
+                    best_order = underlines[ui].order;
+                    best_slot = 2_usize;
+                }
+                if mi < n_mono && mi < mono_sprites.len && mono_sprites[mi].order < best_order {
+                    best_order = mono_sprites[mi].order;
+                    best_slot = 3_usize;
+                }
+                if best_slot == 99_usize {
+                    break;
+                }
+
+                var next_other_order: u32 = 0xFFFFFFFF_u32;
+                if best_slot != 1_usize && si < n_shadows && si < shadows.len && shadows[si].order < next_other_order {
+                    next_other_order = shadows[si].order;
+                }
+                if best_slot != 0_usize && qi < n_quads && qi < quads.len && quads[qi].order < next_other_order {
+                    next_other_order = quads[qi].order;
+                }
+                if best_slot != 4_usize && pi_idx < n_poly && pi_idx < poly_sprites.len && poly_sprites[pi_idx].order < next_other_order {
+                    next_other_order = poly_sprites[pi_idx].order;
+                }
+                if best_slot != 2_usize && ui < n_ul && ui < underlines.len && underlines[ui].order < next_other_order {
+                    next_other_order = underlines[ui].order;
+                }
+                if best_slot != 3_usize && mi < n_mono && mi < mono_sprites.len && mono_sprites[mi].order < next_other_order {
+                    next_other_order = mono_sprites[mi].order;
+                }
+
+                var run_start: usize = 0_usize;
+                var run_len: usize = 0_usize;
+                var run_poly_slot: usize = 0_usize;
+                if best_slot == 1_usize && si < n_shadows && si < shadows.len {
+                    run_start = si;
+                    si = si +% 1_usize;
+                    while si < n_shadows && si < shadows.len && shadows[si].order < next_other_order {
+                        si = si +% 1_usize;
+                    }
+                    run_len = si - run_start;
+                } else if best_slot == 0_usize && qi < n_quads && qi < quads.len {
+                    run_start = qi;
+                    qi = qi +% 1_usize;
+                    while qi < n_quads && qi < quads.len && quads[qi].order < next_other_order {
+                        qi = qi +% 1_usize;
+                    }
+                    run_len = qi - run_start;
+                } else if best_slot == 4_usize && pi_idx < n_poly && pi_idx < poly_sprites.len {
+                    run_poly_slot = atlas.atlas_id_to_slot(poly_sprites[pi_idx].atlas_id);
+                    run_start = pi_idx;
+                    pi_idx = pi_idx +% 1_usize;
+                    while pi_idx < n_poly && pi_idx < poly_sprites.len
+                        && poly_sprites[pi_idx].order < next_other_order
+                        && atlas.atlas_id_to_slot(poly_sprites[pi_idx].atlas_id) == run_poly_slot
+                    {
+                        pi_idx = pi_idx +% 1_usize;
+                    }
+                    run_len = pi_idx - run_start;
+                } else if best_slot == 2_usize && ui < n_ul && ui < underlines.len {
+                    run_start = ui;
+                    ui = ui +% 1_usize;
+                    while ui < n_ul && ui < underlines.len && underlines[ui].order < next_other_order {
+                        ui = ui +% 1_usize;
+                    }
+                    run_len = ui - run_start;
+                } else if best_slot == 3_usize && mi < n_mono && mi < mono_sprites.len {
+                    run_start = mi;
+                    mi = mi +% 1_usize;
+                    while mi < n_mono && mi < mono_sprites.len && mono_sprites[mi].order < next_other_order {
+                        mi = mi +% 1_usize;
+                    }
+                    run_len = mi - run_start;
+                } else {
+                    break;
+                }
+
+                if run_len > 0_usize && best_slot < 6_usize && self.pipelines[best_slot] != 0_u64 {
+                    if best_slot == 4_usize {
+                        if run_poly_slot < POLY_SLOT_COUNT {
+                            let vk_slot = 1_usize +% run_poly_slot;
+                            let (psw, psh) = atlas_pool.slot_dims(run_poly_slot);
+                            if psw > 0_u32 && psh > 0_u32 && self.atlas_init[vk_slot] && self.atlas_views[vk_slot] != 0_u64 {
+                                if cur_pipe != 4_usize {
+                                    _ = vk_c3(self.fn_bind_pipe, cmd_buf, 0_u64, self.pipelines[4_usize]);
+                                    cur_pipe = 4_usize;
+                                    cur_poly_slot = 99_usize;
+                                }
+                                if cur_poly_slot != run_poly_slot {
+                                    var pds_h = self.poly_desc_set_at(fi, run_poly_slot);
+                                    _ = vk_c8(self.fn_bind_ds, cmd_buf, 0_u64, self.pipe_layout, 0_u64, 1_u64, ptr_u64(&mut pds_h), 0_u64, 0_u64);
+                                    wf32(&mut pc, 8_usize, self.atlas_w[vk_slot].to_float.[f32]());
+                                    wf32(&mut pc, 12_usize, self.atlas_h[vk_slot].to_float.[f32]());
+                                    _ = vk_c6(self.fn_push_const, cmd_buf, self.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
+                                    cur_poly_slot = run_poly_slot;
+                                }
+                                _ = vk_c5(self.fn_draw, cmd_buf, 6_u64, run_len.widen.[u64](), 0_u64, run_start.widen.[u64]());
+                            }
+                        }
+                    } else if best_slot != 3_usize || (self.atlas_init[0_usize] && self.atlas_views[0_usize] != 0_u64) {
+                        if cur_pipe != best_slot {
+                            _ = vk_c3(self.fn_bind_pipe, cmd_buf, 0_u64, self.pipelines[best_slot]);
+                            var ds_h = self.desc_set_at(fi, best_slot);
+                            _ = vk_c8(self.fn_bind_ds, cmd_buf, 0_u64, self.pipe_layout, 0_u64, 1_u64, ptr_u64(&mut ds_h), 0_u64, 0_u64);
+                            cur_pipe = best_slot;
+                            cur_poly_slot = 99_usize;
+                        }
+                        _ = vk_c5(self.fn_draw, cmd_buf, 6_u64, run_len.widen.[u64](), 0_u64, run_start.widen.[u64]());
+                    }
+                }
+            }
+
+            if n_path > 0_usize && self.pipelines[5_usize] != 0_u64 {
+                _ = vk_c3(self.fn_bind_pipe, cmd_buf, 0_u64, self.pipelines[5_usize]);
+                var ds_p = self.desc_set_at(fi, 5_usize);
+                _ = vk_c8(self.fn_bind_ds, cmd_buf, 0_u64, self.pipe_layout, 0_u64, 1_u64, ptr_u64(&mut ds_p), 0_u64, 0_u64);
+                _ = vk_c5(self.fn_draw, cmd_buf, n_path.widen.[u64](), 1_u64, 0_u64, 0_u64);
+            }
+
+            _ = vk_c1(self.fn_end_rp, cmd_buf);
+            _ = vk_c1(self.fn_end_cmd, cmd_buf);
+
+            _ = vk_c3(self.fn_reset_fences, self.device, 1_u64, ptr_u64(&mut fence_h));
+
+            var wait_stage: u32 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            var wait_sem = sem_acq;
+            var sig_sem = if fb_idx < 8_usize { self.sem_done[fb_idx] } else { self.sem_done[0_usize] };
+            var cb_h = cmd_buf;
+            var sub: [72]u8 = [0_u8; 72];
+            w32(&mut sub, 0_usize, VK_STRUCTURE_TYPE_SUBMIT_INFO);
+            w32(&mut sub, 16_usize, 1_u32);
+            w64(&mut sub, 24_usize, ptr_u64(&mut wait_sem));
+            w64(&mut sub, 32_usize, ptr_u32(&mut wait_stage));
+            w32(&mut sub, 40_usize, 1_u32);
+            w64(&mut sub, 48_usize, ptr_u64(&mut cb_h));
+            w32(&mut sub, 56_usize, 1_u32);
+            w64(&mut sub, 64_usize, ptr_u64(&mut sig_sem));
+            if vk_c4(self.fn_submit, self.queue, 1_u64, ptr_mut_u8(&mut sub), fence_h).trunc.[i32]() != 0_i32 {
+                self.ready = false;
+                return false;
+            }
+
+            var sw_h = self.swapchain;
+            var pres_info: [64]u8 = [0_u8; 64];
+            w32(&mut pres_info, 0_usize, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+            w32(&mut pres_info, 16_usize, 1_u32);
+            w64(&mut pres_info, 24_usize, ptr_u64(&mut sig_sem));
+            w32(&mut pres_info, 32_usize, 1_u32);
+            w64(&mut pres_info, 40_usize, ptr_u64(&mut sw_h));
+            w64(&mut pres_info, 48_usize, ptr_u32(&mut img_idx));
+            let pres = vk_c2(self.fn_present, self.queue, ptr_mut_u8(&mut pres_info)).trunc.[i32]();
+            if pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || acq_suboptimal {
+                _ = self.recreate_swapchain(eff_w, eff_h);
+            }
+            self.cur_frame = (fi +% 1_usize) & 1_usize;
+            self.frame_count = self.frame_count +% 1_u64;
+            return true;
+        } else {
+            _ = self; _ = target_w; _ = target_h; _ = clear_col;
+            _ = quads; _ = shadows; _ = underlines;
+            _ = mono_sprites; _ = poly_sprites; _ = path_verts;
+            _ = atlas_r8; _ = atlas_r8_w; _ = atlas_r8_h; _ = atlas_r8_gen;
+            _ = atlas_pool;
             return false;
         }
     }
@@ -1658,21 +3117,33 @@ impl VulkanRenderer {
     pub fn destroy(self: *mut Self) {
         if self.device != 0_u64 {
             if self.fn_dev_wait_idle != 0_u64 { _ = vk_c1(self.fn_dev_wait_idle, self.device); }
-            if self.fence != 0_u64 && self.fn_destroy_fence != 0_u64 { _ = vk_c3(self.fn_destroy_fence, self.device, self.fence, 0_u64); }
-            if self.sem_avail != 0_u64 && self.fn_destroy_sem != 0_u64 { _ = vk_c3(self.fn_destroy_sem, self.device, self.sem_avail, 0_u64); }
-            if self.sem_done != 0_u64 && self.fn_destroy_sem != 0_u64 { _ = vk_c3(self.fn_destroy_sem, self.device, self.sem_done, 0_u64); }
+            var fi_d: usize = 0_usize;
+            while fi_d < MAX_FRAMES_IN_FLIGHT {
+                if self.fences[fi_d] != 0_u64 && self.fn_destroy_fence != 0_u64 { _ = vk_c3(self.fn_destroy_fence, self.device, self.fences[fi_d], 0_u64); }
+                if self.sem_avail[fi_d] != 0_u64 && self.fn_destroy_sem != 0_u64 { _ = vk_c3(self.fn_destroy_sem, self.device, self.sem_avail[fi_d], 0_u64); }
+                fi_d = fi_d +% 1_usize;
+            }
+            var sd_d: usize = 0_usize;
+            while sd_d < 8_usize {
+                if self.sem_done[sd_d] != 0_u64 && self.fn_destroy_sem != 0_u64 { _ = vk_c3(self.fn_destroy_sem, self.device, self.sem_done[sd_d], 0_u64); }
+                sd_d = sd_d +% 1_usize;
+            }
             if self.cmd_pool != 0_u64 && self.fn_destroy_cpool != 0_u64 { _ = vk_c3(self.fn_destroy_cpool, self.device, self.cmd_pool, 0_u64); }
             var i: usize = 0_usize;
             while i < 6_usize {
                 if self.pipelines[i] != 0_u64 && self.fn_destroy_pipe != 0_u64 { _ = vk_c3(self.fn_destroy_pipe, self.device, self.pipelines[i], 0_u64); }
-                if self.ssbo_bufs[i] != 0_u64 && self.fn_destroy_buf != 0_u64 { _ = vk_c3(self.fn_destroy_buf, self.device, self.ssbo_bufs[i], 0_u64); }
-                if self.ssbo_mems[i] != 0_u64 && self.fn_free_mem != 0_u64 { _ = vk_c3(self.fn_free_mem, self.device, self.ssbo_mems[i], 0_u64); }
                 i = i +% 1_usize;
+            }
+            var bi_d: usize = 0_usize;
+            while bi_d < 12_usize {
+                if self.ssbo_bufs[bi_d] != 0_u64 && self.fn_destroy_buf != 0_u64 { _ = vk_c3(self.fn_destroy_buf, self.device, self.ssbo_bufs[bi_d], 0_u64); }
+                if self.ssbo_mems[bi_d] != 0_u64 && self.fn_free_mem != 0_u64 { _ = vk_c3(self.fn_free_mem, self.device, self.ssbo_mems[bi_d], 0_u64); }
+                bi_d = bi_d +% 1_usize;
             }
             if self.staging_buf != 0_u64 && self.fn_destroy_buf != 0_u64 { _ = vk_c3(self.fn_destroy_buf, self.device, self.staging_buf, 0_u64); }
             if self.staging_mem != 0_u64 && self.fn_free_mem != 0_u64 { _ = vk_c3(self.fn_free_mem, self.device, self.staging_mem, 0_u64); }
             var ai: usize = 0_usize;
-            while ai < 2_usize {
+            while ai < ATLAS_SLOT_COUNT {
                 if self.atlas_views[ai] != 0_u64 && self.fn_destroy_view != 0_u64 { _ = vk_c3(self.fn_destroy_view, self.device, self.atlas_views[ai], 0_u64); }
                 if self.atlas_imgs[ai] != 0_u64 && self.fn_destroy_img != 0_u64 { _ = vk_c3(self.fn_destroy_img, self.device, self.atlas_imgs[ai], 0_u64); }
                 if self.atlas_mems[ai] != 0_u64 && self.fn_free_mem != 0_u64 { _ = vk_c3(self.fn_free_mem, self.device, self.atlas_mems[ai], 0_u64); }

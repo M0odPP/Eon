@@ -1,19 +1,26 @@
 module eon_text.ttf;
 
 // ============================================================================
-// Pure-Eon TrueType (.ttf) Parser (`libs/eon_text/src/ttf.eon`)
+// Pure-Eon TrueType / OpenType (.ttf/.otf/.ttc) Parser (`libs/eon_text/src/ttf.eon`)
 // 100% safe, `core/`-only, zero heap allocations, zero C dependencies.
-// Supports `sfnt` directory, `head`, `hhea`, `maxp`, `hmtx`, `cmap` (Format 4
-// and Format 12), `loca` (short & long), `glyf` (simple + compound glyphs
-// with 2x2 affine transform), and `kern` (Format 0 binary search).
+// Supports `sfnt` directory & TTC (`'ttcf'`) collections, `head`, `hhea`, `maxp`,
+// `hmtx`, `cmap` (Format 4 & 12), `loca` (short & long), `glyf` (simple + compound
+// glyphs with 2x2 affine transform), `name` (UTF-16BE + MacRoman), `OS/2`,
+// `GPOS` PairPos (Format 1 & 2, incl. ExtensionPos), `GSUB` `'tnum'` SingleSubst
+// (Format 1 & 2, incl. ExtensionSubst), and legacy `kern` (Format 0).
 // ============================================================================
 
 pub const MAX_GLYPH_POINTS: usize = 512_usize;
-pub const MAX_GLYPH_CONTOURS: usize = 64_usize;
+pub const MAX_GLYPH_CONTOURS: usize = 96_usize;
 pub const MAX_GLYPH_EDGES: usize = 1024_usize;
 
+pub const SFNT_TRUETYPE: u32     = 0x00010000_u32;
+pub const SFNT_APPLE_TRUE: u32   = 0x74727565_u32;
+pub const SFNT_OPENTYPE_CFF: u32 = 0x4F54544F_u32; // 'OTTO'
+pub const SFNT_TTC_MAGIC: u32    = 0x74746366_u32; // 'ttcf'
+
 @inline
-pub fn be_u8(data: *[u8], off: usize) -> u8 {
+pub fn be_u8(data: *[u8], off: usize) -> u8 @noalloc {
     if off < data.len {
         return data[off];
     }
@@ -21,7 +28,7 @@ pub fn be_u8(data: *[u8], off: usize) -> u8 {
 }
 
 @inline
-pub fn be_u16(data: *[u8], off: usize) -> u16 {
+pub fn be_u16(data: *[u8], off: usize) -> u16 @noalloc {
     if data.len < 2_usize || off > data.len - 2_usize {
         return 0_u16;
     }
@@ -29,30 +36,30 @@ pub fn be_u16(data: *[u8], off: usize) -> u16 {
 }
 
 @inline
-pub fn sign_i16_i32(v: i16) -> i32 {
+pub fn sign_i16_i32(v: i16) -> i32 @noalloc {
     let u = v.bitcast.[u16]().widen.[i32]();
     return if u >= 32768_i32 { u -% 65536_i32 } else { u };
 }
 
 @inline
-pub fn be_i16(data: *[u8], off: usize) -> i16 {
+pub fn be_i16(data: *[u8], off: usize) -> i16 @noalloc {
     return be_u16(data, off).bitcast.[i16]();
 }
 
 @inline
-pub fn be_i16_i32(data: *[u8], off: usize) -> i32 {
+pub fn be_i16_i32(data: *[u8], off: usize) -> i32 @noalloc {
     let u = be_u16(data, off).widen.[i32]();
     return if u >= 32768_i32 { u -% 65536_i32 } else { u };
 }
 
 @inline
-pub fn be_i8_i32(data: *[u8], off: usize) -> i32 {
+pub fn be_i8_i32(data: *[u8], off: usize) -> i32 @noalloc {
     let u = be_u8(data, off).widen.[i32]();
     return if u >= 128_i32 { u -% 256_i32 } else { u };
 }
 
 @inline
-pub fn be_u32(data: *[u8], off: usize) -> u32 {
+pub fn be_u32(data: *[u8], off: usize) -> u32 @noalloc {
     if data.len < 4_usize || off > data.len - 4_usize {
         return 0_u32;
     }
@@ -63,11 +70,119 @@ pub fn be_u32(data: *[u8], off: usize) -> u32 {
 }
 
 @inline
-pub fn tag4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+pub fn tag4(a: u8, b: u8, c: u8, d: u8) -> u32 @noalloc {
     return (a.widen.[u32]() << 24_u32)
         | (b.widen.[u32]() << 16_u32)
         | (c.widen.[u32]() << 8_u32)
         | d.widen.[u32]();
+}
+
+/// Return the number of font faces contained in `data` (`N` for `'ttcf'` TrueType
+/// Collections, `1` for single-face `.ttf`/`.otf`, `0` for invalid/truncated data).
+pub fn ttc_face_count(data: *[u8]) -> u32 @noalloc {
+    if data.len < 12_usize {
+        return 0_u32;
+    }
+    let magic = be_u32(data, 0_usize);
+    if magic == SFNT_TTC_MAGIC {
+        let maj = be_u16(data, 4_usize);
+        if maj != 1_u16 && maj != 2_u16 {
+            return 0_u32;
+        }
+        let n = be_u32(data, 8_usize);
+        let max_n = (data.len - 12_usize) / 4_usize;
+        if n.widen.[usize]() > max_n {
+            return 0_u32;
+        }
+        return n;
+    }
+    if magic == SFNT_TRUETYPE || magic == SFNT_APPLE_TRUE || magic == SFNT_OPENTYPE_CFF {
+        return 1_u32;
+    }
+    return 0_u32;
+}
+
+/// Fixed-capacity UTF-8 string decoded from SFNT `name` records (guaranteed valid UTF-8).
+pub struct FontStr {
+    pub bytes: [64]u8;
+    pub len: u8;
+}
+
+impl FontStr {
+    pub fn empty() -> FontStr @noalloc {
+        return FontStr.{
+            bytes: [0_u8; 64],
+            len: 0_u8,
+        };
+    }
+
+    pub view fn as_bytes(self: *Self) -> *[u8] @noalloc {
+        let n = self.len.widen.[usize]();
+        let cl = if n <= 64_usize { n } else { 64_usize };
+        return self.bytes[0_usize..cl];
+    }
+
+    pub fn is_empty(self: *Self) -> bool @noalloc {
+        return self.len == 0_u8;
+    }
+}
+
+/// Decoded SFNT `name` table metadata (IDs 1, 2, 4, 5, 13).
+pub struct FontNameMeta {
+    pub family: FontStr;
+    pub subfamily: FontStr;
+    pub full_name: FontStr;
+    pub version: FontStr;
+    pub license: FontStr;
+}
+
+impl FontNameMeta {
+    pub fn empty() -> FontNameMeta @noalloc {
+        return FontNameMeta.{
+            family: FontStr.empty(),
+            subfamily: FontStr.empty(),
+            full_name: FontStr.empty(),
+            version: FontStr.empty(),
+            license: FontStr.empty(),
+        };
+    }
+}
+
+/// Decoded OpenType `OS/2` table metrics and Unicode script coverage flags.
+pub struct FontOs2Meta {
+    pub valid: bool;
+    pub weight_class: u16;
+    pub width_class: u16;
+    pub fs_selection: u16;
+    pub typo_ascender: i16;
+    pub typo_descender: i16;
+    pub typo_line_gap: i16;
+    pub has_latin: bool;
+    pub has_cyrillic: bool;
+    pub has_greek: bool;
+    pub has_cjk: bool;
+    pub has_arabic: bool;
+    pub has_math: bool;
+}
+
+impl FontOs2Meta {
+    pub fn empty() -> FontOs2Meta @noalloc {
+        return FontOs2Meta.{
+            valid: false,
+            weight_class: 400_u16,
+            width_class: 5_u16,
+            fs_selection: 0_u16,
+            typo_ascender: 0_i16,
+            typo_descender: 0_i16,
+            typo_line_gap: 0_i16,
+            has_latin: false,
+            has_cyrillic: false,
+            has_greek: false,
+            has_cjk: false,
+            has_arabic: false,
+            has_math: false,
+        };
+    }
 }
 
 pub struct GlyphHMetrics {
@@ -105,6 +220,7 @@ pub struct OutlineBox {
 
 pub struct TtfFont {
     pub valid: bool;
+    pub is_cff_otf: bool;
     pub units_per_em: u16;
     pub index_to_loc_fmt: i16;
     pub ascent: i16;
@@ -128,12 +244,26 @@ pub struct TtfFont {
     pub len_kern: usize;
     pub off_kern_fmt0: usize;
     pub kern_num_pairs: u16;
+
+    // Extended SFNT / OpenType tables (Phase 3 Track E3)
+    pub off_name: usize;
+    pub len_name: usize;
+    pub off_os2: usize;
+    pub len_os2: usize;
+    pub off_gpos: usize;
+    pub len_gpos: usize;
+    pub gpos_kern_lookups: [4]usize;
+    pub gpos_kern_count: u8;
+    pub off_gsub: usize;
+    pub len_gsub: usize;
+    pub gsub_tnum_lookup: usize;
 }
 
 impl TtfFont {
-    pub fn empty() -> TtfFont {
+    pub fn empty() -> TtfFont @noalloc {
         return TtfFont.{
             valid: false,
+            is_cff_otf: false,
             units_per_em: 1000_u16,
             index_to_loc_fmt: 0_i16,
             ascent: 800_i16,
@@ -155,21 +285,62 @@ impl TtfFont {
             len_kern: 0_usize,
             off_kern_fmt0: 0_usize,
             kern_num_pairs: 0_u16,
+            off_name: 0_usize,
+            len_name: 0_usize,
+            off_os2: 0_usize,
+            len_os2: 0_usize,
+            off_gpos: 0_usize,
+            len_gpos: 0_usize,
+            gpos_kern_lookups: [0_usize; 4],
+            gpos_kern_count: 0_u8,
+            off_gsub: 0_usize,
+            len_gsub: 0_usize,
+            gsub_tnum_lookup: 0_usize,
         };
     }
 
-    pub fn parse(data: *[u8]) -> TtfFont {
-        var f = TtfFont.empty();
+    pub fn parse(data: *[u8]) -> TtfFont @noalloc {
+        return TtfFont.parse_ttc(data, 0_u32);
+    }
+
+    /// Parse face `face_index` from a `.ttc` TrueType Collection (or face `0` of a single `.ttf`/`.otf`).
+    pub fn parse_ttc(data: *[u8], face_index: u32) -> TtfFont @noalloc {
         if data.len < 12_usize {
+            return TtfFont.empty();
+        }
+        let magic = be_u32(data, 0_usize);
+        if magic == SFNT_TTC_MAGIC {
+            let n = ttc_face_count(data);
+            if face_index >= n {
+                return TtfFont.empty();
+            }
+            let off_pos = 12_usize +% face_index.widen.[usize]() *% 4_usize;
+            let face_off = be_u32(data, off_pos).widen.[usize]();
+            return TtfFont.parse_at_offset(data, face_off);
+        }
+        if face_index != 0_u32 {
+            return TtfFont.empty();
+        }
+        return TtfFont.parse_at_offset(data, 0_usize);
+    }
+
+    fn parse_at_offset(data: *[u8], dir_off: usize) -> TtfFont @noalloc {
+        var f = TtfFont.empty();
+        if dir_off > data.len || data.len - dir_off < 12_usize {
             return f;
         }
-        let sfnt = be_u32(data, 0_usize);
-        // Accept TrueType 1.0 (0x00010000) or Apple 'true' (0x74727565)
-        if sfnt != 0x00010000_u32 && sfnt != 0x74727565_u32 {
+        let sfnt = be_u32(data, dir_off);
+        // Accept TrueType 1.0 (0x00010000), Apple 'true' (0x74727565), or OpenType CFF 'OTTO' (0x4F54544F)
+        if sfnt == SFNT_OPENTYPE_CFF {
+            f.is_cff_otf = true;
+        } else if sfnt != SFNT_TRUETYPE && sfnt != SFNT_APPLE_TRUE {
             return f;
         }
-        let num_tables = be_u16(data, 4_usize).widen.[usize]();
-        if 12_usize +% num_tables *% 16_usize > data.len {
+        let num_tables = be_u16(data, dir_off +% 4_usize).widen.[usize]();
+        if num_tables > 4096_usize {
+            return f;
+        }
+        if 12_usize +% num_tables *% 16_usize > data.len - dir_off {
             return f;
         }
 
@@ -181,6 +352,10 @@ impl TtfFont {
         let t_loca = tag4(b'l', b'o', b'c', b'a');
         let t_glyf = tag4(b'g', b'l', b'y', b'f');
         let t_kern = tag4(b'k', b'e', b'r', b'n');
+        let t_name = tag4(b'n', b'a', b'm', b'e');
+        let t_os2  = tag4(b'O', b'S', b'/', b'2');
+        let t_gpos = tag4(b'G', b'P', b'O', b'S');
+        let t_gsub = tag4(b'G', b'S', b'U', b'B');
 
         var off_head: usize = 0_usize;
         var off_hhea: usize = 0_usize;
@@ -188,7 +363,7 @@ impl TtfFont {
 
         var ti: usize = 0_usize;
         while ti < num_tables {
-            let rec = 12_usize +% ti *% 16_usize;
+            let rec = dir_off +% 12_usize +% ti *% 16_usize;
             let tag = be_u32(data, rec);
             let toff = be_u32(data, rec +% 8_usize).widen.[usize]();
             let tlen = be_u32(data, rec +% 12_usize).widen.[usize]();
@@ -214,12 +389,27 @@ impl TtfFont {
                 } else if tag == t_kern && tlen >= 4_usize {
                     f.off_kern = toff;
                     f.len_kern = tlen;
+                } else if tag == t_name && tlen >= 6_usize {
+                    f.off_name = toff;
+                    f.len_name = tlen;
+                } else if tag == t_os2 && tlen >= 64_usize {
+                    f.off_os2 = toff;
+                    f.len_os2 = tlen;
+                } else if tag == t_gpos && tlen >= 10_usize {
+                    f.off_gpos = toff;
+                    f.len_gpos = tlen;
+                } else if tag == t_gsub && tlen >= 10_usize {
+                    f.off_gsub = toff;
+                    f.len_gsub = tlen;
                 }
             }
             ti = ti +% 1_usize;
         }
 
-        if off_head == 0_usize || off_hhea == 0_usize || off_maxp == 0_usize || f.off_cmap == 0_usize || f.off_loca == 0_usize || f.off_glyf == 0_usize {
+        if off_head == 0_usize || off_hhea == 0_usize || off_maxp == 0_usize || f.off_cmap == 0_usize {
+            return f;
+        }
+        if !f.is_cff_otf && (f.off_loca == 0_usize || f.off_glyf == 0_usize) {
             return f;
         }
 
@@ -279,18 +469,28 @@ impl TtfFont {
             }
         }
 
+        // Pre-resolve GPOS 'kern' PairPos lookup offset(s) (O(log N) shaping time, zero alloc)
+        if f.off_gpos != 0_usize && f.len_gpos >= 10_usize {
+            resolve_gpos_kern_lookups(data, &mut f);
+        }
+
+        // Pre-resolve GSUB 'tnum' SingleSubst lookup offset
+        if f.off_gsub != 0_usize && f.len_gsub >= 10_usize {
+            resolve_gsub_tnum_lookup(data, &mut f);
+        }
+
         f.valid = true;
         return f;
     }
 
     @inline
-    pub fn scale_for_px(self: *Self, px_size: f32) -> f32 {
+    pub fn scale_for_px(self: *Self, px_size: f32) -> f32 @noalloc {
         let upm = self.units_per_em.widen.[u32]().to_float.[f32]();
         if upm <= 0.0_f32 { return 1.0_f32; }
         return px_size / upm;
     }
 
-    pub fn line_metrics(self: *Self, px_size: f32) -> LineMetrics {
+    pub fn line_metrics(self: *Self, px_size: f32) -> LineMetrics @noalloc {
         let sc = self.scale_for_px(px_size);
         let asc = sign_i16_i32(self.ascent).to_float.[f32]() * sc;
         let desc = sign_i16_i32(self.descent).to_float.[f32]() * sc;
@@ -303,7 +503,7 @@ impl TtfFont {
         };
     }
 
-    pub fn glyph_index(self: *Self, data: *[u8], cp: u32) -> u16 {
+    pub fn glyph_index(self: *Self, data: *[u8], cp: u32) -> u16 @noalloc {
         if !self.valid { return 0_u16; }
 
         // Try Format 12 (full Unicode 32-bit binary search) first
@@ -369,7 +569,12 @@ impl TtfFont {
         return 0_u16;
     }
 
-    pub fn hmetrics(self: *Self, data: *[u8], gid: u16) -> GlyphHMetrics {
+    /// Return true if `cmap` maps `sample_cp` to a real glyph (not `.notdef` 0).
+    pub fn has_script_coverage(self: *Self, data: *[u8], sample_cp: u32) -> bool @noalloc {
+        return self.glyph_index(data, sample_cp) != 0_u16;
+    }
+
+    pub fn hmetrics(self: *Self, data: *[u8], gid: u16) -> GlyphHMetrics @noalloc {
         if !self.valid || self.num_hmetrics == 0_u16 {
             return GlyphHMetrics.{ advance_width: 0_u16, lsb: 0_i16 };
         }
@@ -390,9 +595,236 @@ impl TtfFont {
         };
     }
 
-    pub fn kern_advance(self: *Self, data: *[u8], left_gid: u16, right_gid: u16) -> i16 {
+    /// Parse SFNT `name` table (Format 0/1) extracting Family (1), Subfamily (2),
+    /// Full Name (4), Version (5), and License (13), preferring Windows UTF-16BE (3/1)
+    /// with MacRoman (1/0) fallback. Zero heap allocations, strict bounds checks.
+    pub fn read_name_meta(self: *Self, data: *[u8]) -> FontNameMeta @noalloc {
+        var meta = FontNameMeta.empty();
+        if !self.valid || self.off_name == 0_usize || self.len_name < 6_usize {
+            return meta;
+        }
+        if self.off_name > data.len || self.len_name > data.len - self.off_name {
+            return meta;
+        }
+        let base = self.off_name;
+        let table_end = base +% self.len_name;
+        let fmt = be_u16(data, base);
+        if fmt != 0_u16 && fmt != 1_u16 {
+            return meta;
+        }
+        let count = be_u16(data, base +% 2_usize).widen.[usize]();
+        let str_off_rel = be_u16(data, base +% 4_usize).widen.[usize]();
+        if str_off_rel > self.len_name {
+            return meta;
+        }
+        let str_base = base +% str_off_rel;
+        let str_space = self.len_name - str_off_rel;
+
+        var best_prio: [5]u8 = [0_u8; 5];
+        var ri: usize = 0_usize;
+        while ri < count {
+            let rec = base +% 6_usize +% ri *% 12_usize;
+            if rec +% 12_usize > table_end {
+                break;
+            }
+            let pid = be_u16(data, rec);
+            let eid = be_u16(data, rec +% 2_usize);
+            let lid = be_u16(data, rec +% 4_usize);
+            let nid = be_u16(data, rec +% 6_usize);
+            let slen = be_u16(data, rec +% 8_usize).widen.[usize]();
+            let soff = be_u16(data, rec +% 10_usize).widen.[usize]();
+
+            var slot: usize = 99_usize;
+            if nid == 1_u16 {
+                slot = 0_usize;
+            } else if nid == 2_u16 {
+                slot = 1_usize;
+            } else if nid == 4_u16 {
+                slot = 2_usize;
+            } else if nid == 5_u16 {
+                slot = 3_usize;
+            } else if nid == 13_u16 {
+                slot = 4_usize;
+            }
+
+            if slot < 5_usize && soff <= str_space && slen <= str_space - soff {
+                var prio: u8 = 0_u8;
+                var is_utf16 = false;
+                if pid == 3_u16 && (eid == 1_u16 || eid == 10_u16) {
+                    prio = if lid == 0x0409_u16 { 5_u8 } else { 4_u8 };
+                    is_utf16 = true;
+                } else if pid == 0_u16 {
+                    prio = 3_u8;
+                    is_utf16 = true;
+                } else if pid == 1_u16 && eid == 0_u16 {
+                    prio = if lid == 0_u16 { 2_u8 } else { 1_u8 };
+                    is_utf16 = false;
+                }
+
+                if prio > best_prio[slot] {
+                    let sabs = str_base +% soff;
+                    var decoded = FontStr.empty();
+                    if is_utf16 {
+                        decode_utf16be_to_font_str(data, sabs, slen, &mut decoded);
+                    } else {
+                        decode_macroman_to_font_str(data, sabs, slen, &mut decoded);
+                    }
+                    if decoded.len > 0_u8 {
+                        best_prio[slot] = prio;
+                        if slot == 0_usize {
+                            meta.family = decoded;
+                        } else if slot == 1_usize {
+                            meta.subfamily = decoded;
+                        } else if slot == 2_usize {
+                            meta.full_name = decoded;
+                        } else if slot == 3_usize {
+                            meta.version = decoded;
+                        } else {
+                            meta.license = decoded;
+                        }
+                    }
+                }
+            }
+            ri = ri +% 1_usize;
+        }
+        return meta;
+    }
+
+    /// Parse OpenType `OS/2` table metrics and `ulUnicodeRange1..4` script coverage flags.
+    pub fn read_os2_meta(self: *Self, data: *[u8]) -> FontOs2Meta @noalloc {
+        var meta = FontOs2Meta.empty();
+        if !self.valid || self.off_os2 == 0_usize || self.len_os2 < 64_usize {
+            return meta;
+        }
+        if self.off_os2 > data.len || self.len_os2 > data.len - self.off_os2 {
+            return meta;
+        }
+        let base = self.off_os2;
+        meta.valid = true;
+        meta.weight_class = be_u16(data, base +% 4_usize);
+        meta.width_class = be_u16(data, base +% 6_usize);
+        meta.fs_selection = be_u16(data, base +% 62_usize);
+        if self.len_os2 >= 74_usize {
+            meta.typo_ascender = be_i16(data, base +% 68_usize);
+            meta.typo_descender = be_i16(data, base +% 70_usize);
+            meta.typo_line_gap = be_i16(data, base +% 72_usize);
+        }
+        let r1 = be_u32(data, base +% 42_usize);
+        let r2 = be_u32(data, base +% 46_usize);
+        meta.has_latin = (r1 & 1_u32) != 0_u32;                  // bit 0: Basic Latin
+        meta.has_greek = (r1 & (1_u32 << 7_u32)) != 0_u32;       // bit 7: Greek and Coptic
+        meta.has_cyrillic = (r1 & (1_u32 << 9_u32)) != 0_u32;    // bit 9: Cyrillic
+        meta.has_arabic = (r1 & (1_u32 << 13_u32)) != 0_u32;     // bit 13: Arabic
+        meta.has_math = (r2 & (1_u32 << 6_u32)) != 0_u32;        // bit 38: Mathematical Operators
+        let cjk_mask: u32 = (1_u32 << 16_u32)  // bit 48: CJK Symbols & Punctuation
+            | (1_u32 << 17_u32)                // bit 49: Hiragana
+            | (1_u32 << 18_u32)                // bit 50: Katakana
+            | (1_u32 << 27_u32)                // bit 59: CJK Unified Ideographs
+            | (1_u32 << 29_u32);               // bit 61: CJK Compatibility Ideographs
+        meta.has_cjk = (r2 & cjk_mask) != 0_u32;
+        return meta;
+    }
+
+    /// Apply OpenType `GSUB` `'tnum'` SingleSubst (Format 1 & Format 2) to `gid`.
+    /// Returns the tabular glyph ID if matched, or `gid` unchanged if absent.
+    pub fn subst_tnum(self: *Self, data: *[u8], gid: u16) -> u16 @noalloc {
+        if !self.valid || self.gsub_tnum_lookup == 0_usize || self.off_gsub == 0_usize {
+            return gid;
+        }
+        if self.off_gsub > data.len || self.len_gsub > data.len - self.off_gsub {
+            return gid;
+        }
+        let table_end = self.off_gsub +% self.len_gsub;
+        let lookup_abs = self.gsub_tnum_lookup;
+        if lookup_abs >= table_end || table_end - lookup_abs < 6_usize {
+            return gid;
+        }
+        let ltype = be_u16(data, lookup_abs);
+        let sub_cnt = be_u16(data, lookup_abs +% 4_usize).widen.[usize]();
+        let max_subs = if sub_cnt <= 256_usize { sub_cnt } else { 256_usize };
+        var si: usize = 0_usize;
+        while si < max_subs {
+            let off_pos = lookup_abs +% 6_usize +% si *% 2_usize;
+            if off_pos +% 2_usize > table_end {
+                break;
+            }
+            let sub_rel = be_u16(data, off_pos).widen.[usize]();
+            var sub_abs = lookup_abs +% sub_rel;
+            var ok_sub = false;
+            if ltype == 1_u16 {
+                ok_sub = sub_abs < table_end;
+            } else if ltype == 7_u16 && sub_abs < table_end && table_end - sub_abs >= 8_usize {
+                // GSUB ExtensionSubst Format 1 wrapping SingleSubst (type 1)
+                let ext_fmt = be_u16(data, sub_abs);
+                let ext_type = be_u16(data, sub_abs +% 2_usize);
+                let ext_rel = be_u32(data, sub_abs +% 4_usize).widen.[usize]();
+                if ext_fmt == 1_u16 && ext_type == 1_u16 && ext_rel <= table_end - sub_abs {
+                    sub_abs = sub_abs +% ext_rel;
+                    ok_sub = sub_abs < table_end;
+                }
+            }
+            if ok_sub && sub_abs < table_end && table_end - sub_abs >= 6_usize {
+                let sfmt = be_u16(data, sub_abs);
+                let cov_rel = be_u16(data, sub_abs +% 2_usize).widen.[usize]();
+                if cov_rel <= table_end - sub_abs {
+                    let cov_idx = coverage_index(data, sub_abs +% cov_rel, gid, table_end);
+                    if cov_idx >= 0_i32 {
+                        if sfmt == 1_u16 {
+                            let delta = be_u16(data, sub_abs +% 4_usize);
+                            let out_gid = gid +% delta;
+                            if self.num_glyphs == 0_u16 || out_gid < self.num_glyphs {
+                                return out_gid;
+                            }
+                            return gid;
+                        } else if sfmt == 2_u16 {
+                            let gcnt = be_u16(data, sub_abs +% 4_usize).widen.[usize]();
+                            let ci_u = cov_idx.bitcast.[u32]().widen.[usize]();
+                            let gpos = sub_abs +% 6_usize +% ci_u *% 2_usize;
+                            if ci_u < gcnt && gpos +% 2_usize <= table_end {
+                                let out_gid = be_u16(data, gpos);
+                                if self.num_glyphs == 0_u16 || out_gid < self.num_glyphs {
+                                    return out_gid;
+                                }
+                            }
+                            return gid;
+                        }
+                    }
+                }
+            }
+            si = si +% 1_usize;
+        }
+        return gid;
+    }
+
+    /// Return horizontal kerning adjustment (in font design units) between `left_gid` and `right_gid`.
+    /// Queries OpenType `GPOS` PairPos (`'kern'` feature, Format 1 & Format 2) first, falling back
+    /// to legacy TrueType `kern` Format 0 when no GPOS PairPos entry matches.
+    pub fn kern_advance(self: *Self, data: *[u8], left_gid: u16, right_gid: u16) -> i32 @noalloc {
+        if self.gpos_kern_count > 0_u8 && self.off_gpos != 0_usize && self.off_gpos <= data.len && self.len_gpos <= data.len - self.off_gpos {
+            let table_end = self.off_gpos +% self.len_gpos;
+            var matched_any = false;
+            var gpos_total: i32 = 0_i32;
+            let n_lk = self.gpos_kern_count.widen.[usize]();
+            let lim = if n_lk <= 4_usize { n_lk } else { 4_usize };
+            var li: usize = 0_usize;
+            while li < lim {
+                let l_abs = self.gpos_kern_lookups[li];
+                if l_abs != 0_usize {
+                    let m = gpos_eval_lookup(data, l_abs, table_end, left_gid, right_gid);
+                    if m.matched {
+                        matched_any = true;
+                        gpos_total = gpos_total +% m.x_adv;
+                    }
+                }
+                li = li +% 1_usize;
+            }
+            if matched_any {
+                return gpos_total;
+            }
+        }
+
         if self.off_kern_fmt0 == 0_usize || self.kern_num_pairs == 0_u16 {
-            return 0_i16;
+            return 0_i32;
         }
         let target: u32 = (left_gid.widen.[u32]() << 16_u32) | right_gid.widen.[u32]();
         var lo: usize = 0_usize;
@@ -406,14 +838,14 @@ impl TtfFont {
             } else if k > target {
                 hi = mid;
             } else {
-                return be_i16(data, off +% 4_usize);
+                return be_i16_i32(data, off +% 4_usize);
             }
         }
-        return 0_i16;
+        return 0_i32;
     }
 
     fn glyph_data_range(self: *Self, data: *[u8], gid: u16, out_start: *mut usize, out_end: *mut usize) -> bool {
-        if gid >= self.num_glyphs {
+        if self.is_cff_otf || self.off_loca == 0_usize || self.off_glyf == 0_usize || gid >= self.num_glyphs {
             return false;
         }
         let g = gid.widen.[usize]();
@@ -448,9 +880,10 @@ impl TtfFont {
         var min_yf: f32 = 1.0e9_f32;
         var max_xf: f32 = -1.0e9_f32;
         var max_yf: f32 = -1.0e9_f32;
+        var visited: u32 = 0_u32;
         self.extract_glyph_transformed(
             data, gid, scale, 1.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32, 0_u8,
-            curves, &mut count, &mut min_xf, &mut min_yf, &mut max_xf, &mut max_yf,
+            &mut visited, curves, &mut count, &mut min_xf, &mut min_yf, &mut max_xf, &mut max_yf,
         );
         if count == 0_usize || max_xf <= min_xf || max_yf <= min_yf {
             return OutlineBox.{
@@ -477,6 +910,7 @@ impl TtfFont {
         m00: f32, m01: f32, m10: f32, m11: f32,
         tx: f32, ty: f32,
         depth: u8,
+        visited: *mut u32,
         curves: *mut [OutlineCurve],
         count: *mut usize,
         min_xf: *mut f32,
@@ -484,7 +918,8 @@ impl TtfFont {
         max_xf: *mut f32,
         max_yf: *mut f32,
     ) {
-        if depth >= 6_u8 { return; }
+        if depth >= 6_u8 || visited.* >= 256_u32 || count.* >= curves.len { return; }
+        visited.* = visited.* +% 1_u32;
         var gstart: usize = 0_usize;
         var gend: usize = 0_usize;
         if !self.glyph_data_range(data, gid, &mut gstart, &mut gend) {
@@ -505,6 +940,7 @@ impl TtfFont {
             // Compound glyph: iterate component descriptors
             var pos = gstart +% 10_usize;
             while pos +% 4_usize <= gend {
+                if visited.* >= 256_u32 || count.* >= curves.len { break; }
                 let flags = be_u16(data, pos);
                 let comp_gid = be_u16(data, pos +% 2_usize);
                 pos = pos +% 4_usize;
@@ -563,7 +999,7 @@ impl TtfFont {
 
                 self.extract_glyph_transformed(
                     data, comp_gid, scale, nm00, nm01, nm10, nm11, ntx, nty, depth +% 1_u8,
-                    curves, count, min_xf, min_yf, max_xf, max_yf,
+                    visited, curves, count, min_xf, min_yf, max_xf, max_yf,
                 );
                 if (flags & 0x0020_u16) == 0_u16 {
                     break;
@@ -593,7 +1029,7 @@ impl TtfFont {
         let end_pts_off = gstart +% 10_usize;
         if end_pts_off +% num_contours *% 2_usize +% 2_usize > gend { return; }
 
-        var end_pts: [64]usize = [0_usize; 64];
+        var end_pts: [96]usize = [0_usize; 96];
         var ci: usize = 0_usize;
         while ci < num_contours {
             end_pts[ci] = be_u16(data, end_pts_off +% ci *% 2_usize).widen.[usize]();
@@ -788,4 +1224,546 @@ fn ceil_i32(x: f32) -> i32 {
         return i +| 1_i32;
     }
     return i;
+}
+
+// ============================================================================
+// Internal `name`, `GPOS` PairPos & `GSUB` `'tnum'` Zero-Alloc Helpers
+// ============================================================================
+
+const MAC_ROMAN_HIGH: [128]u16 = [
+    0x00C4_u16, 0x00C5_u16, 0x00C7_u16, 0x00C9_u16, 0x00D1_u16, 0x00D6_u16, 0x00DC_u16, 0x00E1_u16,
+    0x00E0_u16, 0x00E2_u16, 0x00E4_u16, 0x00E3_u16, 0x00E5_u16, 0x00E7_u16, 0x00E9_u16, 0x00E8_u16,
+    0x00EA_u16, 0x00EB_u16, 0x00ED_u16, 0x00EC_u16, 0x00EE_u16, 0x00EF_u16, 0x00F1_u16, 0x00F3_u16,
+    0x00F2_u16, 0x00F4_u16, 0x00F6_u16, 0x00F5_u16, 0x00FA_u16, 0x00F9_u16, 0x00FB_u16, 0x00FC_u16,
+    0x2020_u16, 0x00B0_u16, 0x00A2_u16, 0x00A3_u16, 0x00A7_u16, 0x2022_u16, 0x00B6_u16, 0x00DF_u16,
+    0x00AE_u16, 0x00A9_u16, 0x2122_u16, 0x00B4_u16, 0x00A8_u16, 0x2260_u16, 0x00C6_u16, 0x00D8_u16,
+    0x221E_u16, 0x00B1_u16, 0x2264_u16, 0x2265_u16, 0x00A5_u16, 0x00B5_u16, 0x2202_u16, 0x2211_u16,
+    0x220F_u16, 0x03C0_u16, 0x222B_u16, 0x00AA_u16, 0x00BA_u16, 0x03A9_u16, 0x00E6_u16, 0x00F8_u16,
+    0x00BF_u16, 0x00A1_u16, 0x00AC_u16, 0x221A_u16, 0x0192_u16, 0x2248_u16, 0x2206_u16, 0x00AB_u16,
+    0x00BB_u16, 0x2026_u16, 0x00A0_u16, 0x00C0_u16, 0x00C3_u16, 0x00D5_u16, 0x0152_u16, 0x0153_u16,
+    0x2013_u16, 0x2014_u16, 0x201C_u16, 0x201D_u16, 0x2018_u16, 0x2019_u16, 0x00F7_u16, 0x25CA_u16,
+    0x00FF_u16, 0x0178_u16, 0x2044_u16, 0x20AC_u16, 0x2039_u16, 0x203A_u16, 0xFB01_u16, 0xFB02_u16,
+    0x2021_u16, 0x00B7_u16, 0x201A_u16, 0x201E_u16, 0x2030_u16, 0x00C2_u16, 0x00CA_u16, 0x00C1_u16,
+    0x00CB_u16, 0x00C8_u16, 0x00CD_u16, 0x00CE_u16, 0x00CF_u16, 0x00CC_u16, 0x00D3_u16, 0x00D4_u16,
+    0xF8FF_u16, 0x00D2_u16, 0x00DA_u16, 0x00DB_u16, 0x00D9_u16, 0x0131_u16, 0x02C6_u16, 0x02DC_u16,
+    0x00AF_u16, 0x02D8_u16, 0x02D9_u16, 0x02DA_u16, 0x00B8_u16, 0x02DD_u16, 0x02DB_u16, 0x02C7_u16,
+];
+
+fn font_str_push_cp(dst: *mut FontStr, cp: u32) -> bool @noalloc {
+    let cur = dst.len.widen.[usize]();
+    if cp < 0x80_u32 {
+        if cur >= 64_usize { return false; }
+        dst.bytes[cur] = cp.trunc.[u8]();
+        dst.len = (cur + 1_usize).trunc.[u8]();
+        return true;
+    }
+    if cp < 0x800_u32 {
+        if cur > 62_usize { return false; }
+        dst.bytes[cur] = (0xC0_u32 | (cp >> 6_u32)).trunc.[u8]();
+        dst.bytes[cur + 1_usize] = (0x80_u32 | (cp & 0x3F_u32)).trunc.[u8]();
+        dst.len = (cur + 2_usize).trunc.[u8]();
+        return true;
+    }
+    if cp < 0x10000_u32 {
+        if cur > 61_usize { return false; }
+        dst.bytes[cur] = (0xE0_u32 | (cp >> 12_u32)).trunc.[u8]();
+        dst.bytes[cur + 1_usize] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)).trunc.[u8]();
+        dst.bytes[cur + 2_usize] = (0x80_u32 | (cp & 0x3F_u32)).trunc.[u8]();
+        dst.len = (cur + 3_usize).trunc.[u8]();
+        return true;
+    }
+    if cp <= 0x10FFFF_u32 {
+        if cur > 60_usize { return false; }
+        dst.bytes[cur] = (0xF0_u32 | (cp >> 18_u32)).trunc.[u8]();
+        dst.bytes[cur + 1_usize] = (0x80_u32 | ((cp >> 12_u32) & 0x3F_u32)).trunc.[u8]();
+        dst.bytes[cur + 2_usize] = (0x80_u32 | ((cp >> 6_u32) & 0x3F_u32)).trunc.[u8]();
+        dst.bytes[cur + 3_usize] = (0x80_u32 | (cp & 0x3F_u32)).trunc.[u8]();
+        dst.len = (cur + 4_usize).trunc.[u8]();
+        return true;
+    }
+    return false;
+}
+
+fn decode_utf16be_to_font_str(data: *[u8], off: usize, slen: usize, dst: *mut FontStr) @noalloc {
+    var pos: usize = 0_usize;
+    while pos +% 2_usize <= slen {
+        let u1 = be_u16(data, off +% pos);
+        pos = pos +% 2_usize;
+        var cp: u32 = u1.widen.[u32]();
+        if u1 >= 0xD800_u16 && u1 <= 0xDBFF_u16 {
+            if pos +% 2_usize <= slen {
+                let u2 = be_u16(data, off +% pos);
+                if u2 >= 0xDC00_u16 && u2 <= 0xDFFF_u16 {
+                    pos = pos +% 2_usize;
+                    let hi = (u1 - 0xD800_u16).widen.[u32]();
+                    let lo = (u2 - 0xDC00_u16).widen.[u32]();
+                    cp = 0x10000_u32 +% (hi << 10_u32) +% lo;
+                } else {
+                    cp = 0xFFFD_u32;
+                }
+            } else {
+                cp = 0xFFFD_u32;
+            }
+        } else if u1 >= 0xDC00_u16 && u1 <= 0xDFFF_u16 {
+            cp = 0xFFFD_u32;
+        }
+        if cp == 0_u32 {
+            break;
+        }
+        if !font_str_push_cp(dst, cp) {
+            break;
+        }
+    }
+}
+
+fn decode_macroman_to_font_str(data: *[u8], off: usize, slen: usize, dst: *mut FontStr) @noalloc {
+    var pos: usize = 0_usize;
+    while pos < slen {
+        let b = be_u8(data, off +% pos);
+        pos = pos +% 1_usize;
+        if b == 0_u8 {
+            break;
+        }
+        let cp: u32 = if b < 0x80_u8 {
+            b.widen.[u32]()
+        } else {
+            let idx = (b - 0x80_u8).widen.[usize]();
+            MAC_ROMAN_HIGH[idx].widen.[u32]()
+        };
+        if !font_str_push_cp(dst, cp) {
+            break;
+        }
+    }
+}
+
+fn coverage_index(data: *[u8], cov_abs: usize, gid: u16, table_end: usize) -> i32 @noalloc {
+    if cov_abs >= table_end || table_end - cov_abs < 4_usize || table_end > data.len {
+        return -1_i32;
+    }
+    let fmt = be_u16(data, cov_abs);
+    let cnt = be_u16(data, cov_abs +% 2_usize).widen.[usize]();
+    let body = cov_abs +% 4_usize;
+    if fmt == 1_u16 {
+        let max_cnt = (table_end - body) / 2_usize;
+        let n = if cnt <= max_cnt { cnt } else { max_cnt };
+        var lo: usize = 0_usize;
+        var hi: usize = n;
+        while lo < hi {
+            let mid = lo +% ((hi - lo) >> 1_usize);
+            let g = be_u16(data, body +% mid *% 2_usize);
+            if gid < g {
+                hi = mid;
+            } else if gid > g {
+                lo = mid +% 1_usize;
+            } else {
+                return mid.trunc.[i32]();
+            }
+        }
+        return -1_i32;
+    }
+    if fmt == 2_u16 {
+        let max_cnt = (table_end - body) / 6_usize;
+        let n = if cnt <= max_cnt { cnt } else { max_cnt };
+        var lo: usize = 0_usize;
+        var hi: usize = n;
+        while lo < hi {
+            let mid = lo +% ((hi - lo) >> 1_usize);
+            let rec = body +% mid *% 6_usize;
+            let sg = be_u16(data, rec);
+            let eg = be_u16(data, rec +% 2_usize);
+            if gid < sg {
+                hi = mid;
+            } else if gid > eg {
+                lo = mid +% 1_usize;
+            } else {
+                let start_cov = be_u16(data, rec +% 4_usize).widen.[i32]();
+                return start_cov +% (gid - sg).widen.[i32]();
+            }
+        }
+        return -1_i32;
+    }
+    return -1_i32;
+}
+
+fn class_def_get(data: *[u8], cd_abs: usize, gid: u16, table_end: usize) -> u16 @noalloc {
+    if cd_abs >= table_end || table_end - cd_abs < 4_usize || table_end > data.len {
+        return 0_u16;
+    }
+    let fmt = be_u16(data, cd_abs);
+    if fmt == 1_u16 {
+        if table_end - cd_abs < 6_usize {
+            return 0_u16;
+        }
+        let start_gid = be_u16(data, cd_abs +% 2_usize);
+        let cnt = be_u16(data, cd_abs +% 4_usize).widen.[usize]();
+        if gid < start_gid {
+            return 0_u16;
+        }
+        let idx = (gid - start_gid).widen.[usize]();
+        let body = cd_abs +% 6_usize;
+        let max_cnt = (table_end - body) / 2_usize;
+        if idx < cnt && idx < max_cnt {
+            return be_u16(data, body +% idx *% 2_usize);
+        }
+        return 0_u16;
+    }
+    if fmt == 2_u16 {
+        let cnt = be_u16(data, cd_abs +% 2_usize).widen.[usize]();
+        let body = cd_abs +% 4_usize;
+        let max_cnt = (table_end - body) / 6_usize;
+        let n = if cnt <= max_cnt { cnt } else { max_cnt };
+        var lo: usize = 0_usize;
+        var hi: usize = n;
+        while lo < hi {
+            let mid = lo +% ((hi - lo) >> 1_usize);
+            let rec = body +% mid *% 6_usize;
+            let sg = be_u16(data, rec);
+            let eg = be_u16(data, rec +% 2_usize);
+            if gid < sg {
+                hi = mid;
+            } else if gid > eg {
+                lo = mid +% 1_usize;
+            } else {
+                return be_u16(data, rec +% 4_usize);
+            }
+        }
+        return 0_u16;
+    }
+    return 0_u16;
+}
+
+@inline
+fn value_record_size(vfmt: u16) -> usize @noalloc {
+    var bits = vfmt & 0x00FF_u16;
+    var count: usize = 0_usize;
+    while bits != 0_u16 {
+        if (bits & 1_u16) != 0_u16 {
+            count = count +% 1_usize;
+        }
+        bits = bits >> 1_u16;
+    }
+    return count *% 2_usize;
+}
+
+@inline
+fn value_record_x_advance(data: *[u8], rec_off: usize, vfmt: u16, table_end: usize) -> i32 @noalloc {
+    if (vfmt & 0x0004_u16) == 0_u16 {
+        return 0_i32;
+    }
+    var rel: usize = 0_usize;
+    if (vfmt & 0x0001_u16) != 0_u16 { rel = rel +% 2_usize; }
+    if (vfmt & 0x0002_u16) != 0_u16 { rel = rel +% 2_usize; }
+    if rec_off > table_end || table_end - rec_off < rel +% 2_usize {
+        return 0_i32;
+    }
+    return be_i16_i32(data, rec_off +% rel);
+}
+
+struct GposPairMatch {
+    matched: bool;
+    x_adv: i32;
+}
+
+fn gpos_eval_pairpos_subtable(
+    data: *[u8],
+    sub_abs: usize,
+    table_end: usize,
+    left_gid: u16,
+    right_gid: u16,
+) -> GposPairMatch @noalloc {
+    let miss = GposPairMatch.{ matched: false, x_adv: 0_i32 };
+    if sub_abs >= table_end || table_end - sub_abs < 10_usize {
+        return miss;
+    }
+    let pos_fmt = be_u16(data, sub_abs);
+    let cov_rel = be_u16(data, sub_abs +% 2_usize).widen.[usize]();
+    let vfmt1 = be_u16(data, sub_abs +% 4_usize);
+    let vfmt2 = be_u16(data, sub_abs +% 6_usize);
+    let sz1 = value_record_size(vfmt1);
+    let sz2 = value_record_size(vfmt2);
+
+    if cov_rel > table_end - sub_abs {
+        return miss;
+    }
+    let cov_idx = coverage_index(data, sub_abs +% cov_rel, left_gid, table_end);
+    if cov_idx < 0_i32 {
+        return miss;
+    }
+
+    if pos_fmt == 1_u16 {
+        let pair_set_cnt = be_u16(data, sub_abs +% 8_usize).widen.[usize]();
+        let ci_u = cov_idx.bitcast.[u32]().widen.[usize]();
+        let ps_off_pos = sub_abs +% 10_usize +% ci_u *% 2_usize;
+        if ci_u >= pair_set_cnt || ps_off_pos +% 2_usize > table_end {
+            return miss;
+        }
+        let ps_rel = be_u16(data, ps_off_pos).widen.[usize]();
+        if ps_rel > table_end - sub_abs {
+            return miss;
+        }
+        let ps_abs = sub_abs +% ps_rel;
+        if ps_abs >= table_end || table_end - ps_abs < 2_usize {
+            return miss;
+        }
+        let pv_cnt = be_u16(data, ps_abs).widen.[usize]();
+        let stride = 2_usize +% sz1 +% sz2;
+        if stride < 2_usize {
+            return miss;
+        }
+        let pv_body = ps_abs +% 2_usize;
+        let max_pv = (table_end - pv_body) / stride;
+        let n = if pv_cnt <= max_pv { pv_cnt } else { max_pv };
+        var lo: usize = 0_usize;
+        var hi: usize = n;
+        while lo < hi {
+            let mid = lo +% ((hi - lo) >> 1_usize);
+            let rec = pv_body +% mid *% stride;
+            let sg = be_u16(data, rec);
+            if right_gid < sg {
+                hi = mid;
+            } else if right_gid > sg {
+                lo = mid +% 1_usize;
+            } else {
+                let xadv = value_record_x_advance(data, rec +% 2_usize, vfmt1, table_end);
+                return GposPairMatch.{ matched: true, x_adv: xadv };
+            }
+        }
+        return miss;
+    }
+
+    if pos_fmt == 2_u16 {
+        if table_end - sub_abs < 16_usize {
+            return miss;
+        }
+        let cd1_rel = be_u16(data, sub_abs +% 8_usize).widen.[usize]();
+        let cd2_rel = be_u16(data, sub_abs +% 10_usize).widen.[usize]();
+        let c1_cnt = be_u16(data, sub_abs +% 12_usize).widen.[usize]();
+        let c2_cnt = be_u16(data, sub_abs +% 14_usize).widen.[usize]();
+        if cd1_rel > table_end - sub_abs || cd2_rel > table_end - sub_abs || c1_cnt == 0_usize || c2_cnt == 0_usize {
+            return miss;
+        }
+        let c1 = class_def_get(data, sub_abs +% cd1_rel, left_gid, table_end).widen.[usize]();
+        let c2 = class_def_get(data, sub_abs +% cd2_rel, right_gid, table_end).widen.[usize]();
+        if c1 >= c1_cnt || c2 >= c2_cnt {
+            return miss;
+        }
+        let rec_stride = sz1 +% sz2;
+        if rec_stride == 0_usize {
+            return GposPairMatch.{ matched: true, x_adv: 0_i32 };
+        }
+        let idx = c1 *% c2_cnt +% c2;
+        let matrix_body = sub_abs +% 16_usize;
+        let max_recs = (table_end - matrix_body) / rec_stride;
+        if idx >= max_recs {
+            return miss;
+        }
+        let rec_abs = matrix_body +% idx *% rec_stride;
+        let xadv = value_record_x_advance(data, rec_abs, vfmt1, table_end);
+        return GposPairMatch.{ matched: true, x_adv: xadv };
+    }
+
+    return miss;
+}
+
+fn gpos_eval_lookup(
+    data: *[u8],
+    lookup_abs: usize,
+    table_end: usize,
+    left_gid: u16,
+    right_gid: u16,
+) -> GposPairMatch @noalloc {
+    let miss = GposPairMatch.{ matched: false, x_adv: 0_i32 };
+    if lookup_abs >= table_end || table_end - lookup_abs < 6_usize {
+        return miss;
+    }
+    let ltype = be_u16(data, lookup_abs);
+    let sub_cnt = be_u16(data, lookup_abs +% 4_usize).widen.[usize]();
+    let max_subs = if sub_cnt <= 256_usize { sub_cnt } else { 256_usize };
+    var si: usize = 0_usize;
+    while si < max_subs {
+        let off_pos = lookup_abs +% 6_usize +% si *% 2_usize;
+        if off_pos +% 2_usize > table_end {
+            break;
+        }
+        let sub_rel = be_u16(data, off_pos).widen.[usize]();
+        var sub_abs = lookup_abs +% sub_rel;
+        var ok_sub = false;
+        if ltype == 2_u16 {
+            ok_sub = sub_abs < table_end;
+        } else if ltype == 9_u16 && sub_abs < table_end && table_end - sub_abs >= 8_usize {
+            // GPOS ExtensionPos Format 1 wrapping PairPos (type 2)
+            let ext_fmt = be_u16(data, sub_abs);
+            let ext_type = be_u16(data, sub_abs +% 2_usize);
+            let ext_rel = be_u32(data, sub_abs +% 4_usize).widen.[usize]();
+            if ext_fmt == 1_u16 && ext_type == 2_u16 && ext_rel <= table_end - sub_abs {
+                sub_abs = sub_abs +% ext_rel;
+                ok_sub = sub_abs < table_end;
+            }
+        }
+        if ok_sub {
+            let m = gpos_eval_pairpos_subtable(data, sub_abs, table_end, left_gid, right_gid);
+            if m.matched {
+                return m;
+            }
+        }
+        si = si +% 1_usize;
+    }
+    return miss;
+}
+
+fn lookup_matches_type(data: *[u8], lookup_abs: usize, table_end: usize, want_type: u16, ext_wrapper_type: u16) -> bool @noalloc {
+    if lookup_abs >= table_end || table_end - lookup_abs < 6_usize {
+        return false;
+    }
+    let ltype = be_u16(data, lookup_abs);
+    if ltype == want_type {
+        return true;
+    }
+    if ltype == ext_wrapper_type {
+        let sub_cnt = be_u16(data, lookup_abs +% 4_usize).widen.[usize]();
+        if sub_cnt > 0_usize && lookup_abs +% 8_usize <= table_end {
+            let sub_rel = be_u16(data, lookup_abs +% 6_usize).widen.[usize]();
+            let sub_abs = lookup_abs +% sub_rel;
+            if sub_abs +% 8_usize <= table_end {
+                let ext_fmt = be_u16(data, sub_abs);
+                let ext_type = be_u16(data, sub_abs +% 2_usize);
+                return ext_fmt == 1_u16 && ext_type == want_type;
+            }
+        }
+    }
+    return false;
+}
+
+fn resolve_gpos_kern_lookups(data: *[u8], f: *mut TtfFont) @noalloc {
+    let base = f.off_gpos;
+    if base > data.len || f.len_gpos < 10_usize || f.len_gpos > data.len - base {
+        return;
+    }
+    let table_end = base +% f.len_gpos;
+    if be_u16(data, base) != 1_u16 {
+        return;
+    }
+    let fl_rel = be_u16(data, base +% 6_usize).widen.[usize]();
+    let ll_rel = be_u16(data, base +% 8_usize).widen.[usize]();
+    if fl_rel >= f.len_gpos || ll_rel >= f.len_gpos {
+        return;
+    }
+    let fl_abs = base +% fl_rel;
+    let ll_abs = base +% ll_rel;
+    if fl_abs >= table_end || ll_abs >= table_end || table_end - fl_abs < 2_usize || table_end - ll_abs < 2_usize {
+        return;
+    }
+    let f_cnt = be_u16(data, fl_abs).widen.[usize]();
+    let l_cnt = be_u16(data, ll_abs).widen.[usize]();
+    let t_kern = tag4(b'k', b'e', b'r', b'n');
+
+    var fi: usize = 0_usize;
+    while fi < f_cnt && f.gpos_kern_count < 4_u8 {
+        let frec = fl_abs +% 2_usize +% fi *% 6_usize;
+        if frec +% 6_usize > table_end {
+            break;
+        }
+        let ftag = be_u32(data, frec);
+        if ftag == t_kern {
+            let feat_rel = be_u16(data, frec +% 4_usize).widen.[usize]();
+            let feat_abs = fl_abs +% feat_rel;
+            if feat_abs +% 4_usize <= table_end {
+                let li_cnt = be_u16(data, feat_abs +% 2_usize).widen.[usize]();
+                var ji: usize = 0_usize;
+                while ji < li_cnt && f.gpos_kern_count < 4_u8 {
+                    let li_pos = feat_abs +% 4_usize +% ji *% 2_usize;
+                    if li_pos +% 2_usize > table_end {
+                        break;
+                    }
+                    let l_idx = be_u16(data, li_pos).widen.[usize]();
+                    if l_idx < l_cnt {
+                        let lo_pos = ll_abs +% 2_usize +% l_idx *% 2_usize;
+                        if lo_pos +% 2_usize <= table_end {
+                            let l_rel = be_u16(data, lo_pos).widen.[usize]();
+                            let l_abs = ll_abs +% l_rel;
+                            if lookup_matches_type(data, l_abs, table_end, 2_u16, 9_u16) {
+                                // Deduplicate lookup offsets across multiple script 'kern' features
+                                var exists = false;
+                                let cur_n = f.gpos_kern_count.widen.[usize]();
+                                var di: usize = 0_usize;
+                                while di < cur_n && di < 4_usize {
+                                    if f.gpos_kern_lookups[di] == l_abs {
+                                        exists = true;
+                                        break;
+                                    }
+                                    di = di +% 1_usize;
+                                }
+                                if !exists && cur_n < 4_usize {
+                                    f.gpos_kern_lookups[cur_n] = l_abs;
+                                    f.gpos_kern_count = f.gpos_kern_count +% 1_u8;
+                                }
+                            }
+                        }
+                    }
+                    ji = ji +% 1_usize;
+                }
+            }
+        }
+        fi = fi +% 1_usize;
+    }
+}
+
+fn resolve_gsub_tnum_lookup(data: *[u8], f: *mut TtfFont) @noalloc {
+    let base = f.off_gsub;
+    if base > data.len || f.len_gsub < 10_usize || f.len_gsub > data.len - base {
+        return;
+    }
+    let table_end = base +% f.len_gsub;
+    if be_u16(data, base) != 1_u16 {
+        return;
+    }
+    let fl_rel = be_u16(data, base +% 6_usize).widen.[usize]();
+    let ll_rel = be_u16(data, base +% 8_usize).widen.[usize]();
+    if fl_rel >= f.len_gsub || ll_rel >= f.len_gsub {
+        return;
+    }
+    let fl_abs = base +% fl_rel;
+    let ll_abs = base +% ll_rel;
+    if fl_abs >= table_end || ll_abs >= table_end || table_end - fl_abs < 2_usize || table_end - ll_abs < 2_usize {
+        return;
+    }
+    let f_cnt = be_u16(data, fl_abs).widen.[usize]();
+    let l_cnt = be_u16(data, ll_abs).widen.[usize]();
+    let t_tnum = tag4(b't', b'n', b'u', b'm');
+
+    var fi: usize = 0_usize;
+    while fi < f_cnt {
+        let frec = fl_abs +% 2_usize +% fi *% 6_usize;
+        if frec +% 6_usize > table_end {
+            break;
+        }
+        if be_u32(data, frec) == t_tnum {
+            let feat_rel = be_u16(data, frec +% 4_usize).widen.[usize]();
+            let feat_abs = fl_abs +% feat_rel;
+            if feat_abs +% 4_usize <= table_end {
+                let li_cnt = be_u16(data, feat_abs +% 2_usize).widen.[usize]();
+                var ji: usize = 0_usize;
+                while ji < li_cnt {
+                    let li_pos = feat_abs +% 4_usize +% ji *% 2_usize;
+                    if li_pos +% 2_usize > table_end {
+                        break;
+                    }
+                    let l_idx = be_u16(data, li_pos).widen.[usize]();
+                    if l_idx < l_cnt {
+                        let lo_pos = ll_abs +% 2_usize +% l_idx *% 2_usize;
+                        if lo_pos +% 2_usize <= table_end {
+                            let l_rel = be_u16(data, lo_pos).widen.[usize]();
+                            let l_abs = ll_abs +% l_rel;
+                            if lookup_matches_type(data, l_abs, table_end, 1_u16, 7_u16) {
+                                f.gsub_tnum_lookup = l_abs;
+                                return;
+                            }
+                        }
+                    }
+                    ji = ji +% 1_usize;
+                }
+            }
+        }
+        fi = fi +% 1_usize;
+    }
 }

@@ -1,0 +1,358 @@
+module eon_ui.components.popover_anchor;
+
+import core.math_vec;
+import eon_win.events;
+
+// ============================================================================
+// Pure Geometric Popover & Submenu Viewport Solver (`popover_anchor.eon`)
+// Mirrors Wayland `xdg_positioner` flip/slide/clamp + scrollable overflow cap
+// (`viewport_h - 32px`) for both root menus/popovers and chained submenus.
+// 100% safe, `core/`-only, zero heap allocations (works identically on nostd).
+// ============================================================================
+
+pub const DEFAULT_VIEWPORT_MARGIN_PX: f32 = 8.0_f32;
+pub const MAX_HEIGHT_VIEWPORT_PAD_PX: f32 = 32.0_f32;
+pub const DEFAULT_SUBMENU_OVERLAP_PX: f32 = 2.0_f32;
+
+@inline
+fn is_finite_f32(x: f32) -> bool @noalloc {
+    return (x.bitcast.[u32]() & 0x7F800000_u32) != 0x7F800000_u32;
+}
+
+@inline
+fn safe_f32(x: f32, fallback: f32) -> f32 @noalloc {
+    return if is_finite_f32(x) { x } else { fallback };
+}
+
+@inline
+fn safe_trunc_i32(x: f32) -> i32 @noalloc {
+    let f = safe_f32(x, 0.0_f32);
+    let c = if f < -1000000.0_f32 {
+        -1000000.0_f32
+    } else if f > 1000000.0_f32 {
+        1000000.0_f32
+    } else {
+        f
+    };
+    return c.trunc_to_int.[i32]();
+}
+
+pub enum PopoverPlacement : u8 {
+    BottomStart = 0,
+    BottomEnd = 1,
+    TopStart = 2,
+    TopEnd = 3,
+    RightStart = 4,
+    LeftStart = 5,
+    AtPoint = 6,
+}
+
+pub struct AnchorSpec {
+    pub anchor_x: f32;
+    pub anchor_y: f32;
+    pub anchor_w: f32;
+    pub anchor_h: f32;
+    pub popup_w: f32;
+    pub popup_h: f32;
+    pub offset_x: f32;
+    pub offset_y: f32;
+    pub placement: PopoverPlacement;
+    pub viewport_w: f32;
+    pub viewport_h: f32;
+    pub margin: f32;
+    pub is_submenu: bool;
+    pub prefer_left: bool;
+    pub submenu_overlap_x: f32;
+}
+
+impl AnchorSpec {
+    pub fn at_point(
+        x: f32,
+        y: f32,
+        popup_w: f32,
+        popup_h: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> AnchorSpec @noalloc {
+        return AnchorSpec.{
+            anchor_x: x,
+            anchor_y: y,
+            anchor_w: 0.0_f32,
+            anchor_h: 0.0_f32,
+            popup_w: popup_w,
+            popup_h: popup_h,
+            offset_x: 0.0_f32,
+            offset_y: 0.0_f32,
+            placement: .AtPoint,
+            viewport_w: viewport_w,
+            viewport_h: viewport_h,
+            margin: DEFAULT_VIEWPORT_MARGIN_PX,
+            is_submenu: false,
+            prefer_left: false,
+            submenu_overlap_x: DEFAULT_SUBMENU_OVERLAP_PX,
+        };
+    }
+
+    pub fn dropdown(
+        anchor_x: f32,
+        anchor_y: f32,
+        anchor_w: f32,
+        anchor_h: f32,
+        popup_w: f32,
+        popup_h: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> AnchorSpec @noalloc {
+        return AnchorSpec.{
+            anchor_x: anchor_x,
+            anchor_y: anchor_y,
+            anchor_w: anchor_w,
+            anchor_h: anchor_h,
+            popup_w: popup_w,
+            popup_h: popup_h,
+            offset_x: 0.0_f32,
+            offset_y: 4.0_f32,
+            placement: .BottomStart,
+            viewport_w: viewport_w,
+            viewport_h: viewport_h,
+            margin: DEFAULT_VIEWPORT_MARGIN_PX,
+            is_submenu: false,
+            prefer_left: false,
+            submenu_overlap_x: DEFAULT_SUBMENU_OVERLAP_PX,
+        };
+    }
+
+    pub fn submenu(
+        parent_item_x: f32,
+        parent_item_y: f32,
+        parent_item_w: f32,
+        parent_item_h: f32,
+        sub_w: f32,
+        sub_h: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+        prefer_left: bool,
+    ) -> AnchorSpec @noalloc {
+        return AnchorSpec.{
+            anchor_x: parent_item_x,
+            anchor_y: parent_item_y,
+            anchor_w: parent_item_w,
+            anchor_h: parent_item_h,
+            popup_w: sub_w,
+            popup_h: sub_h,
+            offset_x: 0.0_f32,
+            offset_y: 0.0_f32,
+            placement: if prefer_left { .LeftStart } else { .RightStart },
+            viewport_w: viewport_w,
+            viewport_h: viewport_h,
+            margin: DEFAULT_VIEWPORT_MARGIN_PX,
+            is_submenu: true,
+            prefer_left: prefer_left,
+            submenu_overlap_x: DEFAULT_SUBMENU_OVERLAP_PX,
+        };
+    }
+
+    /// Translate into an `eon_win.events.PopupSpec` with exact `xdg_positioner` anchor/gravity.
+    pub fn to_win_popup_spec(
+        self: *Self,
+        parent_window_id: u32,
+        parent_popup_id: u32,
+        grab_serial: u32,
+        passthrough_input: bool,
+    ) -> events.PopupSpec @noalloc {
+        var anc: u8 = events.POPUP_EDGE_BOTTOM_LEFT;
+        var grv: u8 = events.POPUP_EDGE_BOTTOM_RIGHT;
+        match self.placement {
+            .BottomStart => { anc = events.POPUP_EDGE_BOTTOM_LEFT; grv = events.POPUP_EDGE_BOTTOM_RIGHT; }
+            .BottomEnd   => { anc = events.POPUP_EDGE_BOTTOM_RIGHT; grv = events.POPUP_EDGE_BOTTOM_LEFT; }
+            .TopStart    => { anc = events.POPUP_EDGE_TOP_LEFT; grv = events.POPUP_EDGE_TOP_RIGHT; }
+            .TopEnd      => { anc = events.POPUP_EDGE_TOP_RIGHT; grv = events.POPUP_EDGE_TOP_LEFT; }
+            .RightStart  => { anc = events.POPUP_EDGE_TOP_RIGHT; grv = events.POPUP_EDGE_BOTTOM_RIGHT; }
+            .LeftStart   => { anc = events.POPUP_EDGE_TOP_LEFT; grv = events.POPUP_EDGE_BOTTOM_LEFT; }
+            .AtPoint     => { anc = events.POPUP_EDGE_BOTTOM_LEFT; grv = events.POPUP_EDGE_BOTTOM_RIGHT; }
+        }
+        let aw_i = safe_trunc_i32(self.anchor_w);
+        let ah_i = safe_trunc_i32(self.anchor_h);
+        let pw_i = safe_trunc_i32(self.popup_w);
+        let ph_i = safe_trunc_i32(self.popup_h);
+        return events.PopupSpec.{
+            parent_window_id: parent_window_id,
+            parent_popup_id: parent_popup_id,
+            anchor_x: safe_trunc_i32(self.anchor_x),
+            anchor_y: safe_trunc_i32(self.anchor_y),
+            anchor_w: if aw_i > 0_i32 { aw_i } else { 1_i32 },
+            anchor_h: if ah_i > 0_i32 { ah_i } else { 1_i32 },
+            width: if pw_i > 0_i32 { pw_i.bitcast.[u32]() } else { 1_u32 },
+            height: if ph_i > 0_i32 { ph_i.bitcast.[u32]() } else { 1_u32 },
+            offset_x: safe_trunc_i32(self.offset_x),
+            offset_y: safe_trunc_i32(self.offset_y),
+            anchor_edge: anc,
+            gravity: grv,
+            grab_serial: if passthrough_input { 0_u32 } else { grab_serial },
+            passthrough_input: passthrough_input,
+        };
+    }
+}
+
+pub struct PlacedPopover {
+    pub x: f32;
+    pub y: f32;
+    pub w: f32;
+    pub h: f32;
+    pub flipped_x: bool;
+    pub flipped_y: bool;
+    pub scrollable: bool;
+    pub max_content_h: f32;
+    pub child_on_left: bool;
+}
+
+impl PlacedPopover {
+    @inline
+    pub fn bounds(self: *Self) -> math_vec.Bounds {
+        return math_vec.Bounds.from_xywh(self.x, self.y, self.w, self.h);
+    }
+}
+
+@inline
+fn axis_overflow(pos: f32, size: f32, min_edge: f32, max_edge: f32) -> f32 {
+    let p = safe_f32(pos, 0.0_f32);
+    let s = math_vec.max_f32(safe_f32(size, 0.0_f32), 0.0_f32);
+    let lo = safe_f32(min_edge, 0.0_f32);
+    let hi = safe_f32(max_edge, lo);
+    let lo_ov = math_vec.max_f32(safe_f32(lo - p, 0.0_f32), 0.0_f32);
+    let hi_ov = math_vec.max_f32(safe_f32((p + s) - hi, 0.0_f32), 0.0_f32);
+    return safe_f32(lo_ov + hi_ov, 0.0_f32);
+}
+
+/// Pure geometric viewport flip / slide / clamp + scrollable overflow solver mirroring `xdg_positioner`.
+pub fn solve_popover(spec: *AnchorSpec) -> PlacedPopover {
+    let ax = safe_f32(spec.anchor_x, 0.0_f32);
+    let ay = safe_f32(spec.anchor_y, 0.0_f32);
+    let aw = math_vec.max_f32(safe_f32(spec.anchor_w, 0.0_f32), 0.0_f32);
+    let ah = math_vec.max_f32(safe_f32(spec.anchor_h, 0.0_f32), 0.0_f32);
+    let ox = safe_f32(spec.offset_x, 0.0_f32);
+    let oy = safe_f32(spec.offset_y, 0.0_f32);
+    let vw = math_vec.max_f32(safe_f32(spec.viewport_w, 1.0_f32), 1.0_f32);
+    let vh = math_vec.max_f32(safe_f32(spec.viewport_h, 1.0_f32), 1.0_f32);
+    let raw_margin = safe_f32(spec.margin, DEFAULT_VIEWPORT_MARGIN_PX);
+    let sub_ov = safe_f32(spec.submenu_overlap_x, DEFAULT_SUBMENU_OVERLAP_PX);
+
+    let max_margin_x = vw * 0.25_f32;
+    let max_margin_y = vh * 0.25_f32;
+    let mx = math_vec.clamp_f32(raw_margin, 0.0_f32, max_margin_x);
+    let my = math_vec.clamp_f32(raw_margin, 0.0_f32, max_margin_y);
+
+    let min_x = mx;
+    let max_x = math_vec.max_f32(vw - mx, min_x);
+    let min_y = my;
+    let max_y = math_vec.max_f32(vh - my, min_y);
+
+    // Height cap: viewport_h - 32px (scrollable overflow when content exceeds cap)
+    let raw_cap_h = vh - MAX_HEIGHT_VIEWPORT_PAD_PX;
+    let avail_y = math_vec.max_f32(max_y - min_y, 1.0_f32);
+    let max_allowed_h = if raw_cap_h > 32.0_f32 {
+        math_vec.min_f32(raw_cap_h, avail_y)
+    } else {
+        avail_y
+    };
+    let max_allowed_w = math_vec.max_f32(max_x - min_x, 1.0_f32);
+
+    let raw_w = math_vec.max_f32(safe_f32(spec.popup_w, 0.0_f32), 0.0_f32);
+    let raw_h = math_vec.max_f32(safe_f32(spec.popup_h, 0.0_f32), 0.0_f32);
+    let eff_w = math_vec.min_f32(raw_w, max_allowed_w);
+    let scrollable = raw_h > max_allowed_h;
+    let eff_h = if scrollable { max_allowed_h } else { raw_h };
+
+    var flipped_x = false;
+    var flipped_y = false;
+    var child_on_left = false;
+    var x: f32 = min_x;
+    var y: f32 = min_y;
+
+    let submenu_mode = spec.is_submenu || spec.placement == .RightStart || spec.placement == .LeftStart;
+    if submenu_mode {
+        let primary_left = spec.prefer_left || spec.placement == .LeftStart;
+        let rx = safe_f32(ax + aw - sub_ov + ox, min_x);
+        let lx = safe_f32(ax - eff_w + sub_ov - ox, min_x);
+        let primary_x = if primary_left { lx } else { rx };
+        let alt_x = if primary_left { rx } else { lx };
+
+        let ov_prim = axis_overflow(primary_x, eff_w, min_x, max_x);
+        let ov_alt = axis_overflow(alt_x, eff_w, min_x, max_x);
+        if ov_prim > 0.0_f32 && ov_alt < ov_prim {
+            x = alt_x;
+            flipped_x = true;
+            child_on_left = !primary_left;
+        } else {
+            x = primary_x;
+            child_on_left = primary_left;
+        }
+
+        // Submenu vertical alignment: top-aligned with anchor row, flip upward if bottom clips
+        let primary_y = safe_f32(ay + oy, min_y);
+        let alt_y = safe_f32((ay + ah) - eff_h - oy, min_y);
+        let ov_y_prim = axis_overflow(primary_y, eff_h, min_y, max_y);
+        let ov_y_alt = axis_overflow(alt_y, eff_h, min_y, max_y);
+        if ov_y_prim > 0.0_f32 && ov_y_alt < ov_y_prim {
+            y = alt_y;
+            flipped_y = true;
+        } else {
+            y = primary_y;
+        }
+    } else {
+        // Root popover / dropdown / context menu
+        let align_end = spec.placement == .BottomEnd || spec.placement == .TopEnd;
+        let start_x = safe_f32(ax + ox, min_x);
+        let end_x = safe_f32((ax + aw) - eff_w - ox, min_x);
+        let primary_x = if align_end { safe_f32((ax + aw) - eff_w + ox, min_x) } else { start_x };
+        let alt_x = if align_end { safe_f32(ax - ox, min_x) } else { end_x };
+
+        let ov_x_prim = axis_overflow(primary_x, eff_w, min_x, max_x);
+        let ov_x_alt = axis_overflow(alt_x, eff_w, min_x, max_x);
+        if ov_x_prim > 0.0_f32 && ov_x_alt < ov_x_prim {
+            x = alt_x;
+            flipped_x = true;
+        } else {
+            x = primary_x;
+        }
+
+        let above_pref = spec.placement == .TopStart || spec.placement == .TopEnd;
+        let below_y = safe_f32(ay + ah + oy, min_y);
+        let above_y = safe_f32(ay - eff_h - oy, min_y);
+        let primary_y = if above_pref { above_y } else { below_y };
+        let alt_y = if above_pref { below_y } else { above_y };
+
+        let ov_y_prim = axis_overflow(primary_y, eff_h, min_y, max_y);
+        let ov_y_alt = axis_overflow(alt_y, eff_h, min_y, max_y);
+        if ov_y_prim > 0.0_f32 && ov_y_alt < ov_y_prim {
+            y = alt_y;
+            flipped_y = true;
+        } else {
+            y = primary_y;
+        }
+    }
+
+    // Final slide/clamp strictly inside [min_edge, max_edge - size]
+    let hi_x = math_vec.max_f32(max_x - eff_w, min_x);
+    let hi_y = math_vec.max_f32(max_y - eff_h, min_y);
+    x = math_vec.clamp_f32(safe_f32(x, min_x), min_x, hi_x);
+    y = math_vec.clamp_f32(safe_f32(y, min_y), min_y, hi_y);
+
+    if !submenu_mode {
+        let space_right = max_x - (x + eff_w);
+        let space_left = x - min_x;
+        child_on_left = flipped_x || (space_right < 160.0_f32 && space_left > space_right);
+    }
+
+    return PlacedPopover.{
+        x: x,
+        y: y,
+        w: eff_w,
+        h: eff_h,
+        flipped_x: flipped_x,
+        flipped_y: flipped_y,
+        scrollable: scrollable,
+        max_content_h: max_allowed_h,
+        child_on_left: child_on_left,
+    };
+}

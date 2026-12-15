@@ -1,0 +1,577 @@
+module eon_xdg.mime;
+
+import core.col;
+import eon_xdg.lib as xdg;
+
+// ============================================================================
+// Freedesktop Shared MIME-Info Detector (`libs/eon_xdg/src/mime.eon`)
+// Magic-first built-in rules + glob fallback + `/usr/share/mime/{globs2,aliases,subclasses}`
+// loader + `is_subtype_of` hierarchy + `image/*` filter matcher.
+// 0 `@hal`, 0 `raw`.
+// ============================================================================
+
+pub const INVALID_MIME_IDX: u32 = 0xFFFFFFFF_u32;
+const MAX_MIME_FILE_BYTES: usize = 4194304_usize;
+
+const MAGIC_NONE: u8 = 0_u8; const MAGIC_PNG: u8 = 1_u8; const MAGIC_JPEG: u8 = 2_u8; const MAGIC_GIF: u8 = 3_u8;
+const MAGIC_WEBP: u8 = 4_u8; const MAGIC_WAV: u8 = 5_u8; const MAGIC_AVI: u8 = 6_u8; const MAGIC_QOI: u8 = 7_u8;
+const MAGIC_TIFF: u8 = 8_u8; const MAGIC_ICO: u8 = 9_u8; const MAGIC_AVIF: u8 = 10_u8; const MAGIC_HEIF: u8 = 11_u8;
+const MAGIC_M4A: u8 = 12_u8; const MAGIC_MP4: u8 = 13_u8; const MAGIC_BMP: u8 = 14_u8; const MAGIC_PDF: u8 = 15_u8;
+const MAGIC_PS: u8 = 16_u8; const MAGIC_ZIP: u8 = 17_u8; const MAGIC_GZIP: u8 = 18_u8; const MAGIC_BZIP2: u8 = 19_u8;
+const MAGIC_XZ: u8 = 20_u8; const MAGIC_ZSTD: u8 = 21_u8; const MAGIC_7Z: u8 = 22_u8; const MAGIC_RAR: u8 = 23_u8;
+const MAGIC_TAR: u8 = 24_u8; const MAGIC_OGG: u8 = 25_u8; const MAGIC_FLAC: u8 = 26_u8; const MAGIC_MP3: u8 = 27_u8;
+const MAGIC_WEBM: u8 = 28_u8; const MAGIC_MKV: u8 = 29_u8; const MAGIC_MIDI: u8 = 30_u8; const MAGIC_ELF: u8 = 31_u8;
+const MAGIC_WASM: u8 = 32_u8; const MAGIC_SQLITE: u8 = 33_u8; const MAGIC_TTF: u8 = 34_u8; const MAGIC_OTF: u8 = 35_u8;
+const MAGIC_WOFF: u8 = 36_u8; const MAGIC_WOFF2: u8 = 37_u8; const MAGIC_SVG: u8 = 38_u8; const MAGIC_XML: u8 = 39_u8;
+const MAGIC_HTML: u8 = 40_u8; const MAGIC_PY: u8 = 41_u8; const MAGIC_SH: u8 = 42_u8; const MAGIC_COUNT: usize = 43_usize;
+
+pub struct MimeId {
+    pub idx: u32;
+}
+
+impl MimeId {
+    pub fn invalid() -> MimeId @noalloc { return MimeId.{ idx: INVALID_MIME_IDX }; }
+    pub fn is_valid(self: Self) -> bool @noalloc { return self.idx != INVALID_MIME_IDX; }
+    pub fn equals(self: Self, other: Self) -> bool @noalloc { return self.idx == other.idx; }
+}
+
+struct MimeEntry {
+    off: u32;
+    len: u16;
+    next_hash: u32;
+}
+
+struct GlobRule {
+    pat_off: u32;
+    pat_len: u16;
+    mime_idx: u32;
+    weight: u8;
+    case_sensitive: bool;
+    simple_suffix: bool;
+}
+
+struct MimePair {
+    a: u32;
+    b: u32;
+}
+
+pub linear struct MimeDb {
+    arena: col.DynBuf[u8];
+    mimes: col.DynBuf[MimeEntry];
+    buckets: col.HashMap[u32];
+    globs: col.DynBuf[GlobRule];
+    aliases: col.DynBuf[MimePair];
+    subclasses: col.DynBuf[MimePair];
+    magic_ids: [43]u32;
+    octet_stream_idx: u32;
+    text_plain_idx: u32;
+    zip_idx: u32;
+    xml_idx: u32;
+}
+
+fn fnv1a_icase(s: *[u8]) -> u64 @noalloc {
+    var h: u64 = 0xCBF29CE484222325_u64;
+    var i: usize = 0_usize;
+    while i < s.len {
+        h = (h ^ xdg.ascii_lower(s[i]).widen.[u64]()) *% 0x00000100000001B3_u64;
+        i = i +% 1_usize;
+    }
+    return h;
+}
+
+/// Matches a MIME type against an exact (`application/pdf`), wildcard subtype (`image/*`),
+/// or universal (`*/*`, `*`) filter pattern (case-insensitive per RFC 2045).
+pub fn match_mime_filter(mime: *[u8], pattern: *[u8]) -> bool @noalloc {
+    if mime.len == 0_usize || pattern.len == 0_usize { return false; }
+    if xdg.bytes_eq(pattern, "*".as_bytes()) || xdg.bytes_eq(pattern, "*/*".as_bytes()) {
+        var slash: usize = 0_usize;
+        while slash < mime.len && mime[slash] != b'/' { slash = slash +% 1_usize; }
+        return slash > 0_usize && slash +% 1_usize < mime.len;
+    }
+    if pattern.len >= 3_usize && pattern[pattern.len - 1_usize] == b'*' && pattern[pattern.len - 2_usize] == b'/' {
+        let plen = pattern.len - 1_usize;
+        if mime.len <= plen { return false; }
+        var i: usize = 0_usize;
+        while i < plen {
+            if xdg.ascii_lower(mime[i]) != xdg.ascii_lower(pattern[i]) { return false; }
+            i = i +% 1_usize;
+        }
+        return true;
+    }
+    return xdg.bytes_eq_icase(mime, pattern);
+}
+
+fn match_char_class(pat: *[u8], start: usize, ch: u8, cs: bool, out_next: *mut usize) -> bool @noalloc {
+    var p = start;
+    var negate = false;
+    if p < pat.len && (pat[p] == b'!' || pat[p] == b'^') { negate = true; p = p +% 1_usize; }
+    let tc = if cs { ch } else { xdg.ascii_lower(ch) };
+    var matched = false;
+    var first = true;
+    while p < pat.len {
+        if pat[p] == b']' && !first { out_next.* = p +% 1_usize; return if negate { !matched } else { matched }; }
+        first = false;
+        let lo = if cs { pat[p] } else { xdg.ascii_lower(pat[p]) };
+        if p +% 2_usize < pat.len && pat[p +% 1_usize] == b'-' && pat[p +% 2_usize] != b']' {
+            let hi = if cs { pat[p +% 2_usize] } else { xdg.ascii_lower(pat[p +% 2_usize]) };
+            if tc >= lo && tc <= hi { matched = true; }
+            p = p +% 3_usize;
+        } else {
+            if tc == lo { matched = true; }
+            p = p +% 1_usize;
+        }
+    }
+    return false;
+}
+
+/// Iterative glob matcher supporting `*`, `?`, and `[...]` classes with bounded O(N*M) runtime.
+pub fn match_glob_pattern(pattern: *[u8], text: *[u8], case_sensitive: bool) -> bool @noalloc {
+    var pi: usize = 0_usize;
+    var ti: usize = 0_usize;
+    var star_pi: usize = 0xFFFFFFFF_usize;
+    var star_ti: usize = 0_usize;
+    while ti < text.len {
+        if pi < pattern.len && pattern[pi] == b'*' {
+            star_pi = pi; star_ti = ti; pi = pi +% 1_usize;
+        } else if pi < pattern.len && pattern[pi] == b'?' {
+            pi = pi +% 1_usize; ti = ti +% 1_usize;
+        } else if pi < pattern.len && pattern[pi] == b'[' {
+            var next_pi: usize = pi;
+            if match_char_class(pattern, pi +% 1_usize, text[ti], case_sensitive, &mut next_pi) {
+                pi = next_pi; ti = ti +% 1_usize;
+            } else if star_pi != 0xFFFFFFFF_usize {
+                star_ti = star_ti +% 1_usize; ti = star_ti; pi = star_pi +% 1_usize;
+            } else { return false; }
+        } else if pi < pattern.len {
+            let pc = if case_sensitive { pattern[pi] } else { xdg.ascii_lower(pattern[pi]) };
+            let tc = if case_sensitive { text[ti] } else { xdg.ascii_lower(text[ti]) };
+            if pc == tc { pi = pi +% 1_usize; ti = ti +% 1_usize; }
+            else if star_pi != 0xFFFFFFFF_usize { star_ti = star_ti +% 1_usize; ti = star_ti; pi = star_pi +% 1_usize; }
+            else { return false; }
+        } else if star_pi != 0xFFFFFFFF_usize {
+            star_ti = star_ti +% 1_usize; ti = star_ti; pi = star_pi +% 1_usize;
+        } else { return false; }
+    }
+    while pi < pattern.len && pattern[pi] == b'*' { pi = pi +% 1_usize; }
+    return pi == pattern.len;
+}
+
+fn contains_icase_win(buf: *[u8], limit: usize, needle: *[u8]) -> bool @noalloc {
+    let lim = if limit < buf.len { limit } else { buf.len };
+    if needle.len == 0_usize || lim < needle.len { return false; }
+    let last = lim - needle.len;
+    var i: usize = 0_usize;
+    while i <= last {
+        var j: usize = 0_usize;
+        var ok = true;
+        while j < needle.len {
+            let idx = i +% j;
+            if idx >= buf.len || xdg.ascii_lower(buf[idx]) != xdg.ascii_lower(needle[j]) { ok = false; break; }
+            j = j +% 1_usize;
+        }
+        if ok { return true; }
+        i = i +% 1_usize;
+    }
+    return false;
+}
+
+fn eq_at(buf: *[u8], off: usize, pat: *[u8]) -> bool @noalloc {
+    if off > buf.len || buf.len - off < pat.len { return false; }
+    var i: usize = 0_usize;
+    while i < pat.len {
+        if buf[off +% i] != pat[i] { return false; }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn detect_magic_tag(head: *[u8]) -> u8 @noalloc {
+    if head.len == 0_usize { return MAGIC_NONE; }
+    let png_sig: [8]u8 = [0x89_u8, 0x50_u8, 0x4E_u8, 0x47_u8, 0x0D_u8, 0x0A_u8, 0x1A_u8, 0x0A_u8];
+    if eq_at(head, 0_usize, &png_sig) { return MAGIC_PNG; }
+    if head.len >= 3_usize && head[0_usize] == 0xFF_u8 && head[1_usize] == 0xD8_u8 && head[2_usize] == 0xFF_u8 { return MAGIC_JPEG; }
+    if eq_at(head, 0_usize, "GIF87a".as_bytes()) || eq_at(head, 0_usize, "GIF89a".as_bytes()) { return MAGIC_GIF; }
+    if eq_at(head, 0_usize, "RIFF".as_bytes()) && head.len >= 12_usize {
+        if eq_at(head, 8_usize, "WEBP".as_bytes()) { return MAGIC_WEBP; }
+        if eq_at(head, 8_usize, "WAVE".as_bytes()) { return MAGIC_WAV; }
+        if eq_at(head, 8_usize, "AVI ".as_bytes()) { return MAGIC_AVI; }
+    }
+    if eq_at(head, 0_usize, "qoif".as_bytes()) { return MAGIC_QOI; }
+    if head.len >= 4_usize && ((head[0_usize] == b'I' && head[1_usize] == b'I' && head[2_usize] == 42_u8 && head[3_usize] == 0_u8)
+        || (head[0_usize] == b'M' && head[1_usize] == b'M' && head[2_usize] == 0_u8 && head[3_usize] == 42_u8)) { return MAGIC_TIFF; }
+    if head.len >= 4_usize && head[0_usize] == 0_u8 && head[1_usize] == 0_u8 && head[2_usize] == 1_u8 && head[3_usize] == 0_u8 { return MAGIC_ICO; }
+    if head.len >= 12_usize && eq_at(head, 4_usize, "ftyp".as_bytes()) {
+        if eq_at(head, 8_usize, "avif".as_bytes()) || eq_at(head, 8_usize, "avis".as_bytes()) { return MAGIC_AVIF; }
+        if eq_at(head, 8_usize, "heic".as_bytes()) || eq_at(head, 8_usize, "heix".as_bytes()) || eq_at(head, 8_usize, "mif1".as_bytes()) { return MAGIC_HEIF; }
+        if eq_at(head, 8_usize, "M4A ".as_bytes()) { return MAGIC_M4A; }
+        return MAGIC_MP4;
+    }
+    if head.len >= 14_usize && head[0_usize] == b'B' && head[1_usize] == b'M'
+        && head[6_usize] == 0_u8 && head[7_usize] == 0_u8 && head[8_usize] == 0_u8 && head[9_usize] == 0_u8 { return MAGIC_BMP; }
+    if eq_at(head, 0_usize, "%PDF-".as_bytes()) { return MAGIC_PDF; }
+    if eq_at(head, 0_usize, "%!PS-Adobe-".as_bytes()) { return MAGIC_PS; }
+    if head.len >= 4_usize && head[0_usize] == 0x50_u8 && head[1_usize] == 0x4B_u8
+        && ((head[2_usize] == 0x03_u8 && head[3_usize] == 0x04_u8) || (head[2_usize] == 0x05_u8 && head[3_usize] == 0x06_u8)) { return MAGIC_ZIP; }
+    if head.len >= 2_usize && head[0_usize] == 0x1F_u8 && head[1_usize] == 0x8B_u8 { return MAGIC_GZIP; }
+    if eq_at(head, 0_usize, "BZh".as_bytes()) { return MAGIC_BZIP2; }
+    let xz_sig: [6]u8 = [0xFD_u8, 0x37_u8, 0x7A_u8, 0x58_u8, 0x5A_u8, 0x00_u8];
+    if eq_at(head, 0_usize, &xz_sig) { return MAGIC_XZ; }
+    let zst_sig: [4]u8 = [0x28_u8, 0xB5_u8, 0x2F_u8, 0xFD_u8];
+    if eq_at(head, 0_usize, &zst_sig) { return MAGIC_ZSTD; }
+    let sz_sig: [6]u8 = [0x37_u8, 0x7A_u8, 0xBC_u8, 0xAF_u8, 0x27_u8, 0x1C_u8];
+    if eq_at(head, 0_usize, &sz_sig) { return MAGIC_7Z; }
+    let rar_sig: [6]u8 = [0x52_u8, 0x61_u8, 0x72_u8, 0x21_u8, 0x1A_u8, 0x07_u8];
+    if eq_at(head, 0_usize, &rar_sig) { return MAGIC_RAR; }
+    if eq_at(head, 257_usize, "ustar".as_bytes()) { return MAGIC_TAR; }
+    if eq_at(head, 0_usize, "OggS".as_bytes()) { return MAGIC_OGG; }
+    if eq_at(head, 0_usize, "fLaC".as_bytes()) { return MAGIC_FLAC; }
+    if eq_at(head, 0_usize, "ID3".as_bytes()) || (head.len >= 2_usize && head[0_usize] == 0xFF_u8
+        && (head[1_usize] == 0xFB_u8 || head[1_usize] == 0xF3_u8 || head[1_usize] == 0xF2_u8)) { return MAGIC_MP3; }
+    let mkv_sig: [4]u8 = [0x1A_u8, 0x45_u8, 0xDF_u8, 0xA3_u8];
+    if eq_at(head, 0_usize, &mkv_sig) {
+        return if contains_icase_win(head, 64_usize, "webm".as_bytes()) { MAGIC_WEBM } else { MAGIC_MKV };
+    }
+    if eq_at(head, 0_usize, "MThd".as_bytes()) { return MAGIC_MIDI; }
+    let elf_sig: [4]u8 = [0x7F_u8, b'E', b'L', b'F'];
+    if eq_at(head, 0_usize, &elf_sig) { return MAGIC_ELF; }
+    let wasm_sig: [4]u8 = [0x00_u8, b'a', b's', b'm'];
+    if eq_at(head, 0_usize, &wasm_sig) { return MAGIC_WASM; }
+    if eq_at(head, 0_usize, "SQLite format 3".as_bytes()) { return MAGIC_SQLITE; }
+    let ttf_sig: [4]u8 = [0x00_u8, 0x01_u8, 0x00_u8, 0x00_u8];
+    if eq_at(head, 0_usize, &ttf_sig) { return MAGIC_TTF; }
+    if eq_at(head, 0_usize, "OTTO".as_bytes()) { return MAGIC_OTF; }
+    if eq_at(head, 0_usize, "wOFF".as_bytes()) { return MAGIC_WOFF; }
+    if eq_at(head, 0_usize, "wOF2".as_bytes()) { return MAGIC_WOFF2; }
+
+    var ws: usize = 0_usize;
+    while ws < head.len && ws < 32_usize && xdg.is_ascii_space(head[ws]) { ws = ws +% 1_usize; }
+    let trimmed = head.sub(ws, head.len) catch { head };
+    if eq_at(trimmed, 0_usize, "<svg".as_bytes()) { return MAGIC_SVG; }
+    if eq_at(trimmed, 0_usize, "<?xml".as_bytes()) {
+        return if contains_icase_win(trimmed, 512_usize, "<svg".as_bytes()) { MAGIC_SVG } else { MAGIC_XML };
+    }
+    if contains_icase_win(trimmed, 16_usize, "<!doctype html".as_bytes()) || contains_icase_win(trimmed, 8_usize, "<html".as_bytes()) {
+        return MAGIC_HTML;
+    }
+    if eq_at(head, 0_usize, "#!".as_bytes()) {
+        return if contains_icase_win(head, 64_usize, "python".as_bytes()) { MAGIC_PY } else { MAGIC_SH };
+    }
+    return MAGIC_NONE;
+}
+
+fn looks_like_text(head: *[u8]) -> bool @noalloc {
+    if head.len == 0_usize { return false; }
+    let lim = if head.len < 512_usize { head.len } else { 512_usize };
+    var i: usize = 0_usize;
+    while i < lim {
+        let b = head[i];
+        if b == 0_u8 || (b < 0x20_u8 && b != b'\t' && b != b'\n' && b != b'\r' && b != 0x0C_u8 && b != 0x1B_u8) {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+impl MimeDb {
+    view fn entry_slice(self: *Self, idx: u32) -> *[u8] @noalloc {
+        let ms = self.mimes.as_slice();
+        let ui = idx.widen.[usize]();
+        let a = self.arena.as_slice();
+        if ui >= ms.len { return a[0_usize..0_usize]; }
+        let e = ms[ui];
+        let s = e.off.widen.[usize]();
+        return a.sub(s, s +% e.len.widen.[usize]()) catch { a[0_usize..0_usize] };
+    }
+
+    fn find_mime_idx(self: *Self, mime: *[u8]) -> u32 @noalloc {
+        if mime.len == 0_usize { return INVALID_MIME_IDX; }
+        if let hp = self.buckets.get_ref(fnv1a_icase(mime)) {
+            var cur = hp.*;
+            let ms = self.mimes.as_slice();
+            var guard: usize = 0_usize;
+            while cur != INVALID_MIME_IDX && guard < 32_usize {
+                let ui = cur.widen.[usize]();
+                if ui >= ms.len { break; }
+                if xdg.bytes_eq_icase(self.entry_slice(cur), mime) { return cur; }
+                cur = ms[ui].next_hash;
+                guard = guard +% 1_usize;
+            }
+        }
+        return INVALID_MIME_IDX;
+    }
+
+    fn intern_mime(self: *mut Self, alloc: *mut AllocCap, mime: *[u8]) -> u32 ! xdg.XdgError {
+        if mime.len == 0_usize || mime.len > 255_usize { return .InvalidInput; }
+        let existing = self.find_mime_idx(mime);
+        if existing != INVALID_MIME_IDX { return existing; }
+        let off = self.arena.len().trunc.[u32]();
+        var i: usize = 0_usize;
+        while i < mime.len {
+            try xdg.push_b(alloc, &mut self.arena, xdg.ascii_lower(mime[i]));
+            i = i +% 1_usize;
+        }
+        let h = fnv1a_icase(mime);
+        let prev_head: u32 = if let hp = self.buckets.get_ref(h) { hp.* } else { INVALID_MIME_IDX };
+        let new_idx = self.mimes.len().trunc.[u32]();
+        self.mimes.push(alloc, MimeEntry.{ off: off, len: mime.len.trunc.[u16](), next_hash: prev_head }) catch { return .OutOfMemory; };
+        _ = self.buckets.insert(alloc, h, new_idx) catch { return .OutOfMemory; };
+        return new_idx;
+    }
+
+    fn add_glob_rule(self: *mut Self, alloc: *mut AllocCap, mime: *[u8], pat: *[u8], weight: u8, cs: bool) -> !xdg.XdgError {
+        if pat.len == 0_usize || pat.len > 255_usize { return; }
+        let midx = try self.intern_mime(alloc, mime);
+        var simple = false;
+        if pat.len >= 2_usize { simple = pat[0_usize] == b'*' && pat[1_usize] == b'.'; }
+        var k: usize = 2_usize;
+        while simple && k < pat.len {
+            let c = pat[k];
+            if c == b'*' || c == b'?' || c == b'[' { simple = false; }
+            k = k +% 1_usize;
+        }
+        let sub = pat.sub(if simple { 1_usize } else { 0_usize }, pat.len) catch { return; };
+        let poff = self.arena.len().trunc.[u32]();
+        try xdg.push_s(alloc, &mut self.arena, sub);
+        self.globs.push(alloc, GlobRule.{
+            pat_off: poff, pat_len: sub.len.trunc.[u16](), mime_idx: midx,
+            weight: weight, case_sensitive: cs, simple_suffix: simple,
+        }) catch { return .OutOfMemory; };
+        return;
+    }
+
+    fn init_empty(alloc: *mut AllocCap) -> MimeDb ! xdg.XdgError {
+        let arena = try xdg.dbuf(alloc, 4096_usize); errdefer arena.destroy(alloc);
+        let mimes = col.DynBuf.[MimeEntry].init(alloc, 128_usize) catch { return .OutOfMemory; }; errdefer mimes.destroy(alloc);
+        let buckets = col.HashMap.[u32].init(alloc, 128_usize) catch { return .OutOfMemory; }; errdefer buckets.destroy(alloc);
+        let globs = col.DynBuf.[GlobRule].init(alloc, 128_usize) catch { return .OutOfMemory; }; errdefer globs.destroy(alloc);
+        let aliases = col.DynBuf.[MimePair].init(alloc, 32_usize) catch { return .OutOfMemory; }; errdefer aliases.destroy(alloc);
+        let subclasses = col.DynBuf.[MimePair].init(alloc, 32_usize) catch { return .OutOfMemory; }; errdefer subclasses.destroy(alloc);
+        return MimeDb.{
+            arena: arena, mimes: mimes, buckets: buckets, globs: globs, aliases: aliases, subclasses: subclasses,
+            magic_ids: [INVALID_MIME_IDX; 43], octet_stream_idx: 0_u32, text_plain_idx: 1_u32, zip_idx: 2_u32, xml_idx: 3_u32,
+        };
+    }
+
+    /// Initializes a MIME database pre-seeded with built-in magic, globs, aliases & subclasses.
+    pub fn init(alloc: *mut AllocCap) -> MimeDb ! xdg.XdgError {
+        var db = try MimeDb.init_empty(alloc);
+        errdefer db.destroy(alloc);
+        db.octet_stream_idx = try db.intern_mime(alloc, "application/octet-stream".as_bytes());
+        db.text_plain_idx = try db.intern_mime(alloc, "text/plain".as_bytes());
+        db.zip_idx = try db.intern_mime(alloc, "application/zip".as_bytes());
+        db.xml_idx = try db.intern_mime(alloc, "application/xml".as_bytes());
+
+        let mlist = "application/octet-stream\nimage/png\nimage/jpeg\nimage/gif\nimage/webp\naudio/wav\nvideo/x-msvideo\nimage/qoi\nimage/tiff\nimage/vnd.microsoft.icon\nimage/avif\nimage/heif\naudio/mp4\nvideo/mp4\nimage/bmp\napplication/pdf\napplication/postscript\napplication/zip\napplication/gzip\napplication/x-bzip2\napplication/x-xz\napplication/zstd\napplication/x-7z-compressed\napplication/vnd.rar\napplication/x-tar\napplication/ogg\naudio/flac\naudio/mpeg\nvideo/webm\nvideo/x-matroska\naudio/midi\napplication/x-executable\napplication/wasm\napplication/vnd.sqlite3\nfont/ttf\nfont/otf\nfont/woff\nfont/woff2\nimage/svg+xml\napplication/xml\ntext/html\ntext/x-python\napplication/x-shellscript\n".as_bytes();
+        var mcur: usize = 0_usize;
+        var mtag: usize = 0_usize;
+        while mtag < MAGIC_COUNT {
+            let sp = xdg.next_line_span(mlist, &mut mcur) orelse break;
+            let nm = xdg.slice_span(mlist, sp);
+            if nm.len > 0_usize { db.magic_ids[mtag] = try db.intern_mime(alloc, nm); }
+            mtag = mtag +% 1_usize;
+        }
+        let globs_seed = "50:image/png:*.png\n50:image/jpeg:*.jpg\n50:image/jpeg:*.jpeg\n50:image/gif:*.gif\n50:image/webp:*.webp\n50:image/bmp:*.bmp\n50:image/qoi:*.qoi\n50:image/tiff:*.tiff\n50:image/tiff:*.tif\n50:image/avif:*.avif\n50:image/heif:*.heic\n50:image/svg+xml:*.svg\n50:image/vnd.microsoft.icon:*.ico\n50:application/pdf:*.pdf\n50:application/postscript:*.ps\n50:text/plain:*.txt\n50:text/markdown:*.md\n50:text/html:*.html\n50:text/html:*.htm\n50:text/css:*.css\n50:text/javascript:*.js\n50:text/x-python:*.py\n50:text/rust:*.rs\n50:text/x-csrc:*.c\n50:text/x-chdr:*.h\n50:application/json:*.json\n50:application/toml:*.toml\n50:application/xml:*.xml\n50:application/x-shellscript:*.sh\n50:application/x-desktop:*.desktop\n50:application/zip:*.zip\n50:application/x-tar:*.tar\n50:application/gzip:*.gz\n60:application/x-compressed-tar:*.tar.gz\n50:application/x-compressed-tar:*.tgz\n50:application/x-bzip2:*.bz2\n50:application/x-xz:*.xz\n50:application/zstd:*.zst\n50:application/x-7z-compressed:*.7z\n50:application/vnd.rar:*.rar\n50:application/vnd.openxmlformats-officedocument.wordprocessingml.document:*.docx\n50:application/epub+zip:*.epub\n50:audio/mpeg:*.mp3\n50:audio/flac:*.flac\n50:audio/wav:*.wav\n50:audio/mp4:*.m4a\n50:audio/midi:*.mid\n50:application/ogg:*.ogg\n50:video/mp4:*.mp4\n50:video/x-matroska:*.mkv\n50:video/webm:*.webm\n50:video/x-msvideo:*.avi\n50:font/ttf:*.ttf\n50:font/otf:*.otf\n50:font/woff:*.woff\n50:font/woff2:*.woff2\n".as_bytes();
+        let alias_seed = "application/javascript text/javascript\nimage/jpg image/jpeg\n".as_bytes();
+        let sub_seed = "image/svg+xml application/xml\napplication/xhtml+xml application/xml\napplication/xml text/plain\napplication/json text/plain\napplication/toml text/plain\napplication/x-shellscript text/plain\napplication/x-desktop text/plain\napplication/vnd.openxmlformats-officedocument.wordprocessingml.document application/zip\napplication/epub+zip application/zip\n".as_bytes();
+        try db.load_globs2_bytes(alloc, globs_seed);
+        try db.load_aliases_bytes(alloc, alias_seed);
+        try db.load_subclasses_bytes(alloc, sub_seed);
+        return db;
+    }
+
+    pub fn load_globs2_bytes(self: *mut Self, alloc: *mut AllocCap, data: *[u8]) -> !xdg.XdgError {
+        var cur: usize = 0_usize;
+        loop {
+            let lspan = xdg.next_line_span(data, &mut cur) orelse break;
+            let line = xdg.slice_span(data, xdg.trim_span(data, lspan.start, lspan.end));
+            if line.len == 0_usize || line[0_usize] == b'#' { continue; }
+            var c1: usize = 0_usize; while c1 < line.len && line[c1] != b':' { c1 = c1 +% 1_usize; }
+            if c1 >= line.len { continue; }
+            var c2 = c1 +% 1_usize; while c2 < line.len && line[c2] != b':' { c2 = c2 +% 1_usize; }
+            if c2 >= line.len { continue; }
+            var c3 = c2 +% 1_usize; while c3 < line.len && line[c3] != b':' { c3 = c3 +% 1_usize; }
+
+            let wv = xdg.parse_u32_dec(xdg.slice_span(line, xdg.ByteSpan.{ start: 0_usize, end: c1 })) orelse 50_u32;
+            let weight: u8 = if wv > 255_u32 { 255_u8 } else { wv.trunc.[u8]() };
+            let mime_s = xdg.slice_span(line, xdg.ByteSpan.{ start: c1 +% 1_usize, end: c2 });
+            let pat_s = xdg.slice_span(line, xdg.ByteSpan.{ start: c2 +% 1_usize, end: c3 });
+            var cs = false;
+            if c3 +% 1_usize < line.len {
+                cs = xdg.bytes_eq(xdg.slice_span(line, xdg.ByteSpan.{ start: c3 +% 1_usize, end: line.len }), "cs".as_bytes());
+            }
+            if mime_s.len > 0_usize && pat_s.len > 0_usize { try self.add_glob_rule(alloc, mime_s, pat_s, weight, cs); }
+        }
+        return;
+    }
+
+    fn load_pair_lines(self: *mut Self, alloc: *mut AllocCap, data: *[u8], is_alias: bool) -> !xdg.XdgError {
+        var cur: usize = 0_usize;
+        loop {
+            let lspan = xdg.next_line_span(data, &mut cur) orelse break;
+            let line = xdg.slice_span(data, xdg.trim_span(data, lspan.start, lspan.end));
+            if line.len == 0_usize || line[0_usize] == b'#' { continue; }
+            var sp: usize = 0_usize;
+            while sp < line.len && !xdg.is_ascii_space(line[sp]) { sp = sp +% 1_usize; }
+            if sp >= line.len { continue; }
+            let a_s = xdg.slice_span(line, xdg.ByteSpan.{ start: 0_usize, end: sp });
+            let b_s = xdg.slice_span(line, xdg.trim_span(line, sp, line.len));
+            if a_s.len > 0_usize && b_s.len > 0_usize {
+                let ai = try self.intern_mime(alloc, a_s);
+                let bi = try self.intern_mime(alloc, b_s);
+                if is_alias { self.aliases.push(alloc, MimePair.{ a: ai, b: bi }) catch { return .OutOfMemory; }; }
+                else { self.subclasses.push(alloc, MimePair.{ a: ai, b: bi }) catch { return .OutOfMemory; }; }
+            }
+        }
+        return;
+    }
+
+    pub fn load_aliases_bytes(self: *mut Self, alloc: *mut AllocCap, data: *[u8]) -> !xdg.XdgError { try self.load_pair_lines(alloc, data, true); return; }
+    pub fn load_subclasses_bytes(self: *mut Self, alloc: *mut AllocCap, data: *[u8]) -> !xdg.XdgError { try self.load_pair_lines(alloc, data, false); return; }
+
+    fn load_optional_file(self: *mut Self, fs_cap: *FsCap, alloc: *mut AllocCap, dir: *[u8], name: *[u8], kind: u8) -> !xdg.XdgError {
+        var path = try xdg.dbuf(alloc, dir.len +% name.len +% 2_usize); errdefer path.destroy(alloc);
+        try xdg.join_path(alloc, dir, name, &mut path);
+        var found = true;
+        let data = xdg.read_file_bounded(fs_cap, alloc, path.as_slice(), MAX_MIME_FILE_BYTES) catch |e| {
+            match e {
+                .NotFound => { found = false; let eb = try xdg.dbuf(alloc, 8_usize); eb }
+                _ => { try xdg.raise_xdg_err(e); return .IoFailure; }
+            }
+        };
+        errdefer data.destroy(alloc);
+        if found {
+            if kind == 0_u8 { try self.load_globs2_bytes(alloc, data.as_slice()); }
+            else { try self.load_pair_lines(alloc, data.as_slice(), kind == 1_u8); }
+        }
+        data.destroy(alloc); path.destroy(alloc);
+        return;
+    }
+
+    pub fn load_system_dir(self: *mut Self, fs_cap: *FsCap, alloc: *mut AllocCap, mime_dir: *[u8]) -> !xdg.XdgError {
+        try self.load_optional_file(fs_cap, alloc, mime_dir, "globs2".as_bytes(), 0_u8);
+        try self.load_optional_file(fs_cap, alloc, mime_dir, "aliases".as_bytes(), 1_u8);
+        try self.load_optional_file(fs_cap, alloc, mime_dir, "subclasses".as_bytes(), 2_u8);
+        return;
+    }
+
+    pub view fn mime_name(self: *Self, id: MimeId) -> *[u8] @noalloc { return self.entry_slice(id.idx); }
+
+    fn resolve_alias_idx(self: *Self, idx: u32) -> u32 @noalloc {
+        let als = self.aliases.as_slice();
+        var cur = idx;
+        var depth: usize = 0_usize;
+        while depth < 8_usize {
+            var found = false;
+            var i: usize = 0_usize;
+            while i < als.len {
+                if als[i].a == cur { cur = als[i].b; found = true; break; }
+                i = i +% 1_usize;
+            }
+            if !found { break; }
+            depth = depth +% 1_usize;
+        }
+        return cur;
+    }
+
+    pub fn canonicalize(self: *Self, mime: *[u8]) -> ?MimeId @noalloc {
+        let idx = self.find_mime_idx(mime);
+        if idx == INVALID_MIME_IDX { return null; }
+        return MimeId.{ idx: self.resolve_alias_idx(idx) };
+    }
+
+    fn is_subtype_idx(self: *Self, child_idx: u32, parent_idx: u32) -> bool @noalloc {
+        let c = self.resolve_alias_idx(child_idx);
+        let p = self.resolve_alias_idx(parent_idx);
+        if c == p || p == self.octet_stream_idx { return true; }
+        let cn = self.entry_slice(c);
+        if p == self.text_plain_idx && xdg.starts_with(cn, "text/".as_bytes()) { return true; }
+        if p == self.xml_idx && xdg.ends_with_icase(cn, "+xml".as_bytes()) { return true; }
+
+        var queue: [32]u32 = [0_u32; 32];
+        var qhead: usize = 0_usize;
+        var qtail: usize = 1_usize;
+        queue[0_usize] = c;
+        let subs = self.subclasses.as_slice();
+        while qhead < qtail && qhead < 32_usize {
+            let node = queue[qhead];
+            qhead = qhead +% 1_usize;
+            var i: usize = 0_usize;
+            while i < subs.len {
+                if subs[i].a == node {
+                    let parent_id = self.resolve_alias_idx(subs[i].b);
+                    if parent_id == p { return true; }
+                    if p == self.text_plain_idx && xdg.starts_with(self.entry_slice(parent_id), "text/".as_bytes()) { return true; }
+                    var seen = false;
+                    var qi: usize = 0_usize;
+                    while qi < qtail && qi < 32_usize { if queue[qi] == parent_id { seen = true; break; } qi = qi +% 1_usize; }
+                    if !seen && qtail < 32_usize { queue[qtail] = parent_id; qtail = qtail +% 1_usize; }
+                }
+                i = i +% 1_usize;
+            }
+        }
+        return false;
+    }
+
+    pub fn is_subtype_of(self: *Self, child: *[u8], parent: *[u8]) -> bool @noalloc {
+        if xdg.bytes_eq_icase(child, parent) || xdg.bytes_eq_icase(parent, "application/octet-stream".as_bytes()) { return true; }
+        if xdg.bytes_eq_icase(parent, "text/plain".as_bytes()) && xdg.starts_with(child, "text/".as_bytes()) { return true; }
+        let ci = self.find_mime_idx(child);
+        let pi = self.find_mime_idx(parent);
+        if ci == INVALID_MIME_IDX || pi == INVALID_MIME_IDX { return false; }
+        return self.is_subtype_idx(ci, pi);
+    }
+
+    fn detect_glob_idx(self: *Self, basename: *[u8]) -> u32 @noalloc {
+        if basename.len == 0_usize { return INVALID_MIME_IDX; }
+        let gs = self.globs.as_slice();
+        let a = self.arena.as_slice();
+        var best_idx: u32 = INVALID_MIME_IDX;
+        var best_w: u8 = 0_u8;
+        var best_len: u16 = 0_u16;
+        var i: usize = 0_usize;
+        while i < gs.len {
+            let r = gs[i];
+            let ps = r.pat_off.widen.[usize]();
+            let pat = a.sub(ps, ps +% r.pat_len.widen.[usize]()) catch { i = i +% 1_usize; continue; };
+            let hit = if r.simple_suffix {
+                if r.case_sensitive { xdg.ends_with(basename, pat) } else { xdg.ends_with_icase(basename, pat) }
+            } else {
+                match_glob_pattern(pat, basename, r.case_sensitive)
+            };
+            if hit && (best_idx == INVALID_MIME_IDX || r.weight > best_w || (r.weight == best_w && r.pat_len > best_len)) {
+                best_idx = r.mime_idx; best_w = r.weight; best_len = r.pat_len;
+            }
+            i = i +% 1_usize;
+        }
+        return if best_idx != INVALID_MIME_IDX { self.resolve_alias_idx(best_idx) } else { INVALID_MIME_IDX };
+    }
+
+    pub fn detect(self: *Self, filename: *[u8], head: *[u8]) -> MimeId @noalloc {
+        let bstart = if let sl = xdg.rfind_byte(filename, b'/') { sl +% 1_usize } else { 0_usize };
+        let basename = filename.sub(bstart, filename.len) catch { filename };
+        let tag = detect_magic_tag(head);
+        let magic_idx: u32 = if tag != MAGIC_NONE && tag.widen.[usize]() < MAGIC_COUNT {
+            self.resolve_alias_idx(self.magic_ids[tag.widen.[usize]()])
+        } else { INVALID_MIME_IDX };
+        let glob_idx = self.detect_glob_idx(basename);
+        if magic_idx != INVALID_MIME_IDX {
+            if glob_idx != INVALID_MIME_IDX && (magic_idx == self.zip_idx || magic_idx == self.xml_idx)
+                && self.is_subtype_idx(glob_idx, magic_idx) { return MimeId.{ idx: glob_idx }; }
+            return MimeId.{ idx: magic_idx };
+        }
+        if glob_idx != INVALID_MIME_IDX { return MimeId.{ idx: glob_idx }; }
+        return MimeId.{ idx: if looks_like_text(head) { self.text_plain_idx } else { self.octet_stream_idx } };
+    }
+
+    pub view fn detect_name(self: *Self, filename: *[u8], head: *[u8]) -> *[u8] @noalloc {
+        return self.entry_slice(self.detect(filename, head).idx);
+    }
+
+    pub fn destroy(self: MimeDb, alloc: *mut AllocCap) {
+        let MimeDb.{ arena, mimes, buckets, globs, aliases, subclasses, magic_ids, octet_stream_idx, text_plain_idx, zip_idx, xml_idx } = self;
+        let _ = magic_ids; let _ = octet_stream_idx; let _ = text_plain_idx; let _ = zip_idx; let _ = xml_idx;
+        arena.destroy(alloc); mimes.destroy(alloc); buckets.destroy(alloc);
+        globs.destroy(alloc); aliases.destroy(alloc); subclasses.destroy(alloc);
+    }
+}

@@ -1,0 +1,261 @@
+module eon_text.specimen;
+
+import core.col;
+import eon_text.ttf;
+import eon_text.atlas;
+import eon_text.shaper;
+
+// ============================================================================
+// Isolated 512x512 Font Specimen Atlas (`libs/eon_text/src/specimen.eon`)
+// 100% safe `core/`-only, zero `@hal`, zero C dependencies.
+// Dedicated 256 KiB R8 glyph cache for Quick Look & Inspector font specimen
+// previews — NEVER touches or pollutes the main UI `TextEngine` atlas!
+// Rasterizes specimen strings directly into caller-owned RGBA8 surfaces.
+// ============================================================================
+
+pub const SPECIMEN_ATLAS_DIM: u32   = 512_u32;
+pub const SPECIMEN_ENTRY_SLOTS: usize = 512_usize;
+
+@inline
+fn floor_i32_spec(x: f32) -> i32 @noalloc {
+    let i = x.trunc_to_int.[i32]();
+    if i.to_float.[f32]() > x {
+        return i -| 1_i32;
+    }
+    return i;
+}
+
+@inline
+fn composite_r8_over_rgba(
+    dst_rgba: *mut [u8],
+    off: usize,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+) @noalloc {
+    if sa == 0_u8 || dst_rgba.len < 4_usize || off > dst_rgba.len - 4_usize {
+        return;
+    }
+    let da = dst_rgba[off + 3_usize];
+    if da == 0_u8 {
+        dst_rgba[off] = sr;
+        dst_rgba[off + 1_usize] = sg;
+        dst_rgba[off + 2_usize] = sb;
+        dst_rgba[off + 3_usize] = sa;
+        return;
+    }
+    let dr = dst_rgba[off].widen.[u32]();
+    let dg = dst_rgba[off + 1_usize].widen.[u32]();
+    let db = dst_rgba[off + 2_usize].widen.[u32]();
+    let sa_u = sa.widen.[u32]();
+    let inv_sa = 255_u32 - sa_u;
+    if da == 255_u8 {
+        dst_rgba[off] = ((sr.widen.[u32]() *% sa_u +% dr *% inv_sa +% 127_u32) / 255_u32).trunc.[u8]();
+        dst_rgba[off + 1_usize] = ((sg.widen.[u32]() *% sa_u +% dg *% inv_sa +% 127_u32) / 255_u32).trunc.[u8]();
+        dst_rgba[off + 2_usize] = ((sb.widen.[u32]() *% sa_u +% db *% inv_sa +% 127_u32) / 255_u32).trunc.[u8]();
+        dst_rgba[off + 3_usize] = 255_u8;
+        return;
+    }
+    let da_scaled = (da.widen.[u32]() *% inv_sa +% 127_u32) / 255_u32;
+    let out_a_raw = sa_u +% da_scaled;
+    let out_a = if out_a_raw > 255_u32 { 255_u32 } else { out_a_raw };
+    let half = out_a >> 1_u32;
+    let or_v = (sr.widen.[u32]() *% sa_u +% dr *% da_scaled +% half) / out_a;
+    let og_v = (sg.widen.[u32]() *% sa_u +% dg *% da_scaled +% half) / out_a;
+    let ob_v = (sb.widen.[u32]() *% sa_u +% db *% da_scaled +% half) / out_a;
+    dst_rgba[off] = (if or_v > 255_u32 { 255_u32 } else { or_v }).trunc.[u8]();
+    dst_rgba[off + 1_usize] = (if og_v > 255_u32 { 255_u32 } else { og_v }).trunc.[u8]();
+    dst_rgba[off + 2_usize] = (if ob_v > 255_u32 { 255_u32 } else { ob_v }).trunc.[u8]();
+    dst_rgba[off + 3_usize] = out_a.trunc.[u8]();
+}
+
+/// Measure horizontal advance width of a single specimen line in pixels (zero-alloc).
+pub fn measure_line(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f32) -> f32 @noalloc {
+    return shaper.measure_line(font, font_data, text, px_size).width;
+}
+
+/// Isolated `512x512` (`256 KiB`) R8 glyph cache for rendering arbitrary previewed
+/// TrueType fonts onto dedicated RGBA8 specimen textures without touching UI atlases.
+pub linear struct FontSpecimenAtlas {
+    pub pixels: col.DynBuf[u8];
+    pub entries: col.DynBuf[atlas.GlyphEntry];
+    pub atlas_core: atlas.GlyphAtlasCore;
+    pub generation: u64;
+}
+
+impl FontSpecimenAtlas {
+    pub fn init(alloc: *mut AllocCap) -> FontSpecimenAtlas ! OutOfMemory {
+        let total = SPECIMEN_ATLAS_DIM.widen.[usize]() *% SPECIMEN_ATLAS_DIM.widen.[usize]();
+        var pixels = try col.DynBuf.[u8].init(alloc, total);
+        errdefer pixels.destroy(alloc);
+        var i: usize = 0_usize;
+        while i < total {
+            try pixels.push(alloc, 0_u8);
+            i = i +% 1_usize;
+        }
+
+        var entries = try col.DynBuf.[atlas.GlyphEntry].init(alloc, SPECIMEN_ENTRY_SLOTS);
+        errdefer entries.destroy(alloc);
+        var ei: usize = 0_usize;
+        while ei < SPECIMEN_ENTRY_SLOTS {
+            try entries.push(alloc, atlas.GlyphEntry.empty());
+            ei = ei +% 1_usize;
+        }
+
+        return FontSpecimenAtlas.{
+            pixels: pixels,
+            entries: entries,
+            atlas_core: atlas.GlyphAtlasCore.new(SPECIMEN_ATLAS_DIM, SPECIMEN_ATLAS_DIM),
+            generation: 1_u64,
+        };
+    }
+
+    pub fn destroy(self: FontSpecimenAtlas, alloc: *mut AllocCap) {
+        let FontSpecimenAtlas.{ pixels, entries, atlas_core: _, generation: _ } = self;
+        pixels.destroy(alloc);
+        entries.destroy(alloc);
+    }
+
+    /// Clear shelf packing state & cached glyphs for a new previewed font without reallocating.
+    pub fn reset(self: *mut Self) {
+        self.atlas_core.reset(self.pixels.as_mut_slice(), self.entries.as_mut_slice());
+        self.generation = self.atlas_core.generation;
+    }
+
+    /// Select active sRGB gamma stem-darkening profile (`GAMMA_LINEAR`, `GAMMA_DARK_UI`, `GAMMA_LIGHT_UI`).
+    pub fn set_gamma_mode(self: *mut Self, mode: u8) @noalloc {
+        self.atlas_core.set_gamma_mode(mode);
+    }
+
+    /// Measure single-line horizontal advance width of `text` in pixels.
+    pub fn measure_line(font: *ttf.TtfFont, font_data: *[u8], text: *[u8], px_size: f32) -> f32 @noalloc {
+        return shaper.measure_line(font, font_data, text, px_size).width;
+    }
+
+    /// Shape, rasterize (with caching in this isolated 512x512 R8 atlas), and alpha-blend `text`
+    /// onto a caller-supplied RGBA8 surface (`dst_w x dst_h`) starting at `(origin_x, baseline_y)`,
+    /// clipped horizontally at `max_x` (if `max_x > 0`). Returns total horizontal advance in pixels.
+    pub fn rasterize_text_to_rgba(
+        self: *mut Self,
+        font: *ttf.TtfFont,
+        font_data: *[u8],
+        text: *[u8],
+        px_size: f32,
+        color_r: u8,
+        color_g: u8,
+        color_b: u8,
+        dst_rgba: *mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+        origin_x: i32,
+        baseline_y: i32,
+        max_x: i32,
+    ) -> f32 {
+        if !font.valid || font.is_cff_otf || dst_w == 0_u32 || dst_h == 0_u32 || dst_w > 16384_u32 || dst_h > 16384_u32 || text.len == 0_usize {
+            return 0.0_f32;
+        }
+        let dst_w_i = dst_w.bitcast.[i32]();
+        let dst_h_i = dst_h.bitcast.[i32]();
+        let clip_x = if max_x > 0_i32 && max_x < dst_w_i { max_x } else { dst_w_i };
+        if max_x > 0_i32 && origin_x >= clip_x {
+            return 0.0_f32;
+        }
+
+        let scale = font.scale_for_px(px_size);
+        let origin_xf = origin_x.to_float.[f32]();
+        let clip_xf = clip_x.to_float.[f32]();
+        let aw = self.atlas_core.width.widen.[usize]();
+        let dst_w_u = dst_w.widen.[usize]();
+
+        var pen_x = origin_xf;
+        var prev_gid: u16 = 0_u16;
+        var has_prev = false;
+        var idx: usize = 0_usize;
+
+        while idx < text.len {
+            let dec = shaper.next_codepoint(text, idx);
+            idx = dec.next_idx;
+            if dec.cp == 10_u32 || dec.cp == 13_u32 {
+                break;
+            }
+            let gid = font.glyph_index(font_data, dec.cp);
+            if has_prev {
+                let kern = font.kern_advance(font_data, prev_gid, gid);
+                pen_x = pen_x + kern.to_float.[f32]() * scale;
+            }
+            if pen_x >= clip_xf {
+                break;
+            }
+
+            var base_ix: i32 = 0_i32;
+            var subpx_phase: u8 = 0_u8;
+            if px_size <= 28.0_f32 {
+                let q4 = floor_i32_spec(pen_x * 4.0_f32 + 0.5_f32);
+                let ph = q4 & 3_i32;
+                base_ix = (q4 -% ph) / 4_i32;
+                subpx_phase = ph.trunc.[u8]();
+            } else {
+                base_ix = floor_i32_spec(pen_x + 0.5_f32);
+                subpx_phase = 0_u8;
+            }
+
+            let ent = shaper.fetch_or_rasterize_glyph_subpx(
+                font,
+                font_data,
+                0_u16,
+                gid,
+                px_size,
+                subpx_phase,
+                &mut self.atlas_core,
+                self.pixels.as_mut_slice(),
+                self.entries.as_mut_slice(),
+            );
+
+            if ent.width > 0_u16 && ent.height > 0_u16 {
+                let gx0 = base_ix +% ttf.sign_i16_i32(ent.bearing_x);
+                let gy0 = baseline_y -% ttf.sign_i16_i32(ent.bearing_y);
+                let gw = ent.width.widen.[usize]();
+                let gh = ent.height.widen.[usize]();
+                let ax = ent.atlas_x.widen.[usize]();
+                let ay = ent.atlas_y.widen.[usize]();
+                let apix = self.pixels.as_slice();
+
+                var ry: usize = 0_usize;
+                while ry < gh {
+                    let dy = gy0 +% ry.trunc.[i32]();
+                    if dy >= 0_i32 && dy < dst_h_i {
+                        let dy_u = dy.bitcast.[u32]().widen.[usize]();
+                        let src_row = (ay +% ry) *% aw +% ax;
+                        let dst_row = dy_u *% dst_w_u;
+                        var rx: usize = 0_usize;
+                        while rx < gw {
+                            let dx = gx0 +% rx.trunc.[i32]();
+                            if dx >= 0_i32 && dx < clip_x {
+                                let s_idx = src_row +% rx;
+                                if s_idx < apix.len {
+                                    let alpha = apix[s_idx];
+                                    if alpha != 0_u8 {
+                                        let dx_u = dx.bitcast.[u32]().widen.[usize]();
+                                        let d_off = (dst_row +% dx_u) *% 4_usize;
+                                        composite_r8_over_rgba(dst_rgba, d_off, color_r, color_g, color_b, alpha);
+                                    }
+                                }
+                            }
+                            rx = rx +% 1_usize;
+                        }
+                    }
+                    ry = ry +% 1_usize;
+                }
+            }
+
+            let hm = font.hmetrics(font_data, gid);
+            pen_x = pen_x + hm.advance_width.widen.[u32]().to_float.[f32]() * scale;
+            prev_gid = gid;
+            has_prev = true;
+        }
+
+        self.generation = self.atlas_core.generation;
+        return pen_x - origin_xf;
+    }
+}

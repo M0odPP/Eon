@@ -1,0 +1,413 @@
+module eon_ui.components.modal_backdrop;
+
+import core.math_vec;
+import eon_win.events;
+import eon_ui.div;
+import eon_ui.input;
+import eon_ui.keymap;
+import eon_ui.theme;
+
+// ============================================================================
+// Modal Backdrop, LIFO Stack (`MAX_MODAL_DEPTH = 4`) & Focus Trap Scope
+// (`libs/eon_ui/src/components/modal_backdrop.eon`)
+// 100% safe, `core/`-only, zero heap allocations (works identically on nostd).
+// ============================================================================
+
+pub const MAX_MODAL_DEPTH: usize = 4_usize;
+pub const MAX_TRAP_STOPS: usize = 32_usize;
+pub const BASE_MODAL_SCRIM_Z: i16 = 100_i16;
+pub const MODAL_LAYER_STRIDE_Z: i16 = 20_i16;
+
+pub enum ModalDismissPolicy : u8 {
+    EscapeAndBackdrop = 0,
+    EscapeOnly = 1,
+    BackdropOnly = 2,
+    ExplicitOnly = 3,
+}
+
+pub enum ModalKeyOutcome : u8 {
+    NotOpen = 0,
+    Ignored = 1,
+    FocusMoved = 2,
+    Dismissed = 3,
+    Blocked = 4,
+}
+
+pub struct ModalKeyResult {
+    pub outcome: ModalKeyOutcome;
+    pub modal_id: u32;
+    pub action_id: u32;
+    pub focus_id: u32;
+}
+
+pub enum BackdropHit : u8 {
+    PassThrough = 0,
+    InsideModal = 1,
+    ScrimBlocked = 2,
+    ScrimDismiss = 3,
+}
+
+/// Self-contained Tab / Shift+Tab focus trap scope for a single modal dialog.
+/// Guarantees keyboard focus cannot escape into background windows or panes.
+pub struct ModalFocusTrap {
+    pub stops: [32]u32;
+    pub len: usize;
+    pub active_idx: usize;
+    pub saved_focus_id: u32;
+    pub context_id: u16;
+}
+
+impl ModalFocusTrap {
+    pub fn new(context_id: u16, saved_focus_id: u32) -> ModalFocusTrap @noalloc {
+        return ModalFocusTrap.{
+            stops: [input.FOCUS_NONE; 32],
+            len: 0_usize,
+            active_idx: 0_usize,
+            saved_focus_id: saved_focus_id,
+            context_id: context_id,
+        };
+    }
+
+    pub fn clear_stops(self: *mut Self) @noalloc {
+        self.len = 0_usize;
+        self.active_idx = 0_usize;
+    }
+
+    pub fn add_stop(self: *mut Self, focus_id: u32) -> bool @noalloc {
+        if focus_id == input.FOCUS_NONE || self.len >= MAX_TRAP_STOPS {
+            return false;
+        }
+        var i: usize = 0_usize;
+        while i < self.len {
+            if self.stops[i] == focus_id {
+                return true;
+            }
+            i = i +% 1_usize;
+        }
+        self.stops[self.len] = focus_id;
+        self.len = self.len +% 1_usize;
+        return true;
+    }
+
+    pub fn contains(self: *Self, focus_id: u32) -> bool @noalloc {
+        if focus_id == input.FOCUS_NONE {
+            return false;
+        }
+        var i: usize = 0_usize;
+        while i < self.len && i < MAX_TRAP_STOPS {
+            if self.stops[i] == focus_id {
+                return true;
+            }
+            i = i +% 1_usize;
+        }
+        return false;
+    }
+
+    pub fn current_focus(self: *Self) -> u32 @noalloc {
+        if self.len == 0_usize || self.active_idx >= self.len || self.active_idx >= MAX_TRAP_STOPS {
+            return input.FOCUS_NONE;
+        }
+        return self.stops[self.active_idx];
+    }
+
+    pub fn set_focus(self: *mut Self, focus_id: u32) -> bool @noalloc {
+        var i: usize = 0_usize;
+        while i < self.len && i < MAX_TRAP_STOPS {
+            if self.stops[i] == focus_id {
+                self.active_idx = i;
+                return true;
+            }
+            i = i +% 1_usize;
+        }
+        return false;
+    }
+
+    pub fn cycle_next(self: *mut Self) -> u32 @noalloc {
+        if self.len == 0_usize {
+            return input.FOCUS_NONE;
+        }
+        self.active_idx = (self.active_idx +% 1_usize) % self.len;
+        return self.current_focus();
+    }
+
+    pub fn cycle_prev(self: *mut Self) -> u32 @noalloc {
+        if self.len == 0_usize {
+            return input.FOCUS_NONE;
+        }
+        if self.active_idx == 0_usize || self.active_idx >= self.len {
+            self.active_idx = self.len - 1_usize;
+        } else {
+            self.active_idx = self.active_idx - 1_usize;
+        }
+        return self.current_focus();
+    }
+
+    /// Enforce trap invariant on `FocusTree`: if focused ID escaped outside the trap, snap it back in.
+    pub fn apply_to_focus_tree(self: *Self, tree: *mut input.FocusTree) {
+        if self.len == 0_usize {
+            return;
+        }
+        if !self.contains(tree.focused_id) {
+            tree.focus(self.current_focus());
+        }
+    }
+}
+
+pub struct ModalEntry {
+    pub modal_id: u32;
+    pub dismiss_policy: ModalDismissPolicy;
+    pub dismiss_action: u32;
+    pub scrim_z: i16;
+    pub modal_z: i16;
+    pub trap: ModalFocusTrap;
+    pub dialog_bounds: math_vec.Bounds;
+}
+
+impl ModalEntry {
+    pub fn empty() -> ModalEntry {
+        return ModalEntry.{
+            modal_id: 0_u32,
+            dismiss_policy: .EscapeAndBackdrop,
+            dismiss_action: keymap.ACTION_NONE,
+            scrim_z: BASE_MODAL_SCRIM_Z,
+            modal_z: BASE_MODAL_SCRIM_Z +% 10_i16,
+            trap: ModalFocusTrap.new(keymap.CTX_GLOBAL, input.FOCUS_NONE),
+            dialog_bounds: math_vec.Bounds.zero(),
+        };
+    }
+
+    @inline
+    pub fn allows_escape(self: *Self) -> bool @noalloc {
+        return self.dismiss_policy == .EscapeAndBackdrop || self.dismiss_policy == .EscapeOnly;
+    }
+
+    @inline
+    pub fn allows_backdrop_dismiss(self: *Self) -> bool @noalloc {
+        return self.dismiss_policy == .EscapeAndBackdrop || self.dismiss_policy == .BackdropOnly;
+    }
+}
+
+/// LIFO modal dialog stack (up to `MAX_MODAL_DEPTH = 4`) managing layered z-indices,
+/// focus trapping, Escape-to-dismiss policy, and backdrop scrim hit-blocking.
+pub struct ModalStack {
+    entries: [4]ModalEntry;
+    pub depth: usize;
+}
+
+impl ModalStack {
+    pub fn new() -> ModalStack {
+        return ModalStack.{
+            entries: [ModalEntry.empty(); 4],
+            depth: 0_usize,
+        };
+    }
+
+    pub fn clear(self: *mut Self) @noalloc {
+        self.depth = 0_usize;
+    }
+
+    @inline
+    pub fn is_open(self: *Self) -> bool @noalloc {
+        return self.depth > 0_usize;
+    }
+
+    @inline
+    pub fn is_full(self: *Self) -> bool @noalloc {
+        return self.depth >= MAX_MODAL_DEPTH;
+    }
+
+    pub fn push(
+        self: *mut Self,
+        modal_id: u32,
+        policy: ModalDismissPolicy,
+        dismiss_action: u32,
+        context_id: u16,
+        saved_focus_id: u32,
+        dialog_bounds: math_vec.Bounds,
+    ) -> bool @noalloc {
+        if modal_id == 0_u32 || self.depth >= MAX_MODAL_DEPTH {
+            return false;
+        }
+        let d_i16 = self.depth.trunc.[i16]();
+        let scrim_z = BASE_MODAL_SCRIM_Z +% (d_i16 *% MODAL_LAYER_STRIDE_Z);
+        let modal_z = scrim_z +% 10_i16;
+        self.entries[self.depth] = ModalEntry.{
+            modal_id: modal_id,
+            dismiss_policy: policy,
+            dismiss_action: dismiss_action,
+            scrim_z: scrim_z,
+            modal_z: modal_z,
+            trap: ModalFocusTrap.new(context_id, saved_focus_id),
+            dialog_bounds: dialog_bounds,
+        };
+        self.depth = self.depth +% 1_usize;
+        return true;
+    }
+
+    pub fn pop(self: *mut Self) -> ?ModalEntry @noalloc {
+        if self.depth == 0_usize {
+            return null;
+        }
+        self.depth = self.depth - 1_usize;
+        let idx = self.depth;
+        if idx < MAX_MODAL_DEPTH {
+            return self.entries[idx];
+        }
+        return null;
+    }
+
+    /// Pop the topmost modal in LIFO order and restore focus to either the next lower
+    /// modal's trapped focus stop or the saved background `FocusHandle`.
+    pub fn pop_and_restore(self: *mut Self, focus: *mut input.FocusTree) -> ?u32 {
+        let popped = self.pop() orelse return null;
+        if self.depth > 0_usize && self.depth <= MAX_MODAL_DEPTH {
+            let under = self.entries[self.depth - 1_usize];
+            let under_f = under.trap.current_focus();
+            if under_f != input.FOCUS_NONE {
+                focus.focus(under_f);
+            } else {
+                focus.focus(popped.trap.saved_focus_id);
+            }
+        } else {
+            focus.focus(popped.trap.saved_focus_id);
+        }
+        return popped.modal_id;
+    }
+
+    pub fn top(self: *Self) -> ?ModalEntry @noalloc {
+        if self.depth == 0_usize || self.depth > MAX_MODAL_DEPTH {
+            return null;
+        }
+        return self.entries[self.depth - 1_usize];
+    }
+
+    pub view fn top_mut(self: *mut Self) -> ?*mut ModalEntry @noalloc {
+        if self.depth == 0_usize || self.depth > MAX_MODAL_DEPTH {
+            return null;
+        }
+        return &mut self.entries[self.depth - 1_usize];
+    }
+
+    pub fn top_modal_id(self: *Self) -> u32 @noalloc {
+        if let e = self.top() {
+            return e.modal_id;
+        }
+        return 0_u32;
+    }
+
+    pub fn contains(self: *Self, modal_id: u32) -> bool @noalloc {
+        var i: usize = 0_usize;
+        while i < self.depth && i < MAX_MODAL_DEPTH {
+            if self.entries[i].modal_id == modal_id {
+                return true;
+            }
+            i = i +% 1_usize;
+        }
+        return false;
+    }
+
+    pub fn can_escape_dismiss(self: *Self) -> bool @noalloc {
+        if let e = self.top() {
+            return e.allows_escape();
+        }
+        return false;
+    }
+
+    /// Handle Escape-to-dismiss policy and trapped Tab/Shift+Tab focus cycling for the topmost modal.
+    pub fn handle_key(self: *mut Self, ke: events.KeyEvent, focus: *mut input.FocusTree) -> ModalKeyResult {
+        if self.depth == 0_usize || self.depth > MAX_MODAL_DEPTH {
+            return ModalKeyResult.{
+                outcome: .NotOpen,
+                modal_id: 0_u32,
+                action_id: keymap.ACTION_NONE,
+                focus_id: input.FOCUS_NONE,
+            };
+        }
+        let top_idx = self.depth - 1_usize;
+        let mid = self.entries[top_idx].modal_id;
+        let act = self.entries[top_idx].dismiss_action;
+
+        if ke.key == .Escape {
+            if self.entries[top_idx].allows_escape() {
+                _ = self.pop_and_restore(focus);
+                return ModalKeyResult.{
+                    outcome: .Dismissed,
+                    modal_id: mid,
+                    action_id: act,
+                    focus_id: focus.focused_id,
+                };
+            }
+            return ModalKeyResult.{
+                outcome: .Blocked,
+                modal_id: mid,
+                action_id: keymap.ACTION_NONE,
+                focus_id: focus.focused_id,
+            };
+        }
+
+        let non_shift = ke.mods.bits & (events.MOD_CTRL | events.MOD_ALT | events.MOD_META);
+        if ke.key == .Tab && non_shift == 0_u8 {
+            let next_f = if ke.mods.has_shift() {
+                self.entries[top_idx].trap.cycle_prev()
+            } else {
+                self.entries[top_idx].trap.cycle_next()
+            };
+            if next_f != input.FOCUS_NONE {
+                focus.focus(next_f);
+            }
+            return ModalKeyResult.{
+                outcome: .FocusMoved,
+                modal_id: mid,
+                action_id: keymap.ACTION_NONE,
+                focus_id: next_f,
+            };
+        }
+
+        return ModalKeyResult.{
+            outcome: .Ignored,
+            modal_id: mid,
+            action_id: keymap.ACTION_NONE,
+            focus_id: focus.focused_id,
+        };
+    }
+
+    /// Backdrop scrim hit-blocking helper: absorbs all clicks outside the topmost modal dialog,
+    /// returning `.ScrimDismiss` when the active policy permits backdrop dismissal or `.ScrimBlocked`
+    /// when it must absorb clicks silently without passing them to underlying panes.
+    pub fn hit_test_backdrop(self: *Self, p: math_vec.Point) -> BackdropHit {
+        if self.depth == 0_usize || self.depth > MAX_MODAL_DEPTH {
+            return .PassThrough;
+        }
+        let top = self.entries[self.depth - 1_usize];
+        if top.dialog_bounds.contains(p) {
+            return .InsideModal;
+        }
+        if top.allows_backdrop_dismiss() {
+            return .ScrimDismiss;
+        }
+        return .ScrimBlocked;
+    }
+
+    /// Returns `true` whenever a modal scrim is active and must block pointer hits to underlying UI.
+    @inline
+    pub fn blocks_behind(self: *Self) -> bool @noalloc {
+        return self.depth > 0_usize;
+    }
+}
+
+/// Neutral matte full-viewport scrim `Div` aligned to `entry.scrim_z`.
+pub fn scrim_div(th: *theme.Theme, entry: *ModalEntry, scrim_elem_id: u64) -> div.Div {
+    var d = div.div()
+        .id(scrim_elem_id)
+        .absolute()
+        .inset_all(0.0_f32)
+        .z_index(entry.scrim_z)
+        .bg(th.scrim)
+        .flex()
+        .items_center()
+        .justify_center();
+    if entry.allows_backdrop_dismiss() && entry.dismiss_action != keymap.ACTION_NONE {
+        d = d.on_click(entry.dismiss_action);
+    }
+    return d;
+}

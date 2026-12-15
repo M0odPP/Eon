@@ -1,0 +1,751 @@
+module eon_archive.inflate;
+
+import core.col;
+import eon_archive.security as sec;
+
+// ============================================================================
+// Pure-Eon RFC 1951 Inflate (Stored, Fixed & Dynamic Huffman, 32 KiB Window)
+// Built-in `RatioMonitor` + `max_total_uncompressed` bomb protection.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// ============================================================================
+
+const FAST_BITS: u32 = 9_u32;
+const FAST_SIZE: usize = 512_usize;
+const FAST_MASK: u64 = 511_u64;
+const MAX_BITS: usize = 15_usize;
+const MAX_WINDOW: usize = 32768_usize;
+const RATIO_CHECK_STRIDE: usize = 4096_usize;
+
+const LEN_BASE: [29]u16 = [
+    3_u16, 4_u16, 5_u16, 6_u16, 7_u16, 8_u16, 9_u16, 10_u16,
+    11_u16, 13_u16, 15_u16, 17_u16, 19_u16, 23_u16, 27_u16, 31_u16,
+    35_u16, 43_u16, 51_u16, 59_u16, 67_u16, 83_u16, 99_u16, 115_u16,
+    131_u16, 163_u16, 195_u16, 227_u16, 258_u16,
+];
+
+const LEN_EXTRA: [29]u8 = [
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    1_u8, 1_u8, 1_u8, 1_u8, 2_u8, 2_u8, 2_u8, 2_u8,
+    3_u8, 3_u8, 3_u8, 3_u8, 4_u8, 4_u8, 4_u8, 4_u8,
+    5_u8, 5_u8, 5_u8, 5_u8, 0_u8,
+];
+
+const DIST_BASE: [30]u16 = [
+    1_u16, 2_u16, 3_u16, 4_u16, 5_u16, 7_u16, 9_u16, 13_u16,
+    17_u16, 25_u16, 33_u16, 49_u16, 65_u16, 97_u16, 129_u16, 193_u16,
+    257_u16, 385_u16, 513_u16, 769_u16, 1025_u16, 1537_u16, 2049_u16, 3073_u16,
+    4097_u16, 6145_u16, 8193_u16, 12289_u16, 16385_u16, 24577_u16,
+];
+
+const DIST_EXTRA: [30]u8 = [
+    0_u8, 0_u8, 0_u8, 0_u8, 1_u8, 1_u8, 2_u8, 2_u8,
+    3_u8, 3_u8, 4_u8, 4_u8, 5_u8, 5_u8, 6_u8, 6_u8,
+    7_u8, 7_u8, 8_u8, 8_u8, 9_u8, 9_u8, 10_u8, 10_u8,
+    11_u8, 11_u8, 12_u8, 12_u8, 13_u8, 13_u8,
+];
+
+const CL_ORDER: [19]usize = [
+    16_usize, 17_usize, 18_usize, 0_usize, 8_usize, 7_usize, 9_usize, 6_usize,
+    10_usize, 5_usize, 11_usize, 4_usize, 12_usize, 3_usize, 13_usize, 2_usize,
+    14_usize, 1_usize, 15_usize,
+];
+
+pub struct InflateResult {
+    pub bytes_consumed: usize;
+    pub bytes_written: usize;
+}
+
+struct BitReader {
+    pos: usize;
+    start_pos: usize;
+    bit_buf: u64;
+    bit_cnt: u32;
+}
+
+impl BitReader {
+    @inline
+    fn init(start_pos: usize) -> BitReader @noalloc {
+        return BitReader.{
+            pos: start_pos,
+            start_pos: start_pos,
+            bit_buf: 0_u64,
+            bit_cnt: 0_u32,
+        };
+    }
+
+    @inline
+    fn refill(self: *mut Self, src: *[u8]) @noalloc {
+        while self.bit_cnt <= 56_u32 && self.pos < src.len {
+            let b = src[self.pos].widen.[u64]();
+            self.bit_buf = self.bit_buf | (b <<% self.bit_cnt.widen.[u64]());
+            self.pos = self.pos +% 1_usize;
+            self.bit_cnt = self.bit_cnt +% 8_u32;
+        }
+    }
+
+    @inline
+    fn read_bits(self: *mut Self, src: *[u8], n: u32) -> u32 ! sec.ArchiveError @noalloc {
+        if n == 0_u32 {
+            return 0_u32;
+        }
+        if n > 32_u32 {
+            return .CorruptData;
+        }
+        if self.bit_cnt < n {
+            self.refill(src);
+            if self.bit_cnt < n {
+                return .Truncated;
+            }
+        }
+        let mask = (1_u64 <<% n.widen.[u64]()) -% 1_u64;
+        let val = (self.bit_buf & mask).trunc.[u32]();
+        self.bit_buf = self.bit_buf >> n.widen.[u64]();
+        self.bit_cnt = self.bit_cnt - n;
+        return val;
+    }
+
+    @inline
+    fn align_to_byte(self: *mut Self) @noalloc {
+        let rem = self.bit_cnt & 7_u32;
+        if rem > 0_u32 && self.bit_cnt >= rem {
+            self.bit_buf = self.bit_buf >> rem.widen.[u64]();
+            self.bit_cnt = self.bit_cnt - rem;
+        }
+        let buffered = (self.bit_cnt >> 3_u32).widen.[usize]();
+        if self.pos >= buffered {
+            self.pos = self.pos - buffered;
+        }
+        self.bit_buf = 0_u64;
+        self.bit_cnt = 0_u32;
+    }
+
+    @inline
+    fn consumed_bytes(self: *Self) -> u64 @noalloc {
+        let buffered = (self.bit_cnt >> 3_u32).widen.[usize]();
+        let adv = if self.pos >= self.start_pos { self.pos - self.start_pos } else { 0_usize };
+        let net = if adv >= buffered { adv - buffered } else { 0_usize };
+        return net.widen.[u64]();
+    }
+}
+
+struct HuffTable {
+    fast: [512]u16;
+    count: [16]u16;
+    first_code: [16]u32;
+    first_sym: [16]u16;
+    syms: [320]u16;
+    max_len: u8;
+}
+
+@inline
+fn bit_reverse(code: u32, len: u32) -> u32 @noalloc {
+    var c = code;
+    var r: u32 = 0_u32;
+    var i: u32 = 0_u32;
+    while i < len {
+        r = (r <<% 1_u32) | (c & 1_u32);
+        c = c >> 1_u32;
+        i = i +% 1_u32;
+    }
+    return r;
+}
+
+fn build_huff_table(
+    lengths: *[u8],
+    num_syms: usize,
+    allow_empty: bool,
+    tbl: *mut HuffTable,
+) -> !sec.ArchiveError @noalloc {
+    var i: usize = 0_usize;
+    while i < FAST_SIZE {
+        tbl.fast[i] = 0_u16;
+        i = i +% 1_usize;
+    }
+    i = 0_usize;
+    while i < 16_usize {
+        tbl.count[i] = 0_u16;
+        tbl.first_code[i] = 0_u32;
+        tbl.first_sym[i] = 0_u16;
+        i = i +% 1_usize;
+    }
+    tbl.max_len = 0_u8;
+
+    if num_syms > lengths.len || num_syms > 320_usize {
+        return .CorruptData;
+    }
+
+    var total_used: usize = 0_usize;
+    i = 0_usize;
+    while i < num_syms {
+        let bl = lengths[i];
+        if bl > 15_u8 {
+            return .CorruptData;
+        }
+        if bl > 0_u8 {
+            let bli = bl.widen.[usize]();
+            tbl.count[bli] = tbl.count[bli] +% 1_u16;
+            if bl > tbl.max_len {
+                tbl.max_len = bl;
+            }
+            total_used = total_used +% 1_usize;
+        }
+        i = i +% 1_usize;
+    }
+
+    if total_used == 0_usize {
+        if allow_empty {
+            return;
+        }
+        return .CorruptData;
+    }
+
+    var left: i32 = 1_i32;
+    var code: u32 = 0_u32;
+    var sym_off: u16 = 0_u16;
+    var offs: [16]u16 = [0_u16; 16];
+    var bl_i: usize = 1_usize;
+    while bl_i <= MAX_BITS {
+        let cnt = tbl.count[bl_i].widen.[i32]();
+        left = (left *% 2_i32) -% cnt;
+        if left < 0_i32 {
+            return .CorruptData;
+        }
+        tbl.first_code[bl_i] = code;
+        tbl.first_sym[bl_i] = sym_off;
+        offs[bl_i] = sym_off;
+        code = (code +% tbl.count[bl_i].widen.[u32]()) <<% 1_u32;
+        sym_off = sym_off +% tbl.count[bl_i];
+        bl_i = bl_i +% 1_usize;
+    }
+
+    // Complete prefix tree check (RFC 1951 allows single-symbol 1-bit trees)
+    if left > 0_i32 && !(total_used == 1_usize && tbl.max_len == 1_u8) {
+        return .CorruptData;
+    }
+
+    i = 0_usize;
+    while i < num_syms {
+        let bl = lengths[i];
+        if bl > 0_u8 && bl <= 15_u8 {
+            let bli = bl.widen.[usize]();
+            let dst_idx = offs[bli].widen.[usize]();
+            if dst_idx < 320_usize {
+                tbl.syms[dst_idx] = i.trunc.[u16]();
+            }
+            offs[bli] = offs[bli] +% 1_u16;
+        }
+        i = i +% 1_usize;
+    }
+
+    bl_i = 1_usize;
+    while bl_i <= FAST_BITS.widen.[usize]() {
+        let cnt = tbl.count[bl_i].widen.[usize]();
+        let fc = tbl.first_code[bl_i];
+        let fs = tbl.first_sym[bl_i].widen.[usize]();
+        let step = 1_usize <<% bl_i;
+        let len_tag = (bl_i.trunc.[u16]()) <<% 11_u16;
+        var k: usize = 0_usize;
+        while k < cnt {
+            let sym_idx = fs +% k;
+            if sym_idx < 320_usize {
+                let sym = tbl.syms[sym_idx];
+                let entry = (sym & 0x07FF_u16) | len_tag;
+                let rev = bit_reverse(fc +% k.trunc.[u32](), bl_i.trunc.[u32]()).widen.[usize]();
+                var fill = rev;
+                while fill < FAST_SIZE {
+                    tbl.fast[fill] = entry;
+                    fill = fill +% step;
+                }
+            }
+            k = k +% 1_usize;
+        }
+        bl_i = bl_i +% 1_usize;
+    }
+    return;
+}
+
+@inline
+fn decode_huff(br: *mut BitReader, src: *[u8], tbl: *HuffTable) -> u16 ! sec.ArchiveError @noalloc {
+    if tbl.max_len == 0_u8 {
+        return .CorruptData;
+    }
+    if br.bit_cnt < 15_u32 {
+        br.refill(src);
+    }
+    if br.bit_cnt == 0_u32 {
+        return .Truncated;
+    }
+    let idx = (br.bit_buf & FAST_MASK).trunc.[usize]();
+    let entry = tbl.fast[idx];
+    let flen = (entry >> 11_u16).widen.[u32]();
+    if flen > 0_u32 {
+        if br.bit_cnt < flen {
+            return .Truncated;
+        }
+        br.bit_buf = br.bit_buf >> flen.widen.[u64]();
+        br.bit_cnt = br.bit_cnt - flen;
+        return entry & 0x07FF_u16;
+    }
+
+    var code: u32 = 0_u32;
+    var bl: usize = 1_usize;
+    let max_bl = tbl.max_len.widen.[usize]();
+    while bl <= max_bl && bl <= MAX_BITS {
+        if br.bit_cnt == 0_u32 {
+            br.refill(src);
+            if br.bit_cnt == 0_u32 {
+                return .Truncated;
+            }
+        }
+        let bit = (br.bit_buf & 1_u64).trunc.[u32]();
+        br.bit_buf = br.bit_buf >> 1_u64;
+        br.bit_cnt = br.bit_cnt - 1_u32;
+        code = (code <<% 1_u32) | bit;
+        let cnt = tbl.count[bl].widen.[u32]();
+        let fc = tbl.first_code[bl];
+        if cnt > 0_u32 && code >= fc {
+            let delta = code - fc;
+            if delta < cnt {
+                let sym_idx = tbl.first_sym[bl].widen.[usize]() +% delta.widen.[usize]();
+                if sym_idx < 320_usize {
+                    return tbl.syms[sym_idx];
+                }
+                return .CorruptData;
+            }
+        }
+        bl = bl +% 1_usize;
+    }
+    return .CorruptData;
+}
+
+fn build_fixed_tables(lit_tbl: *mut HuffTable, dist_tbl: *mut HuffTable) -> !sec.ArchiveError @noalloc {
+    var lit_lens: [288]u8 = [0_u8; 288];
+    var i: usize = 0_usize;
+    while i < 144_usize { lit_lens[i] = 8_u8; i = i +% 1_usize; }
+    while i < 256_usize { lit_lens[i] = 9_u8; i = i +% 1_usize; }
+    while i < 280_usize { lit_lens[i] = 7_u8; i = i +% 1_usize; }
+    while i < 288_usize { lit_lens[i] = 8_u8; i = i +% 1_usize; }
+    try build_huff_table(&lit_lens, 288_usize, false, lit_tbl);
+
+    let dist_lens: [32]u8 = [5_u8; 32];
+    try build_huff_table(&dist_lens, 32_usize, false, dist_tbl);
+    return;
+}
+
+fn decode_dynamic_tables(
+    br: *mut BitReader,
+    src: *[u8],
+    lit_tbl: *mut HuffTable,
+    dist_tbl: *mut HuffTable,
+    cl_tbl: *mut HuffTable,
+) -> !sec.ArchiveError @noalloc {
+    let hlit_bits = try br.read_bits(src, 5_u32);
+    let hdist_bits = try br.read_bits(src, 5_u32);
+    let hclen_bits = try br.read_bits(src, 4_u32);
+    let hlit = hlit_bits.widen.[usize]() +% 257_usize;
+    let hdist = hdist_bits.widen.[usize]() +% 1_usize;
+    let hclen = hclen_bits.widen.[usize]() +% 4_usize;
+    if hlit > 286_usize || hdist > 30_usize || hclen > 19_usize {
+        return .CorruptData;
+    }
+
+    var cl_lens: [19]u8 = [0_u8; 19];
+    var i: usize = 0_usize;
+    while i < hclen {
+        let v = try br.read_bits(src, 3_u32);
+        let co = CL_ORDER[i];
+        if co < 19_usize {
+            cl_lens[co] = v.trunc.[u8]();
+        }
+        i = i +% 1_usize;
+    }
+    try build_huff_table(&cl_lens, 19_usize, false, cl_tbl);
+
+    let total = hlit +% hdist;
+    var all_lens: [320]u8 = [0_u8; 320];
+    var idx: usize = 0_usize;
+    while idx < total {
+        let sym = try decode_huff(br, src, cl_tbl);
+        if sym < 16_u16 {
+            all_lens[idx] = sym.trunc.[u8]();
+            idx = idx +% 1_usize;
+        } else if sym == 16_u16 {
+            if idx == 0_usize {
+                return .CorruptData;
+            }
+            let prev = all_lens[idx - 1_usize];
+            let rep_bits = try br.read_bits(src, 2_u32);
+            let rep = rep_bits.widen.[usize]() +% 3_usize;
+            if rep > total - idx {
+                return .CorruptData;
+            }
+            var r: usize = 0_usize;
+            while r < rep && idx < 320_usize {
+                all_lens[idx] = prev;
+                idx = idx +% 1_usize;
+                r = r +% 1_usize;
+            }
+        } else if sym == 17_u16 {
+            let rep_bits = try br.read_bits(src, 3_u32);
+            let rep = rep_bits.widen.[usize]() +% 3_usize;
+            if rep > total - idx {
+                return .CorruptData;
+            }
+            var r: usize = 0_usize;
+            while r < rep && idx < 320_usize {
+                all_lens[idx] = 0_u8;
+                idx = idx +% 1_usize;
+                r = r +% 1_usize;
+            }
+        } else if sym == 18_u16 {
+            let rep_bits = try br.read_bits(src, 7_u32);
+            let rep = rep_bits.widen.[usize]() +% 11_usize;
+            if rep > total - idx {
+                return .CorruptData;
+            }
+            var r: usize = 0_usize;
+            while r < rep && idx < 320_usize {
+                all_lens[idx] = 0_u8;
+                idx = idx +% 1_usize;
+                r = r +% 1_usize;
+            }
+        } else {
+            return .CorruptData;
+        }
+    }
+
+    // End-of-block symbol 256 must have non-zero code length
+    if all_lens[256_usize] == 0_u8 {
+        return .CorruptData;
+    }
+
+    try build_huff_table(&all_lens, hlit, false, lit_tbl);
+    let dist_slice = all_lens.sub(hlit, total) catch {
+        return .CorruptData;
+    };
+    try build_huff_table(dist_slice, hdist, true, dist_tbl);
+    return;
+}
+
+struct BombCheckState {
+    next_check_at: usize;
+}
+
+@inline
+fn check_bomb_state(
+    br: *BitReader,
+    written_in_stream: usize,
+    limits: *sec.ArchiveLimits,
+    prior_in: u64,
+    prior_out: u64,
+) -> !sec.ArchiveError @noalloc {
+    let cur_out_total = try sec.checked_add_u64_limit(
+        prior_out,
+        written_in_stream.widen.[u64](),
+        limits.max_total_uncompressed,
+    );
+    let cur_in = sec.checked_add_u64(prior_in, br.consumed_bytes()) orelse 0xFFFFFFFFFFFFFFFF_u64;
+    let mon = sec.RatioMonitor.{
+        compressed_in: cur_in,
+        uncompressed_out: cur_out_total,
+        user_confirmed_ratio: limits.user_confirmed_ratio,
+    };
+    let rc = mon.check_with_limits(limits);
+    if rc == 2_u8 {
+        return .CompressionBombAborted;
+    }
+    if rc == 1_u8 {
+        return .CompressionBombWarn;
+    }
+    return;
+}
+
+fn inflate_huffman_block(
+    alloc: *mut AllocCap,
+    br: *mut BitReader,
+    src: *[u8],
+    lit_tbl: *HuffTable,
+    dist_tbl: *HuffTable,
+    out_start: usize,
+    limits: *sec.ArchiveLimits,
+    prior_in: u64,
+    prior_out: u64,
+    chk: *mut BombCheckState,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    let len_base = LEN_BASE;
+    let len_extra = LEN_EXTRA;
+    let dist_base = DIST_BASE;
+    let dist_extra = DIST_EXTRA;
+
+    while true {
+        let sym = try decode_huff(br, src, lit_tbl);
+        if sym < 256_u16 {
+            let cur_len = out.len();
+            let written = if cur_len >= out_start { cur_len - out_start } else { 0_usize };
+            let next_written = written +% 1_usize;
+            if prior_out > limits.max_total_uncompressed
+                || next_written.widen.[u64]() > limits.max_total_uncompressed - prior_out
+            {
+                return .SizeLimitExceeded;
+            }
+            out.push(alloc, sym.trunc.[u8]()) catch {
+                return .OutOfMemory;
+            };
+            if next_written >= chk.next_check_at {
+                try check_bomb_state(br, next_written, limits, prior_in, prior_out);
+                chk.next_check_at = next_written +% RATIO_CHECK_STRIDE;
+            }
+        } else if sym == 256_u16 {
+            let cur_len = out.len();
+            let written = if cur_len >= out_start { cur_len - out_start } else { 0_usize };
+            try check_bomb_state(br, written, limits, prior_in, prior_out);
+            return;
+        } else {
+            let li = (sym - 257_u16).widen.[usize]();
+            if li >= 29_usize {
+                return .CorruptData;
+            }
+            let extra_l = try br.read_bits(src, len_extra[li].widen.[u32]());
+            let copy_len = len_base[li].widen.[usize]() +% extra_l.widen.[usize]();
+
+            let dsym_u16 = try decode_huff(br, src, dist_tbl);
+            let dsym = dsym_u16.widen.[usize]();
+            if dsym >= 30_usize {
+                return .CorruptData;
+            }
+            let extra_d = try br.read_bits(src, dist_extra[dsym].widen.[u32]());
+            let dist = dist_base[dsym].widen.[usize]() +% extra_d.widen.[usize]();
+
+            let cur_len = out.len();
+            let written = if cur_len >= out_start { cur_len - out_start } else { 0_usize };
+            if dist == 0_usize || dist > MAX_WINDOW || dist > written {
+                return .CorruptData;
+            }
+            if prior_out > limits.max_total_uncompressed {
+                return .SizeLimitExceeded;
+            }
+            let rem_cap = limits.max_total_uncompressed - prior_out;
+            if written.widen.[u64]() > rem_cap || copy_len.widen.[u64]() > rem_cap - written.widen.[u64]() {
+                return .SizeLimitExceeded;
+            }
+
+            let post_written = written +% copy_len;
+            if post_written >= chk.next_check_at {
+                try check_bomb_state(br, post_written, limits, prior_in, prior_out);
+                chk.next_check_at = post_written +% RATIO_CHECK_STRIDE;
+            }
+
+            out.reserve(alloc, copy_len) catch {
+                return .OutOfMemory;
+            };
+            if dist == 1_usize {
+                let s = out.as_slice();
+                if cur_len == 0_usize || cur_len > s.len {
+                    return .CorruptData;
+                }
+                let fill_b = s[cur_len - 1_usize];
+                var k: usize = 0_usize;
+                while k < copy_len {
+                    out.push(alloc, fill_b) catch {
+                        return .OutOfMemory;
+                    };
+                    k = k +% 1_usize;
+                }
+            } else {
+                var k: usize = 0_usize;
+                while k < copy_len {
+                    let cur = out.len();
+                    if cur < dist {
+                        return .CorruptData;
+                    }
+                    let src_idx = cur - dist;
+                    let s = out.as_slice();
+                    if src_idx >= s.len {
+                        return .CorruptData;
+                    }
+                    let b = s[src_idx];
+                    out.push(alloc, b) catch {
+                        return .OutOfMemory;
+                    };
+                    k = k +% 1_usize;
+                }
+            }
+        }
+    }
+    return;
+}
+
+/// Inflates a raw RFC 1951 stream starting at `src[start_pos..]` into `out`,
+/// tracking cumulative `(prior_in, prior_out)` for multi-member bomb checks.
+pub fn inflate_into_tracked(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    start_pos: usize,
+    limits: *sec.ArchiveLimits,
+    prior_in: u64,
+    prior_out: u64,
+    out: *mut col.DynBuf[u8],
+) -> InflateResult ! sec.ArchiveError {
+    if start_pos > src.len {
+        return .Truncated;
+    }
+    if prior_out > limits.max_total_uncompressed {
+        return .SizeLimitExceeded;
+    }
+
+    let out_start = out.len();
+    var br = BitReader.init(start_pos);
+    var lit_tbl = HuffTable.{
+        fast: [0_u16; 512],
+        count: [0_u16; 16],
+        first_code: [0_u32; 16],
+        first_sym: [0_u16; 16],
+        syms: [0_u16; 320],
+        max_len: 0_u8,
+    };
+    var dist_tbl = HuffTable.{
+        fast: [0_u16; 512],
+        count: [0_u16; 16],
+        first_code: [0_u32; 16],
+        first_sym: [0_u16; 16],
+        syms: [0_u16; 320],
+        max_len: 0_u8,
+    };
+    var cl_tbl = HuffTable.{
+        fast: [0_u16; 512],
+        count: [0_u16; 16],
+        first_code: [0_u32; 16],
+        first_sym: [0_u16; 16],
+        syms: [0_u16; 320],
+        max_len: 0_u8,
+    };
+    var fixed_ready = false;
+    var chk = BombCheckState.{ next_check_at: RATIO_CHECK_STRIDE };
+
+    while true {
+        let bfinal = try br.read_bits(src, 1_u32);
+        let btype = try br.read_bits(src, 2_u32);
+        if btype == 0_u32 {
+            br.align_to_byte();
+            if src.len < 4_usize || br.pos > src.len - 4_usize {
+                return .Truncated;
+            }
+            let p = br.pos;
+            let len_u16 = src[p].widen.[u16]() | (src[p + 1_usize].widen.[u16]() <<% 8_u16);
+            let nlen_u16 = src[p + 2_usize].widen.[u16]() | (src[p + 3_usize].widen.[u16]() <<% 8_u16);
+            if (len_u16 ^ nlen_u16) != 0xFFFF_u16 {
+                return .CorruptData;
+            }
+            br.pos = p +% 4_usize;
+            let blen = len_u16.widen.[usize]();
+            if br.pos > src.len || blen > src.len - br.pos {
+                return .Truncated;
+            }
+            let cur_len = out.len();
+            let written = if cur_len >= out_start { cur_len - out_start } else { 0_usize };
+            if prior_out > limits.max_total_uncompressed {
+                return .SizeLimitExceeded;
+            }
+            let rem_cap = limits.max_total_uncompressed - prior_out;
+            if written.widen.[u64]() > rem_cap || blen.widen.[u64]() > rem_cap - written.widen.[u64]() {
+                return .SizeLimitExceeded;
+            }
+            let chunk = src.sub(br.pos, br.pos +% blen) catch {
+                return .Truncated;
+            };
+            out.push_slice(alloc, chunk) catch {
+                return .OutOfMemory;
+            };
+            br.pos = br.pos +% blen;
+            let post_written = written +% blen;
+            if post_written >= chk.next_check_at {
+                try check_bomb_state(&br, post_written, limits, prior_in, prior_out);
+                chk.next_check_at = post_written +% RATIO_CHECK_STRIDE;
+            }
+        } else if btype == 1_u32 {
+            if !fixed_ready {
+                try build_fixed_tables(&mut lit_tbl, &mut dist_tbl);
+                fixed_ready = true;
+            }
+            try inflate_huffman_block(
+                alloc,
+                &mut br,
+                src,
+                &lit_tbl,
+                &dist_tbl,
+                out_start,
+                limits,
+                prior_in,
+                prior_out,
+                &mut chk,
+                out,
+            );
+        } else if btype == 2_u32 {
+            fixed_ready = false;
+            try decode_dynamic_tables(&mut br, src, &mut lit_tbl, &mut dist_tbl, &mut cl_tbl);
+            try inflate_huffman_block(
+                alloc,
+                &mut br,
+                src,
+                &lit_tbl,
+                &dist_tbl,
+                out_start,
+                limits,
+                prior_in,
+                prior_out,
+                &mut chk,
+                out,
+            );
+        } else {
+            return .CorruptData;
+        }
+        if bfinal != 0_u32 {
+            break;
+        }
+    }
+
+    br.align_to_byte();
+    let final_len = out.len();
+    let written = if final_len >= out_start { final_len - out_start } else { 0_usize };
+    try check_bomb_state(&br, written, limits, prior_in, prior_out);
+    let consumed = if br.pos >= start_pos { br.pos - start_pos } else { 0_usize };
+    return InflateResult.{
+        bytes_consumed: consumed,
+        bytes_written: written,
+    };
+}
+
+/// Inflates a raw RFC 1951 stream starting at `src[start_pos..]` into `out`.
+pub fn inflate_into(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    start_pos: usize,
+    limits: *sec.ArchiveLimits,
+    out: *mut col.DynBuf[u8],
+) -> InflateResult ! sec.ArchiveError {
+    return try inflate_into_tracked(alloc, src, start_pos, limits, 0_u64, 0_u64, out);
+}
+
+/// Inflates a raw RFC 1951 stream into a newly allocated `DynBuf[u8]`.
+pub fn inflate_raw(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    limits: *sec.ArchiveLimits,
+) -> col.DynBuf[u8] ! sec.ArchiveError {
+    let cap_u64 = if limits.max_total_uncompressed < 4096_u64 {
+        limits.max_total_uncompressed
+    } else {
+        4096_u64
+    };
+    var init_cap = cap_u64.trunc.[usize]();
+    if init_cap < 16_usize {
+        init_cap = 16_usize;
+    }
+    var out = col.DynBuf.[u8].init(alloc, init_cap) catch {
+        return .OutOfMemory;
+    };
+    errdefer out.destroy(alloc);
+    _ = try inflate_into(alloc, src, 0_usize, limits, &mut out);
+    return out;
+}

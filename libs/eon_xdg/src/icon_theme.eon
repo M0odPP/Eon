@@ -1,0 +1,400 @@
+module eon_xdg.icon_theme;
+
+import core.col;
+import std.fs;
+import eon_xdg.lib as xdg;
+import eon_xdg.base_dirs as bd;
+
+// ============================================================================
+// Freedesktop Icon Theme Specification v0.13 (`libs/eon_xdg/src/icon_theme.eon`)
+// `index.theme` parser, size/scale matching, cycle-safe inheritance -> `hicolor`.
+// 0 `@hal`, 0 `raw`.
+// ============================================================================
+
+const MAX_INDEX_THEME_BYTES: usize = 524288_usize;
+const MAX_THEME_QUEUE: usize = 32_usize;
+
+pub enum IconDirType : u8 {
+    Fixed = 0,
+    Scalable = 1,
+    Threshold = 2,
+}
+
+pub struct IconDirDesc {
+    pub subdir_off: u32;
+    pub subdir_len: u16;
+    pub size: u16;
+    pub scale: u16;
+    pub min_size: u16;
+    pub max_size: u16;
+    pub threshold: u16;
+    pub dir_type: IconDirType;
+}
+
+pub linear struct IconThemeIndex {
+    pub name: col.DynBuf[u8];
+    pub inherits: col.DynBuf[u8]; // NUL-delimited parent theme names
+    arena: col.DynBuf[u8];
+    dirs: col.DynBuf[IconDirDesc];
+    pub hidden: bool;
+}
+
+/// Exact Freedesktop Icon Theme v0.13 size+scale match predicate.
+pub fn dir_matches_size(d: *IconDirDesc, req_size: u16, req_scale: u16) -> bool @noalloc {
+    if d.scale != req_scale { return false; }
+    match d.dir_type {
+        .Fixed => { return d.size == req_size; }
+        .Scalable => { return req_size >= d.min_size && req_size <= d.max_size; }
+        .Threshold => {
+            let lo = if d.size > d.threshold { d.size - d.threshold } else { 0_u16 };
+            let hi = d.size.widen.[u32]() +% d.threshold.widen.[u32]();
+            let req = req_size.widen.[u32]();
+            return req >= lo.widen.[u32]() && req <= hi;
+        }
+    }
+}
+
+/// Freedesktop Icon Theme v0.13 size distance metric (`0` = exact).
+pub fn dir_size_distance(d: *IconDirDesc, req_size: u16, req_scale: u16) -> u32 @noalloc {
+    let req = req_size.widen.[u32]() *% req_scale.widen.[u32]();
+    let ds = d.size.widen.[u32]() *% d.scale.widen.[u32]();
+    let dmin = d.min_size.widen.[u32]() *% d.scale.widen.[u32]();
+    let dmax = d.max_size.widen.[u32]() *% d.scale.widen.[u32]();
+    let thr = d.threshold.widen.[u32]() *% d.scale.widen.[u32]();
+    match d.dir_type {
+        .Fixed => { return if ds >= req { ds - req } else { req - ds }; }
+        .Scalable => {
+            if req < dmin { return dmin - req; }
+            if req > dmax { return req - dmax; }
+            return 0_u32;
+        }
+        .Threshold => {
+            let lo = if ds > thr { ds - thr } else { 0_u32 };
+            let hi = ds +% thr;
+            if req < lo { return if dmin > req { dmin - req } else { lo - req }; }
+            if req > hi { return if req > dmax { req - dmax } else { req - hi }; }
+            return 0_u32;
+        }
+    }
+}
+
+fn is_safe_subdir(s: *[u8]) -> bool @noalloc {
+    if s.len == 0_usize || s.len > 255_usize { return false; }
+    return s[0_usize] != b'/' && !xdg.has_nul(s) && !xdg.path_has_parent_segment(s);
+}
+
+fn is_safe_component(s: *[u8]) -> bool @noalloc {
+    return s.len > 0_usize && !xdg.has_nul(s) && !fs.is_dot_entry(s) && xdg.find_byte(s, b'/') >= s.len;
+}
+
+fn parse_comma_list(alloc: *mut AllocCap, src: *[u8], out_nul: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out_nul.clear();
+    var pos: usize = 0_usize;
+    var count: usize = 0_usize;
+    while pos < src.len {
+        var end = pos;
+        while end < src.len && src[end] != b',' { end = end +% 1_usize; }
+        let item = xdg.slice_span(src, xdg.trim_span(src, pos, end));
+        if item.len > 0_usize && is_safe_component(item) {
+            if count > 0_usize { try xdg.push_b(alloc, out_nul, 0_u8); }
+            try xdg.push_s(alloc, out_nul, item);
+            count = count +% 1_usize;
+        }
+        pos = if end < src.len { end +% 1_usize } else { src.len };
+    }
+    return;
+}
+
+fn flush_icon_dir(
+    alloc: *mut AllocCap,
+    arena: *mut col.DynBuf[u8],
+    dirs: *mut col.DynBuf[IconDirDesc],
+    subdir: *[u8],
+    size: u16, scale: u16, min_size: u16, max_size: u16,
+    has_min: bool, has_max: bool, threshold: u16, dir_type: IconDirType,
+) -> !xdg.XdgError {
+    if size == 0_u16 || !is_safe_subdir(subdir) { return; }
+    let off = arena.len().trunc.[u32]();
+    try xdg.push_s(alloc, arena, subdir);
+    dirs.push(alloc, IconDirDesc.{
+        subdir_off: off, subdir_len: subdir.len.trunc.[u16](),
+        size: size, scale: if scale == 0_u16 { 1_u16 } else { scale },
+        min_size: if has_min { min_size } else { size },
+        max_size: if has_max { max_size } else { size },
+        threshold: threshold, dir_type: dir_type,
+    }) catch { return .OutOfMemory; };
+    return;
+}
+
+impl IconThemeIndex {
+    /// Parses a Freedesktop Icon Theme `index.theme` buffer.
+    pub fn parse(alloc: *mut AllocCap, content: *[u8]) -> IconThemeIndex ! xdg.XdgError {
+        var name = try xdg.dbuf(alloc, 32_usize); errdefer name.destroy(alloc);
+        var inherits = try xdg.dbuf(alloc, 32_usize); errdefer inherits.destroy(alloc);
+        var arena = try xdg.dbuf(alloc, 512_usize); errdefer arena.destroy(alloc);
+        var dirs = col.DynBuf.[IconDirDesc].init(alloc, 32_usize) catch { return .OutOfMemory; }; errdefer dirs.destroy(alloc);
+        var cur_subdir = try xdg.dbuf(alloc, 64_usize); errdefer cur_subdir.destroy(alloc);
+
+        var hidden = false;
+        var saw_header = false;
+        var sec: u8 = 0_u8;
+        var d_size: u16 = 0_u16; var d_scale: u16 = 1_u16;
+        var d_min: u16 = 0_u16; var d_max: u16 = 0_u16;
+        var d_has_min = false; var d_has_max = false;
+        var d_thr: u16 = 2_u16; var d_type: IconDirType = .Threshold;
+
+        var cur: usize = 0_usize;
+        loop {
+            let lspan = xdg.next_line_span(content, &mut cur) orelse break;
+            let line = xdg.slice_span(content, xdg.trim_span(content, lspan.start, lspan.end));
+            if line.len == 0_usize || line[0_usize] == b'#' { continue; }
+            if line.len >= 2_usize && line[0_usize] == b'[' && line[line.len - 1_usize] == b']' {
+                if sec == 2_u8 {
+                    try flush_icon_dir(alloc, &mut arena, &mut dirs, cur_subdir.as_slice(), d_size, d_scale, d_min, d_max, d_has_min, d_has_max, d_thr, d_type);
+                }
+                let inner = line.sub(1_usize, line.len - 1_usize) catch { continue; };
+                if xdg.bytes_eq(inner, "Icon Theme".as_bytes()) { saw_header = true; sec = 1_u8; }
+                else {
+                    sec = 2_u8; cur_subdir.clear();
+                    try xdg.push_s(alloc, &mut cur_subdir, inner);
+                    d_size = 0_u16; d_scale = 1_u16; d_min = 0_u16; d_max = 0_u16;
+                    d_has_min = false; d_has_max = false; d_thr = 2_u16; d_type = .Threshold;
+                }
+                continue;
+            }
+            let eq = xdg.find_byte(line, b'=');
+            if eq >= line.len { continue; }
+            let key = xdg.slice_span(line, xdg.trim_span(line, 0_usize, eq));
+            let val = xdg.slice_span(line, xdg.trim_span(line, eq +% 1_usize, line.len));
+            if sec == 1_u8 {
+                if xdg.bytes_eq(key, "Name".as_bytes()) { name.clear(); try xdg.push_s(alloc, &mut name, val); }
+                else if xdg.bytes_eq(key, "Inherits".as_bytes()) { try parse_comma_list(alloc, val, &mut inherits); }
+                else if xdg.bytes_eq(key, "Hidden".as_bytes()) { hidden = xdg.bytes_eq(val, "true".as_bytes()) || xdg.bytes_eq(val, "1".as_bytes()); }
+            } else if sec == 2_u8 {
+                if xdg.bytes_eq(key, "Size".as_bytes()) { if let v = xdg.parse_u32_dec(val) { d_size = v.trunc.[u16](); } }
+                else if xdg.bytes_eq(key, "Scale".as_bytes()) { if let v = xdg.parse_u32_dec(val) { d_scale = v.trunc.[u16](); } }
+                else if xdg.bytes_eq(key, "MinSize".as_bytes()) { if let v = xdg.parse_u32_dec(val) { d_min = v.trunc.[u16](); d_has_min = true; } }
+                else if xdg.bytes_eq(key, "MaxSize".as_bytes()) { if let v = xdg.parse_u32_dec(val) { d_max = v.trunc.[u16](); d_has_max = true; } }
+                else if xdg.bytes_eq(key, "Threshold".as_bytes()) { if let v = xdg.parse_u32_dec(val) { d_thr = v.trunc.[u16](); } }
+                else if xdg.bytes_eq(key, "Type".as_bytes()) {
+                    if xdg.bytes_eq_icase(val, "Fixed".as_bytes()) { d_type = .Fixed; }
+                    else if xdg.bytes_eq_icase(val, "Scalable".as_bytes()) { d_type = .Scalable; }
+                    else { d_type = .Threshold; }
+                }
+            }
+        }
+        if sec == 2_u8 {
+            try flush_icon_dir(alloc, &mut arena, &mut dirs, cur_subdir.as_slice(), d_size, d_scale, d_min, d_max, d_has_min, d_has_max, d_thr, d_type);
+        }
+        if !saw_header { return .Malformed; }
+        cur_subdir.destroy(alloc);
+        return IconThemeIndex.{ name: name, inherits: inherits, arena: arena, dirs: dirs, hidden: hidden };
+    }
+
+    pub fn dir_count(self: *Self) -> usize @noalloc { return self.dirs.len(); }
+    pub view fn dir_list(self: *Self) -> *[IconDirDesc] @noalloc { return self.dirs.as_slice(); }
+    pub view fn subdir_name(self: *Self, desc: *IconDirDesc) -> *[u8] @noalloc {
+        let a = self.arena.as_slice();
+        let s = desc.subdir_off.widen.[usize]();
+        return a.sub(s, s +% desc.subdir_len.widen.[usize]()) catch { a[0_usize..0_usize] };
+    }
+    pub fn destroy(self: IconThemeIndex, alloc: *mut AllocCap) {
+        let IconThemeIndex.{ name, inherits, arena, dirs, hidden } = self;
+        let _ = hidden;
+        name.destroy(alloc); inherits.destroy(alloc); arena.destroy(alloc); dirs.destroy(alloc);
+    }
+}
+
+pub fn build_icon_search_dirs(alloc: *mut AllocCap, dirs: *bd.BaseDirs, out_nul: *mut col.DynBuf[u8]) -> !xdg.XdgError {
+    out_nul.clear();
+    var tmp = try xdg.dbuf(alloc, 128_usize); errdefer tmp.destroy(alloc);
+    try xdg.join_path(alloc, dirs.home.as_slice(), ".icons".as_bytes(), &mut tmp);
+    try xdg.push_s(alloc, out_nul, tmp.as_slice());
+    try xdg.join_path(alloc, dirs.data_home.as_slice(), "icons".as_bytes(), &mut tmp);
+    try xdg.push_b(alloc, out_nul, 0_u8); try xdg.push_s(alloc, out_nul, tmp.as_slice());
+    let ddirs = dirs.data_dirs.as_slice();
+    var cur: usize = 0_usize;
+    loop {
+        let sp = xdg.next_nul_span(ddirs, &mut cur) orelse break;
+        try xdg.join_path(alloc, xdg.slice_span(ddirs, sp), "icons".as_bytes(), &mut tmp);
+        try xdg.push_b(alloc, out_nul, 0_u8); try xdg.push_s(alloc, out_nul, tmp.as_slice());
+    }
+    try xdg.push_b(alloc, out_nul, 0_u8); try xdg.push_s(alloc, out_nul, "/usr/share/pixmaps".as_bytes());
+    tmp.destroy(alloc);
+    return;
+}
+
+fn probe_one_ext(
+    fs_cap: *FsCap, alloc: *mut AllocCap, base: *mut col.DynBuf[u8],
+    base_len: usize, ext: *[u8], out_path: *mut col.DynBuf[u8],
+) -> bool ! xdg.XdgError {
+    while base.len() > base_len { _ = base.pop(); }
+    try xdg.push_s(alloc, base, ext);
+    let st = fs.stat_bytes(fs_cap, base.as_slice(), true) catch { return false; };
+    if st.is_file {
+        out_path.clear();
+        try xdg.push_s(alloc, out_path, base.as_slice());
+        return true;
+    }
+    return false;
+}
+
+fn probe_icon_extensions(fs_cap: *FsCap, alloc: *mut AllocCap, dir_path: *[u8], icon_name: *[u8], out_path: *mut col.DynBuf[u8]) -> bool ! xdg.XdgError {
+    var base = try xdg.dbuf(alloc, dir_path.len +% icon_name.len +% 16_usize);
+    errdefer base.destroy(alloc);
+    try xdg.join_path(alloc, dir_path, icon_name, &mut base);
+    let blen = base.len();
+    let hit_svg = try probe_one_ext(fs_cap, alloc, &mut base, blen, ".svg".as_bytes(), out_path);
+    if hit_svg { base.destroy(alloc); return true; }
+    let hit_png = try probe_one_ext(fs_cap, alloc, &mut base, blen, ".png".as_bytes(), out_path);
+    base.destroy(alloc);
+    return hit_png;
+}
+
+fn nul_list_contains(list_nul: *[u8], item: *[u8]) -> bool @noalloc {
+    var cur: usize = 0_usize;
+    loop {
+        let sp = xdg.next_nul_span(list_nul, &mut cur) orelse break;
+        if xdg.bytes_eq(xdg.slice_span(list_nul, sp), item) { return true; }
+    }
+    return false;
+}
+
+fn nul_list_push_unique(alloc: *mut AllocCap, list_nul: *mut col.DynBuf[u8], count: *mut usize, item: *[u8]) -> !xdg.XdgError {
+    if count.* >= MAX_THEME_QUEUE || !is_safe_component(item) || nul_list_contains(list_nul.as_slice(), item) { return; }
+    if list_nul.len() > 0_usize { try xdg.push_b(alloc, list_nul, 0_u8); }
+    try xdg.push_s(alloc, list_nul, item);
+    count.* = count.* +% 1_usize;
+    return;
+}
+
+fn lookup_in_single_theme(
+    fs_cap: *FsCap, alloc: *mut AllocCap, search_dirs_nul: *[u8], theme_name: *[u8],
+    icon_name: *[u8], req_size: u16, req_scale: u16,
+    out_path: *mut col.DynBuf[u8], out_inherits: *mut col.DynBuf[u8],
+) -> bool ! xdg.XdgError {
+    out_inherits.clear();
+    var idx_path = try xdg.dbuf(alloc, 128_usize); errdefer idx_path.destroy(alloc);
+    var theme_dir = try xdg.dbuf(alloc, 128_usize); errdefer theme_dir.destroy(alloc);
+    var cand_dir = try xdg.dbuf(alloc, 160_usize); errdefer cand_dir.destroy(alloc);
+    var best_path = try xdg.dbuf(alloc, 160_usize); errdefer best_path.destroy(alloc);
+    var probe_out = try xdg.dbuf(alloc, 160_usize); errdefer probe_out.destroy(alloc);
+
+    var found_idx = false;
+    var scur: usize = 0_usize;
+    loop {
+        let sp = xdg.next_nul_span(search_dirs_nul, &mut scur) orelse break;
+        try xdg.join_path(alloc, xdg.slice_span(search_dirs_nul, sp), theme_name, &mut theme_dir);
+        try xdg.join_path(alloc, theme_dir.as_slice(), "index.theme".as_bytes(), &mut idx_path);
+        let st = fs.stat_bytes(fs_cap, idx_path.as_slice(), true) catch { continue; };
+        if st.is_file { found_idx = true; break; }
+    }
+    if !found_idx {
+        probe_out.destroy(alloc); best_path.destroy(alloc); cand_dir.destroy(alloc);
+        theme_dir.destroy(alloc); idx_path.destroy(alloc);
+        return false;
+    }
+
+    let raw_idx = try xdg.read_file_bounded(fs_cap, alloc, idx_path.as_slice(), MAX_INDEX_THEME_BYTES); errdefer raw_idx.destroy(alloc);
+    let theme_idx = try IconThemeIndex.parse(alloc, raw_idx.as_slice()); errdefer theme_idx.destroy(alloc);
+    try xdg.push_s(alloc, out_inherits, theme_idx.inherits.as_slice());
+
+    var best_dist: u32 = 0xFFFFFFFF_u32;
+    let dlist = theme_idx.dir_list();
+    var di: usize = 0_usize;
+    while di < dlist.len {
+        let desc = dlist[di];
+        let sub = theme_idx.subdir_name(&desc);
+        let is_exact = dir_matches_size(&desc, req_size, req_scale);
+        let dist = if is_exact { 0_u32 } else { dir_size_distance(&desc, req_size, req_scale) };
+        if is_exact || dist < best_dist {
+            var rcur: usize = 0_usize;
+            loop {
+                let rsp = xdg.next_nul_span(search_dirs_nul, &mut rcur) orelse break;
+                try xdg.join_path(alloc, xdg.slice_span(search_dirs_nul, rsp), theme_name, &mut theme_dir);
+                try xdg.join_path(alloc, theme_dir.as_slice(), sub, &mut cand_dir);
+                let hit = try probe_icon_extensions(fs_cap, alloc, cand_dir.as_slice(), icon_name, &mut probe_out);
+                if hit {
+                    if is_exact {
+                        out_path.clear();
+                        try xdg.push_s(alloc, out_path, probe_out.as_slice());
+                        theme_idx.destroy(alloc); raw_idx.destroy(alloc); probe_out.destroy(alloc);
+                        best_path.destroy(alloc); cand_dir.destroy(alloc); theme_dir.destroy(alloc); idx_path.destroy(alloc);
+                        return true;
+                    }
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best_path.clear();
+                        try xdg.push_s(alloc, &mut best_path, probe_out.as_slice());
+                    }
+                    break;
+                }
+            }
+        }
+        di = di +% 1_usize;
+    }
+
+    let found_best = best_path.len() > 0_usize;
+    if found_best { out_path.clear(); try xdg.push_s(alloc, out_path, best_path.as_slice()); }
+    theme_idx.destroy(alloc); raw_idx.destroy(alloc); probe_out.destroy(alloc);
+    best_path.destroy(alloc); cand_dir.destroy(alloc); theme_dir.destroy(alloc); idx_path.destroy(alloc);
+    return found_best;
+}
+
+/// Resolves an icon following Icon Theme v0.13 inheritance chain -> `hicolor` -> unthemed fallback.
+pub fn find_icon_in_search_dirs(
+    fs_cap: *FsCap, alloc: *mut AllocCap, search_dirs_nul: *[u8],
+    theme_name: *[u8], icon_name: *[u8], size: u16, scale: u16, out_path: *mut col.DynBuf[u8],
+) -> bool ! xdg.XdgError {
+    out_path.clear();
+    if !is_safe_component(icon_name) { return .InvalidInput; }
+    let eff_scale: u16 = if scale == 0_u16 { 1_u16 } else { scale };
+    var queue = try xdg.dbuf(alloc, 128_usize); errdefer queue.destroy(alloc);
+    var inherits_tmp = try xdg.dbuf(alloc, 64_usize); errdefer inherits_tmp.destroy(alloc);
+    var cur_theme = try xdg.dbuf(alloc, 64_usize); errdefer cur_theme.destroy(alloc);
+
+    var qcount: usize = 0_usize;
+    if theme_name.len > 0_usize && is_safe_component(theme_name) {
+        try nul_list_push_unique(alloc, &mut queue, &mut qcount, theme_name);
+    }
+    var qcur: usize = 0_usize;
+    var tried_hicolor = false;
+    loop {
+        let sp_opt = xdg.next_nul_span(queue.as_slice(), &mut qcur);
+        if let sp = sp_opt {
+            cur_theme.clear();
+            try xdg.push_s(alloc, &mut cur_theme, xdg.slice_span(queue.as_slice(), sp));
+        } else {
+            if tried_hicolor || nul_list_contains(queue.as_slice(), "hicolor".as_bytes()) { break; }
+            tried_hicolor = true;
+            cur_theme.clear();
+            try xdg.push_s(alloc, &mut cur_theme, "hicolor".as_bytes());
+        }
+        let found = try lookup_in_single_theme(fs_cap, alloc, search_dirs_nul, cur_theme.as_slice(), icon_name, size, eff_scale, out_path, &mut inherits_tmp);
+        if found { cur_theme.destroy(alloc); inherits_tmp.destroy(alloc); queue.destroy(alloc); return true; }
+        var icur: usize = 0_usize;
+        let inh = inherits_tmp.as_slice();
+        loop {
+            let isp = xdg.next_nul_span(inh, &mut icur) orelse break;
+            try nul_list_push_unique(alloc, &mut queue, &mut qcount, xdg.slice_span(inh, isp));
+        }
+    }
+    var rcur: usize = 0_usize;
+    loop {
+        let rsp = xdg.next_nul_span(search_dirs_nul, &mut rcur) orelse break;
+        let hit = try probe_icon_extensions(fs_cap, alloc, xdg.slice_span(search_dirs_nul, rsp), icon_name, out_path);
+        if hit { cur_theme.destroy(alloc); inherits_tmp.destroy(alloc); queue.destroy(alloc); return true; }
+    }
+    cur_theme.destroy(alloc); inherits_tmp.destroy(alloc); queue.destroy(alloc);
+    return false;
+}
+
+pub fn find_icon(
+    fs_cap: *FsCap, alloc: *mut AllocCap, dirs: *bd.BaseDirs,
+    theme_name: *[u8], icon_name: *[u8], size: u16, scale: u16, out_path: *mut col.DynBuf[u8],
+) -> bool ! xdg.XdgError {
+    var search = try xdg.dbuf(alloc, 256_usize); errdefer search.destroy(alloc);
+    try build_icon_search_dirs(alloc, dirs, &mut search);
+    let found = try find_icon_in_search_dirs(fs_cap, alloc, search.as_slice(), theme_name, icon_name, size, scale, out_path);
+    search.destroy(alloc); return found;
+}

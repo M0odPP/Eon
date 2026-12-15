@@ -1,0 +1,777 @@
+module eon_json.lib;
+
+import core.col;
+import core.math;
+
+// ============================================================================
+// Pure Freestanding Arena-Indexed JSON / TOML DOM (`libs/eon_json/src/lib.eon`)
+// 0 `@hal`, 0 `raw`, 0 syscalls, 0 per-node heap allocations.
+// ============================================================================
+
+pub const MAX_ALLOWED_DEPTH: u16 = 64_u16;
+pub const INVALID_NODE: u32 = 0xFFFFFFFF_u32;
+
+pub error ParseError {
+    UnexpectedEof,
+    UnexpectedToken,
+    InvalidEscape,
+    InvalidNumber,
+    InvalidUnicode,
+    InvalidUtf8,
+    TrailingGarbage,
+    DepthExceeded,
+    DuplicateKey,
+    InvalidKey,
+    OutOfMemory,
+}
+
+pub enum ValKind : u8 {
+    Null = 0,
+    Bool = 1,
+    Int = 2,
+    Float = 3,
+    Str = 4,
+    Array = 5,
+    Object = 6,
+}
+
+pub struct StrSpan {
+    pub off: u32;
+    pub len: u32;
+}
+
+/// Compact 24-byte flat value node stored in `Doc.nodes`.
+pub struct ValNode {
+    pub kind: ValKind;
+    pub pad0: u8;
+    pub pad1: u16;
+    pub a: u32;    // Bool: 0/1; Str: str_buf off; Array: elems start; Object: members start
+    pub b: u32;    // Str: len; Array: count; Object: count
+    pub num: u64;  // Int: i64 bitcast u64; Float: f64 bitcast u64
+}
+
+/// Compact 12-byte object member entry stored contiguously in `Doc.members`.
+pub struct ObjMember {
+    pub key_off: u32;
+    pub key_len: u32;
+    pub val_id: u32;
+}
+
+/// Flat arena-indexed DOM (`0` per-node heap allocations).
+pub linear struct Doc {
+    pub nodes: col.DynBuf[ValNode];
+    pub members: col.DynBuf[ObjMember];
+    pub elems: col.DynBuf[u32];
+    pub str_buf: col.DynBuf[u8];
+    pub root_id: u32;
+}
+
+pub struct ParsedNum {
+    pub is_float: bool;
+    pub i64_val: i64;
+    pub f64_val: f64;
+}
+
+@inline
+pub fn val_node(kind: ValKind, a: u32, b: u32, num: u64) -> ValNode @noalloc {
+    return ValNode.{ kind: kind, pad0: 0_u8, pad1: 0_u16, a: a, b: b, num: num };
+}
+
+@inline
+pub fn effective_max_depth(max_depth: u16) -> u16 @noalloc {
+    if max_depth == 0_u16 || max_depth > MAX_ALLOWED_DEPTH {
+        return MAX_ALLOWED_DEPTH;
+    }
+    return max_depth;
+}
+
+@inline
+pub fn hex_val(b: u8) -> u8 @noalloc {
+    if b >= b'0' && b <= b'9' { return b - b'0'; }
+    if b >= b'a' && b <= b'f' { return (b - b'a') +% 10_u8; }
+    if b >= b'A' && b <= b'F' { return (b - b'A') +% 10_u8; }
+    return 0xFF_u8;
+}
+
+@inline
+pub fn hex_digit_lower(nib: u8) -> u8 @noalloc {
+    let n = nib & 15_u8;
+    return if n < 10_u8 { b'0' +% n } else { b'a' +% (n -% 10_u8) };
+}
+
+pub fn slice_eq(a: *[u8], b: *[u8]) -> bool @noalloc {
+    if a.len != b.len { return false; }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] { return false; }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+impl Doc {
+    pub fn init_empty(
+        alloc: *mut AllocCap,
+        node_cap: usize,
+        mem_cap: usize,
+        elem_cap: usize,
+        str_cap: usize,
+    ) -> Doc ! ParseError {
+        let nodes = col.DynBuf.[ValNode].init(alloc, node_cap) catch { return .OutOfMemory; };
+        errdefer nodes.destroy(alloc);
+        let members = col.DynBuf.[ObjMember].init(alloc, mem_cap) catch { return .OutOfMemory; };
+        errdefer members.destroy(alloc);
+        let elems = col.DynBuf.[u32].init(alloc, elem_cap) catch { return .OutOfMemory; };
+        errdefer elems.destroy(alloc);
+        let str_buf = col.DynBuf.[u8].init(alloc, str_cap) catch { return .OutOfMemory; };
+        return Doc.{
+            nodes: nodes,
+            members: members,
+            elems: elems,
+            str_buf: str_buf,
+            root_id: INVALID_NODE,
+        };
+    }
+
+    pub fn push_node(self: *mut Self, alloc: *mut AllocCap, node: ValNode) -> u32 ! ParseError {
+        let idx = self.nodes.len();
+        if idx >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+        self.nodes.push(alloc, node) catch { return .OutOfMemory; };
+        return idx.trunc.[u32]();
+    }
+
+    pub fn push_str_bytes(self: *mut Self, alloc: *mut AllocCap, bytes: *[u8]) -> StrSpan ! ParseError {
+        let off = self.str_buf.len();
+        if off >= 0x7FFFFFFE_usize || bytes.len >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+        if bytes.len > 0_usize {
+            self.str_buf.push_slice(alloc, bytes) catch { return .OutOfMemory; };
+        }
+        return StrSpan.{ off: off.trunc.[u32](), len: bytes.len.trunc.[u32]() };
+    }
+
+    @inline
+    pub fn make_null(self: *mut Self, alloc: *mut AllocCap) -> u32 ! ParseError {
+        return try self.push_node(alloc, val_node(.Null, 0_u32, 0_u32, 0_u64));
+    }
+
+    @inline
+    pub fn make_bool(self: *mut Self, alloc: *mut AllocCap, v: bool) -> u32 ! ParseError {
+        return try self.push_node(alloc, val_node(.Bool, if v { 1_u32 } else { 0_u32 }, 0_u32, 0_u64));
+    }
+
+    @inline
+    pub fn make_i64(self: *mut Self, alloc: *mut AllocCap, v: i64) -> u32 ! ParseError {
+        return try self.push_node(alloc, val_node(.Int, 0_u32, 0_u32, v.bitcast.[u64]()));
+    }
+
+    @inline
+    pub fn make_f64(self: *mut Self, alloc: *mut AllocCap, v: f64) -> u32 ! ParseError {
+        return try self.push_node(alloc, val_node(.Float, 0_u32, 0_u32, v.bitcast.[u64]()));
+    }
+
+    @inline
+    pub fn make_str_span(self: *mut Self, alloc: *mut AllocCap, sp: StrSpan) -> u32 ! ParseError {
+        return try self.push_node(alloc, val_node(.Str, sp.off, sp.len, 0_u64));
+    }
+
+    @inline
+    pub fn make_array(self: *mut Self, alloc: *mut AllocCap, start: u32, count: u32) -> u32 ! ParseError {
+        return try self.push_node(alloc, val_node(.Array, start, count, 0_u64));
+    }
+
+    @inline
+    pub fn make_object(self: *mut Self, alloc: *mut AllocCap, start: u32, count: u32) -> u32 ! ParseError {
+        return try self.push_node(alloc, val_node(.Object, start, count, 0_u64));
+    }
+
+    // -----------------------------------------------------------------------
+    // Read-Only Query API (`@noalloc`, zero per-node indirection)
+    // -----------------------------------------------------------------------
+
+    @inline
+    pub fn root(self: *Self) -> u32 @noalloc { return self.root_id; }
+
+    @inline
+    pub fn node_count(self: *Self) -> usize @noalloc { return self.nodes.len(); }
+
+    pub fn kind(self: *Self, id: u32) -> ValKind @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        return if idx < ns.len { ns[idx].kind } else { .Null };
+    }
+
+    @inline
+    pub fn is_null(self: *Self, id: u32) -> bool @noalloc { return self.kind(id) == .Null; }
+
+    pub fn as_bool(self: *Self, id: u32) -> ?bool @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        if idx < ns.len && ns[idx].kind == .Bool { return ns[idx].a != 0_u32; }
+        return null;
+    }
+
+    pub fn as_i64(self: *Self, id: u32) -> ?i64 @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        if idx < ns.len && ns[idx].kind == .Int { return ns[idx].num.bitcast.[i64](); }
+        return null;
+    }
+
+    /// Returns `f64` for both `Float` and `Int` nodes (cleanly coercing `Int` to `f64`).
+    pub fn as_number(self: *Self, id: u32) -> ?f64 @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        if idx < ns.len {
+            let n = ns[idx];
+            if n.kind == .Float { return n.num.bitcast.[f64](); }
+            if n.kind == .Int { return n.num.bitcast.[i64]().to_float.[f64](); }
+        }
+        return null;
+    }
+
+    @inline
+    pub fn as_f64(self: *Self, id: u32) -> ?f64 @noalloc { return self.as_number(id); }
+
+    pub view fn as_str(self: *Self, id: u32) -> ?*[u8] @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        if idx < ns.len && ns[idx].kind == .Str {
+            let off = ns[idx].a.widen.[usize]();
+            let end = off +% ns[idx].b.widen.[usize]();
+            let sl = self.str_buf.as_slice().sub(off, end) catch { return null; };
+            return sl;
+        }
+        return null;
+    }
+
+    pub fn arr_len(self: *Self, id: u32) -> usize @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        return if idx < ns.len && ns[idx].kind == .Array { ns[idx].b.widen.[usize]() } else { 0_usize };
+    }
+
+    pub fn arr_get(self: *Self, id: u32, elem_idx: usize) -> ?u32 @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        if idx < ns.len && ns[idx].kind == .Array && elem_idx < ns[idx].b.widen.[usize]() {
+            let pos = ns[idx].a.widen.[usize]() +% elem_idx;
+            let es = self.elems.as_slice();
+            if pos < es.len { return es[pos]; }
+        }
+        return null;
+    }
+
+    pub fn obj_len(self: *Self, id: u32) -> usize @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        return if idx < ns.len && ns[idx].kind == .Object { ns[idx].b.widen.[usize]() } else { 0_usize };
+    }
+
+    pub view fn obj_key(self: *Self, id: u32, mem_idx: usize) -> ?*[u8] @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        if idx < ns.len && ns[idx].kind == .Object && mem_idx < ns[idx].b.widen.[usize]() {
+            let pos = ns[idx].a.widen.[usize]() +% mem_idx;
+            let ms = self.members.as_slice();
+            if pos < ms.len {
+                let m = ms[pos];
+                let off = m.key_off.widen.[usize]();
+                let sl = self.str_buf.as_slice().sub(off, off +% m.key_len.widen.[usize]()) catch { return null; };
+                return sl;
+            }
+        }
+        return null;
+    }
+
+    pub fn obj_val(self: *Self, id: u32, mem_idx: usize) -> ?u32 @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        if idx < ns.len && ns[idx].kind == .Object && mem_idx < ns[idx].b.widen.[usize]() {
+            let pos = ns[idx].a.widen.[usize]() +% mem_idx;
+            let ms = self.members.as_slice();
+            if pos < ms.len { return ms[pos].val_id; }
+        }
+        return null;
+    }
+
+    /// Look up object member by byte key (last-wins if duplicate keys exist in JSON).
+    pub fn obj_get(self: *Self, id: u32, key: *[u8]) -> ?u32 @noalloc {
+        let idx = id.widen.[usize]();
+        let ns = self.nodes.as_slice();
+        if idx >= ns.len || ns[idx].kind != .Object { return null; }
+        let start = ns[idx].a.widen.[usize]();
+        var rem = ns[idx].b.widen.[usize]();
+        let ms = self.members.as_slice();
+        let sb = self.str_buf.as_slice();
+        while rem > 0_usize {
+            rem = rem - 1_usize;
+            let pos = start +% rem;
+            if pos < ms.len {
+                let m = ms[pos];
+                if m.key_len.widen.[usize]() == key.len {
+                    let off = m.key_off.widen.[usize]();
+                    let kbytes = sb.sub(off, off +% key.len) catch { continue; };
+                    if slice_eq(kbytes, key) { return m.val_id; }
+                }
+            }
+        }
+        return null;
+    }
+
+    // -----------------------------------------------------------------------
+    // Convenience Typed Object Getters
+    // -----------------------------------------------------------------------
+
+    pub view fn get_str(self: *Self, obj_id: u32, key: *[u8]) -> ?*[u8] @noalloc {
+        let vid = self.obj_get(obj_id, key) orelse { return null; };
+        return self.as_str(vid);
+    }
+
+    pub fn get_i64(self: *Self, obj_id: u32, key: *[u8]) -> ?i64 @noalloc {
+        let vid = self.obj_get(obj_id, key) orelse { return null; };
+        return self.as_i64(vid);
+    }
+
+    pub fn get_f64(self: *Self, obj_id: u32, key: *[u8]) -> ?f64 @noalloc {
+        let vid = self.obj_get(obj_id, key) orelse { return null; };
+        return self.as_number(vid);
+    }
+
+    pub fn get_bool(self: *Self, obj_id: u32, key: *[u8]) -> ?bool @noalloc {
+        let vid = self.obj_get(obj_id, key) orelse { return null; };
+        return self.as_bool(vid);
+    }
+
+    pub fn get_obj(self: *Self, obj_id: u32, key: *[u8]) -> ?u32 @noalloc {
+        let vid = self.obj_get(obj_id, key) orelse { return null; };
+        if self.kind(vid) == .Object { return vid; }
+        return null;
+    }
+
+    pub fn get_arr(self: *Self, obj_id: u32, key: *[u8]) -> ?u32 @noalloc {
+        let vid = self.obj_get(obj_id, key) orelse { return null; };
+        if self.kind(vid) == .Array { return vid; }
+        return null;
+    }
+
+    pub fn destroy(self: Doc, alloc: *mut AllocCap) {
+        let Doc.{ nodes, members, elems, str_buf, root_id: _ } = self;
+        nodes.destroy(alloc);
+        members.destroy(alloc);
+        elems.destroy(alloc);
+        str_buf.destroy(alloc);
+    }
+}
+
+// ============================================================================
+// Shared Decimal Int/Float Parser, Exact Power-of-10 Scaling & Formatters
+// ============================================================================
+
+const POW10_EXACT: [23]f64 = [
+    1.0_f64, 1.0e1_f64, 1.0e2_f64, 1.0e3_f64, 1.0e4_f64, 1.0e5_f64,
+    1.0e6_f64, 1.0e7_f64, 1.0e8_f64, 1.0e9_f64, 1.0e10_f64, 1.0e11_f64,
+    1.0e12_f64, 1.0e13_f64, 1.0e14_f64, 1.0e15_f64, 1.0e16_f64, 1.0e17_f64,
+    1.0e18_f64, 1.0e19_f64, 1.0e20_f64, 1.0e21_f64, 1.0e22_f64,
+];
+
+const POW10_20_BITS: [16]u64 = [
+    0x3FF0000000000000_u64, // 1e0
+    0x4415AF1D78B58C40_u64, // 1e20
+    0x483D6329F1C35CA5_u64, // 1e40
+    0x4C63E9E4E4C2F344_u64, // 1e60
+    0x508AFCEF51F0FB5F_u64, // 1e80
+    0x54B249AD2594C37D_u64, // 1e100
+    0x58D8C8DAC6A0342A_u64, // 1e120
+    0x5D00CB70D24B7379_u64, // 1e140
+    0x6126C2D4256FFCC3_u64, // 1e160
+    0x654ED8D34E547314_u64, // 1e180
+    0x6974E718D7D7625A_u64, // 1e200
+    0x6D9C5416BB92E3E6_u64, // 1e220
+    0x71C33234DE7AD7E3_u64, // 1e240
+    0x75EA03FDE214CAF1_u64, // 1e260
+    0x7A11A0FC668AAC70_u64, // 1e280
+    0x7E37E43C8800759C_u64, // 1e300
+];
+
+pub fn scale_f64_pow10(neg: bool, mant: u64, exp10: i64) -> f64 @noalloc {
+    if mant == 0_u64 {
+        return if neg { math.bits_to_f64(0x8000000000000000_u64) } else { 0.0_f64 };
+    }
+    if exp10 > 309_i64 {
+        return if neg { math.bits_to_f64(0xFFF0000000000000_u64) } else { math.bits_to_f64(0x7FF0000000000000_u64) };
+    }
+    if exp10 < -345_i64 {
+        return if neg { math.bits_to_f64(0x8000000000000000_u64) } else { 0.0_f64 };
+    }
+    var val = if mant >= 0x8000000000000000_u64 {
+        (mant >> 1_u64).to_float.[f64]() * 2.0_f64 + (mant & 1_u64).to_float.[f64]()
+    } else {
+        mant.to_float.[f64]()
+    };
+    if exp10 > 0_i64 {
+        if exp10 <= 22_i64 {
+            val = val * POW10_EXACT[exp10.trunc.[usize]()];
+        } else {
+            let e = exp10.trunc.[usize]();
+            let lo = e % 20_usize;
+            let hi = e / 20_usize;
+            if lo > 0_usize { val = val * POW10_EXACT[lo]; }
+            val = val * math.bits_to_f64(POW10_20_BITS[hi]);
+        }
+    } else if exp10 < 0_i64 {
+        var neg_e = (0_i64 -% exp10).trunc.[usize]();
+        if neg_e <= 22_usize {
+            val = val / POW10_EXACT[neg_e];
+        } else {
+            if neg_e > 300_usize {
+                val = val / math.bits_to_f64(POW10_20_BITS[15_usize]);
+                neg_e = neg_e - 300_usize;
+            }
+            let hi = neg_e / 20_usize;
+            let lo = neg_e % 20_usize;
+            if hi > 0_usize && hi < 16_usize { val = val / math.bits_to_f64(POW10_20_BITS[hi]); }
+            if lo > 0_usize { val = val / POW10_EXACT[lo]; }
+        }
+    }
+    return if neg { math.copysign_f64(val, -1.0_f64) } else { val };
+}
+
+@inline
+fn is_dec(b: u8) -> bool @noalloc { return b >= b'0' && b <= b'9'; }
+
+/// Shared strict decimal int/float parser for both RFC 8259 JSON and TOML v1.0.
+pub fn parse_decimal_num(
+    tok: *[u8],
+    allow_plus: bool,
+    allow_underscore: bool,
+    overflow_i64_to_f64: bool,
+    reject_nonfinite: bool,
+) -> ParsedNum ! ParseError {
+    if tok.len == 0_usize { return .InvalidNumber; }
+    var i: usize = 0_usize;
+    var neg = false;
+    if tok[i] == b'-' {
+        neg = true;
+        i = i +% 1_usize;
+    } else if tok[i] == b'+' {
+        if !allow_plus { return .InvalidNumber; }
+        i = i +% 1_usize;
+    }
+    if i >= tok.len || !is_dec(tok[i]) { return .InvalidNumber; }
+
+    var int_acc: u64 = 0_u64;
+    var int_overflow = false;
+    var mant: u64 = 0_u64;
+    var sig_digits: u32 = 0_u32;
+    var frac_exp: i64 = 0_i64;
+
+    if tok[i] == b'0' {
+        i = i +% 1_usize;
+        if i < tok.len && (is_dec(tok[i]) || (allow_underscore && tok[i] == b'_')) {
+            return .InvalidNumber;
+        }
+    } else {
+        var prev_us = false;
+        while i < tok.len {
+            let ch = tok[i];
+            if allow_underscore && ch == b'_' {
+                let nxt = i +% 1_usize;
+                if prev_us || nxt >= tok.len || !is_dec(tok[nxt]) { return .InvalidNumber; }
+                prev_us = true;
+                i = nxt;
+                continue;
+            }
+            if !is_dec(ch) { break; }
+            prev_us = false;
+            let d = (ch -% b'0').widen.[u64]();
+            if !int_overflow {
+                let sh = (int_acc *? 10_u64) catch { int_overflow = true; 0_u64 };
+                if !int_overflow {
+                    int_acc = (sh +? d) catch { int_overflow = true; 0_u64 };
+                }
+            }
+            if sig_digits < 18_u32 {
+                mant = mant *% 10_u64 +% d;
+                sig_digits = sig_digits +% 1_u32;
+            } else {
+                if sig_digits == 18_u32 {
+                    if d >= 5_u64 { mant = mant +% 1_u64; }
+                    sig_digits = 19_u32;
+                }
+                if frac_exp < 1000000_i64 { frac_exp = frac_exp +% 1_i64; }
+            }
+            i = i +% 1_usize;
+        }
+    }
+
+    var is_float = false;
+    if i < tok.len && tok[i] == b'.' {
+        is_float = true;
+        i = i +% 1_usize;
+        if i >= tok.len || !is_dec(tok[i]) { return .InvalidNumber; }
+        var prev_us = false;
+        while i < tok.len {
+            let ch = tok[i];
+            if allow_underscore && ch == b'_' {
+                let nxt = i +% 1_usize;
+                if prev_us || nxt >= tok.len || !is_dec(tok[nxt]) { return .InvalidNumber; }
+                prev_us = true;
+                i = nxt;
+                continue;
+            }
+            if !is_dec(ch) { break; }
+            prev_us = false;
+            let d = (ch -% b'0').widen.[u64]();
+            if sig_digits == 0_u32 {
+                if d != 0_u64 { mant = d; sig_digits = 1_u32; }
+                if frac_exp > -1000000_i64 { frac_exp = frac_exp -% 1_i64; }
+            } else if sig_digits < 18_u32 {
+                mant = mant *% 10_u64 +% d;
+                sig_digits = sig_digits +% 1_u32;
+                if frac_exp > -1000000_i64 { frac_exp = frac_exp -% 1_i64; }
+            } else if sig_digits == 18_u32 {
+                if d >= 5_u64 { mant = mant +% 1_u64; }
+                sig_digits = 19_u32;
+            }
+            i = i +% 1_usize;
+        }
+    }
+
+    var exp_val: i64 = 0_i64;
+    if i < tok.len && (tok[i] == b'e' || tok[i] == b'E') {
+        is_float = true;
+        i = i +% 1_usize;
+        var exp_neg = false;
+        if i < tok.len {
+            if tok[i] == b'-' { exp_neg = true; i = i +% 1_usize; }
+            else if tok[i] == b'+' { i = i +% 1_usize; }
+        }
+        if i >= tok.len || !is_dec(tok[i]) { return .InvalidNumber; }
+        var prev_us = false;
+        while i < tok.len {
+            let ch = tok[i];
+            if allow_underscore && ch == b'_' {
+                let nxt = i +% 1_usize;
+                if prev_us || nxt >= tok.len || !is_dec(tok[nxt]) { return .InvalidNumber; }
+                prev_us = true;
+                i = nxt;
+                continue;
+            }
+            if !is_dec(ch) { return .InvalidNumber; }
+            prev_us = false;
+            let d = (ch -% b'0').widen.[i64]();
+            if exp_val < 1000000_i64 { exp_val = exp_val *% 10_i64 +% d; }
+            i = i +% 1_usize;
+        }
+        if exp_neg { exp_val = 0_i64 -% exp_val; }
+    }
+
+    if i != tok.len { return .InvalidNumber; }
+
+    if !is_float {
+        if !int_overflow {
+            if neg {
+                if int_acc <= 0x8000000000000000_u64 {
+                    return ParsedNum.{ is_float: false, i64_val: (0_u64 -% int_acc).bitcast.[i64](), f64_val: 0.0_f64 };
+                }
+            } else if int_acc <= 0x7FFFFFFFFFFFFFFF_u64 {
+                return ParsedNum.{ is_float: false, i64_val: int_acc.bitcast.[i64](), f64_val: 0.0_f64 };
+            }
+        }
+        if !overflow_i64_to_f64 { return .InvalidNumber; }
+    }
+
+    let fv = scale_f64_pow10(neg, mant, frac_exp +% exp_val);
+    if reject_nonfinite && !math.is_finite_f64(fv) { return .InvalidNumber; }
+    return ParsedNum.{ is_float: true, i64_val: 0_i64, f64_val: fv };
+}
+
+pub fn write_quoted_str(
+    alloc: *mut AllocCap,
+    out: *mut col.DynBuf[u8],
+    s: *[u8],
+    escape_del: bool,
+) -> !OutOfMemory {
+    try out.push(alloc, b'"');
+    var chunk_start: usize = 0_usize;
+    var i: usize = 0_usize;
+    while i < s.len {
+        let b = s[i];
+        if b >= 0x20_u8 && b != b'"' && b != b'\\' && (!escape_del || b != 0x7F_u8) {
+            i = i +% 1_usize;
+            continue;
+        }
+        if i > chunk_start {
+            let run = s.sub(chunk_start, i) catch { break; };
+            try out.push_slice(alloc, run);
+        }
+        if b == b'"' { try out.push_slice(alloc, "\\\"".as_bytes()); }
+        else if b == b'\\' { try out.push_slice(alloc, "\\\\".as_bytes()); }
+        else if b == 0x08_u8 { try out.push_slice(alloc, "\\b".as_bytes()); }
+        else if b == 0x0C_u8 { try out.push_slice(alloc, "\\f".as_bytes()); }
+        else if b == b'\n' { try out.push_slice(alloc, "\\n".as_bytes()); }
+        else if b == b'\r' { try out.push_slice(alloc, "\\r".as_bytes()); }
+        else if b == b'\t' { try out.push_slice(alloc, "\\t".as_bytes()); }
+        else {
+            let uesc: [6]u8 = [
+                b'\\', b'u', b'0', b'0',
+                hex_digit_lower(b >> 4_u8),
+                hex_digit_lower(b & 0x0F_u8),
+            ];
+            let sl = uesc.sub(0_usize, 6_usize) catch { return .OutOfMemory; };
+            try out.push_slice(alloc, sl);
+        }
+        i = i +% 1_usize;
+        chunk_start = i;
+    }
+    if s.len > chunk_start {
+        let run = s.sub(chunk_start, s.len) catch { return .OutOfMemory; };
+        try out.push_slice(alloc, run);
+    }
+    try out.push(alloc, b'"');
+    return;
+}
+
+pub fn append_u64(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], val: u64) -> !OutOfMemory {
+    if val == 0_u64 { try out.push(alloc, b'0'); return; }
+    var digits: [24]u8 = [0_u8; 24];
+    var count: usize = 0_usize;
+    var cur = val;
+    while cur > 0_u64 && count < 24_usize {
+        digits[count] = b'0' +% (cur % 10_u64).trunc.[u8]();
+        cur = cur / 10_u64;
+        count = count +% 1_usize;
+    }
+    try out.reserve(alloc, count);
+    var i = count;
+    while i > 0_usize {
+        i = i - 1_usize;
+        if i < 24_usize { try out.push(alloc, digits[i]); }
+    }
+    return;
+}
+
+pub fn append_i64(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], val: i64) -> !OutOfMemory {
+    if val < 0_i64 {
+        try out.push(alloc, b'-');
+        try append_u64(alloc, out, 0_u64 -% val.bitcast.[u64]());
+        return;
+    }
+    try append_u64(alloc, out, val.bitcast.[u64]());
+    return;
+}
+
+pub fn append_f64(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], val: f64, is_toml: bool) -> !OutOfMemory {
+    let bits = math.f64_to_bits(val);
+    let is_neg = (bits >> 63_u64) != 0_u64;
+    if math.is_nan_f64(val) {
+        try out.push_slice(alloc, if is_toml { "nan".as_bytes() } else { "null".as_bytes() });
+        return;
+    }
+    if math.is_inf_f64(val) {
+        if is_toml {
+            try out.push_slice(alloc, if is_neg { "-inf".as_bytes() } else { "inf".as_bytes() });
+        } else {
+            try out.push_slice(alloc, "null".as_bytes());
+        }
+        return;
+    }
+    var ax = math.abs_f64(val);
+    if ax == 0.0_f64 {
+        try out.push_slice(alloc, if is_neg { "-0.0".as_bytes() } else { "0.0".as_bytes() });
+        return;
+    }
+    if is_neg { try out.push(alloc, b'-'); }
+    if (bits & 0x7FFFFFFFFFFFFFFF_u64) == 0x7FEFFFFFFFFFFFFF_u64 {
+        try out.push_slice(alloc, "1.7976931348623157e+308".as_bytes());
+        return;
+    }
+
+    var exp10: i32 = 0_i32;
+    if ax >= 1.0e256_f64 { ax = ax / 1.0e256_f64; exp10 = exp10 +% 256_i32; }
+    if ax >= 1.0e128_f64 { ax = ax / 1.0e128_f64; exp10 = exp10 +% 128_i32; }
+    if ax >= 1.0e64_f64 { ax = ax / 1.0e64_f64; exp10 = exp10 +% 64_i32; }
+    if ax >= 1.0e32_f64 { ax = ax / 1.0e32_f64; exp10 = exp10 +% 32_i32; }
+    if ax >= 1.0e16_f64 { ax = ax / 1.0e16_f64; exp10 = exp10 +% 16_i32; }
+    if ax >= 1.0e8_f64 { ax = ax / 1.0e8_f64; exp10 = exp10 +% 8_i32; }
+    if ax >= 1.0e4_f64 { ax = ax / 1.0e4_f64; exp10 = exp10 +% 4_i32; }
+    if ax >= 1.0e2_f64 { ax = ax / 1.0e2_f64; exp10 = exp10 +% 2_i32; }
+    if ax >= 1.0e1_f64 { ax = ax / 1.0e1_f64; exp10 = exp10 +% 1_i32; }
+
+    if ax < 1.0e-255_f64 { ax = ax * 1.0e256_f64; exp10 = exp10 -% 256_i32; }
+    if ax < 1.0e-127_f64 { ax = ax * 1.0e128_f64; exp10 = exp10 -% 128_i32; }
+    if ax < 1.0e-63_f64 { ax = ax * 1.0e64_f64; exp10 = exp10 -% 64_i32; }
+    if ax < 1.0e-31_f64 { ax = ax * 1.0e32_f64; exp10 = exp10 -% 32_i32; }
+    if ax < 1.0e-15_f64 { ax = ax * 1.0e16_f64; exp10 = exp10 -% 16_i32; }
+    if ax < 1.0e-7_f64 { ax = ax * 1.0e8_f64; exp10 = exp10 -% 8_i32; }
+    if ax < 1.0e-3_f64 { ax = ax * 1.0e4_f64; exp10 = exp10 -% 4_i32; }
+    if ax < 1.0e-1_f64 { ax = ax * 1.0e2_f64; exp10 = exp10 -% 2_i32; }
+    if ax < 1.0_f64 { ax = ax * 10.0_f64; exp10 = exp10 -% 1_i32; }
+
+    var guard: u32 = 0_u32;
+    while ax >= 10.0_f64 && guard < 8_u32 { ax = ax / 10.0_f64; exp10 = exp10 +% 1_i32; guard = guard +% 1_u32; }
+    guard = 0_u32;
+    while ax < 1.0_f64 && guard < 8_u32 { ax = ax * 10.0_f64; exp10 = exp10 -% 1_i32; guard = guard +% 1_u32; }
+
+    var scaled = (ax * 1.0e14_f64 + 0.5_f64).trunc_to_int.[u64]();
+    if scaled >= 1000000000000000_u64 { scaled = scaled / 10_u64; exp10 = exp10 +% 1_i32; }
+    if exp10 == 308_i32 && scaled > 179769313486231_u64 {
+        scaled = 179769313486231_u64;
+    }
+
+    var digits: [15]u8 = [b'0'; 15];
+    var cur = scaled;
+    var k: usize = 15_usize;
+    while k > 0_usize {
+        k = k - 1_usize;
+        digits[k] = b'0' +% (cur % 10_u64).trunc.[u8]();
+        cur = cur / 10_u64;
+    }
+    var sig_len: usize = 15_usize;
+    while sig_len > 1_usize {
+        let last = sig_len - 1_usize;
+        if last < 15_usize && digits[last] == b'0' { sig_len = last; } else { break; }
+    }
+
+    if exp10 >= -4_i32 && exp10 < 15_i32 {
+        if exp10 >= 0_i32 {
+            let int_digits = exp10.widen.[i64]().bitcast.[u64]().trunc.[usize]() +% 1_usize;
+            var i: usize = 0_usize;
+            while i < int_digits {
+                try out.push(alloc, if i < sig_len && i < 15_usize { digits[i] } else { b'0' });
+                i = i +% 1_usize;
+            }
+            try out.push(alloc, b'.');
+            if int_digits < sig_len {
+                var j = int_digits;
+                while j < sig_len && j < 15_usize { try out.push(alloc, digits[j]); j = j +% 1_usize; }
+            } else {
+                try out.push(alloc, b'0');
+            }
+        } else {
+            try out.push_slice(alloc, "0.".as_bytes());
+            let zeros = (0_i32 -% exp10 -% 1_i32).widen.[i64]().bitcast.[u64]().trunc.[usize]();
+            var z: usize = 0_usize;
+            while z < zeros { try out.push(alloc, b'0'); z = z +% 1_usize; }
+            var j: usize = 0_usize;
+            while j < sig_len && j < 15_usize { try out.push(alloc, digits[j]); j = j +% 1_usize; }
+        }
+        return;
+    }
+
+    try out.push(alloc, digits[0_usize]);
+    if sig_len > 1_usize {
+        try out.push(alloc, b'.');
+        var j: usize = 1_usize;
+        while j < sig_len && j < 15_usize { try out.push(alloc, digits[j]); j = j +% 1_usize; }
+    }
+    try out.push(alloc, b'e');
+    if exp10 >= 0_i32 {
+        try out.push(alloc, b'+');
+        try append_u64(alloc, out, exp10.widen.[i64]().bitcast.[u64]());
+    } else {
+        try out.push(alloc, b'-');
+        try append_u64(alloc, out, (0_i64 -% exp10.widen.[i64]()).bitcast.[u64]());
+    }
+    return;
+}

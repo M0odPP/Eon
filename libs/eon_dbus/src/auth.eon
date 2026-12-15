@@ -1,0 +1,317 @@
+module eon_dbus.auth;
+
+import std.net;
+import eon_dbus.wire as wire;
+
+// ============================================================================
+// Pure-Eon D-Bus SASL EXTERNAL Authentication (`eon_dbus.auth`)
+// Implements `\0` credential byte + `AUTH EXTERNAL <hex_ascii_euid>\r\n`,
+// `OK <guid>\r\n` (plus `DATA` challenge retry), and `BEGIN\r\n`.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`.
+// ============================================================================
+
+pub const MAX_SASL_LINE: usize   = 512_usize;
+pub const MAX_SASL_ROUNDS: usize = 4_usize;
+
+pub enum SaslReplyKind : u8 {
+    Ok       = 1,
+    Data     = 2,
+    Rejected = 3,
+    Err      = 4,
+    Unknown  = 5,
+}
+
+@inline
+fn hex_nibble_lower(v: u8) -> u8 @noalloc {
+    let n = v & 0x0F_u8;
+    if n < 10_u8 {
+        return b'0' +% n;
+    }
+    return b'a' +% (n - 10_u8);
+}
+
+/// Encodes `uid` as decimal ASCII digits, then hex-encodes each ASCII digit byte
+/// per the D-Bus SASL EXTERNAL spec (e.g., `1000` -> `"1000"` -> `"31303030"`).
+/// Returns number of bytes written into `out`.
+pub fn encode_uid_sasl_hex(uid: u32, out: *mut [u8]) -> usize @noalloc {
+    var dec: [12]u8 = [0_u8; 12];
+    var dlen: usize = 0_usize;
+    if uid == 0_u32 {
+        dec[0_usize] = b'0';
+        dlen = 1_usize;
+    } else {
+        var v = uid;
+        while v > 0_u32 && dlen < 12_usize {
+            let dig = (v % 10_u32).trunc.[u8]();
+            dec[dlen] = b'0' +% dig;
+            dlen = dlen +% 1_usize;
+            v = v / 10_u32;
+        }
+        // Reverse digits in place
+        if dlen >= 2_usize && dlen <= 12_usize {
+            var lo: usize = 0_usize;
+            var hi = dlen - 1_usize;
+            while lo < hi && hi < 12_usize {
+                let tmp = dec[lo];
+                dec[lo] = dec[hi];
+                dec[hi] = tmp;
+                lo = lo +% 1_usize;
+                hi = hi - 1_usize;
+            }
+        }
+    }
+
+    var written: usize = 0_usize;
+    var i: usize = 0_usize;
+    while i < dlen && i < 12_usize {
+        if out.len < 2_usize || written > out.len - 2_usize {
+            break;
+        }
+        let ch = dec[i];
+        let next_w = written + 1_usize;
+        out[written] = hex_nibble_lower((ch >> 4_u8) & 0x0F_u8);
+        out[next_w] = hex_nibble_lower(ch & 0x0F_u8);
+        written = written + 2_usize;
+        i = i + 1_usize;
+    }
+    return written;
+}
+
+fn append_bytes(dst: *mut [u8], pos: usize, src: *[u8]) -> usize @noalloc {
+    var p = pos;
+    var i: usize = 0_usize;
+    while i < src.len && p < dst.len {
+        dst[p] = src[i];
+        p = p +% 1_usize;
+        i = i +% 1_usize;
+    }
+    return p;
+}
+
+/// Builds `AUTH EXTERNAL <hex_uid>\r\n` into `out` and returns total bytes written.
+pub fn build_auth_external_cmd(uid: u32, out: *mut [u8]) -> usize @noalloc {
+    var hex_buf: [24]u8 = [0_u8; 24];
+    let hex_len = encode_uid_sasl_hex(uid, &mut hex_buf);
+    var pos: usize = 0_usize;
+    pos = append_bytes(out, pos, "AUTH EXTERNAL ".as_bytes());
+    let hex_sl = hex_buf.sub(0_usize, hex_len) catch {
+        return 0_usize;
+    };
+    pos = append_bytes(out, pos, hex_sl);
+    pos = append_bytes(out, pos, "\r\n".as_bytes());
+    return pos;
+}
+
+/// Builds `DATA <hex_uid>\r\n` into `out` and returns total bytes written.
+pub fn build_data_external_cmd(uid: u32, out: *mut [u8]) -> usize @noalloc {
+    var hex_buf: [24]u8 = [0_u8; 24];
+    let hex_len = encode_uid_sasl_hex(uid, &mut hex_buf);
+    var pos: usize = 0_usize;
+    pos = append_bytes(out, pos, "DATA ".as_bytes());
+    let hex_sl = hex_buf.sub(0_usize, hex_len) catch {
+        return 0_usize;
+    };
+    pos = append_bytes(out, pos, hex_sl);
+    pos = append_bytes(out, pos, "\r\n".as_bytes());
+    return pos;
+}
+
+fn starts_with(hay: *[u8], prefix: *[u8]) -> bool @noalloc {
+    if hay.len < prefix.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < prefix.len {
+        if hay[i] != prefix[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+/// Parses one CR/LF-stripped SASL server reply line (`OK <guid>`, `DATA`, `REJECTED`, `ERROR`).
+pub fn parse_sasl_reply(
+    line: *[u8],
+    guid_out: *mut [u8],
+    guid_len: *mut usize,
+) -> SaslReplyKind @noalloc {
+    guid_len.* = 0_usize;
+    if starts_with(line, "OK ".as_bytes()) {
+        let rest_start = 3_usize;
+        var n: usize = 0_usize;
+        while rest_start +% n < line.len && n < guid_out.len {
+            let b = line[rest_start +% n];
+            if b == b' ' || b == b'\r' || b == b'\n' {
+                break;
+            }
+            guid_out[n] = b;
+            n = n +% 1_usize;
+        }
+        guid_len.* = n;
+        return .Ok;
+    }
+    if wire.bytes_eq(line, "DATA".as_bytes()) || starts_with(line, "DATA ".as_bytes()) {
+        return .Data;
+    }
+    if wire.bytes_eq(line, "REJECTED".as_bytes()) || starts_with(line, "REJECTED ".as_bytes()) {
+        return .Rejected;
+    }
+    if wire.bytes_eq(line, "ERROR".as_bytes()) || starts_with(line, "ERROR ".as_bytes()) {
+        return .Err;
+    }
+    return .Unknown;
+}
+
+fn write_all_timeout(
+    sock: *mut net.UnixStream,
+    data: *[u8],
+    timeout_ms: i32,
+) -> !wire.DbusError {
+    var off: usize = 0_usize;
+    var polls: usize = 0_usize;
+    while off < data.len {
+        let rem = data.sub(off, data.len) catch {
+            return .IoError;
+        };
+        let n = sock.write_nonblock(rem) catch {
+            return .IoError;
+        };
+        if n > 0_usize {
+            off = off +% n;
+            continue;
+        }
+        if polls >= 64_usize {
+            return .TimedOut;
+        }
+        var pfd: [1]net.PollFd = [net.PollFd.{
+            fd: sock.raw_fd(),
+            events: net.POLLOUT,
+            revents: 0_i16,
+        }];
+        let prc = net.poll_fds(&mut pfd, timeout_ms) catch {
+            return .IoError;
+        };
+        if prc == 0_usize {
+            return .TimedOut;
+        }
+        let rev = pfd[0_usize].revents;
+        if (rev & (net.POLLERR | net.POLLHUP)) != 0_i16 && (rev & net.POLLOUT) == 0_i16 {
+            return .ConnectionClosed;
+        }
+        polls = polls +% 1_usize;
+    }
+    return;
+}
+
+/// Reads a single `\r\n`-terminated SASL line byte-by-byte so zero bytes past the
+/// SASL handshake can ever be over-read from the binary D-Bus stream.
+fn read_sasl_line(
+    sock: *mut net.UnixStream,
+    out: *mut [u8],
+    timeout_ms: i32,
+) -> usize ! wire.DbusError {
+    var n: usize = 0_usize;
+    var one: [1]u8 = [0_u8; 1];
+    var wait_rounds: usize = 0_usize;
+
+    while n < out.len {
+        let res = sock.read_nonblock(&mut one) catch {
+            return .IoError;
+        };
+        if res.eof {
+            return .ConnectionClosed;
+        }
+        if res.would_block {
+            if wait_rounds >= 64_usize {
+                return .TimedOut;
+            }
+            var pfd: [1]net.PollFd = [net.PollFd.{
+                fd: sock.raw_fd(),
+                events: net.POLLIN,
+                revents: 0_i16,
+            }];
+            let prc = net.poll_fds(&mut pfd, timeout_ms) catch {
+                return .IoError;
+            };
+            if prc == 0_usize {
+                return .TimedOut;
+            }
+            wait_rounds = wait_rounds +% 1_usize;
+            continue;
+        }
+        if res.n == 1_usize {
+            let b = one[0_usize];
+            out[n] = b;
+            n = n +% 1_usize;
+            if n >= 2_usize && out[n - 2_usize] == b'\r' && out[n - 1_usize] == b'\n' {
+                return n - 2_usize;
+            }
+        }
+    }
+    return .AuthFailed;
+}
+
+/// Executes the complete D-Bus SASL EXTERNAL handshake on a non-blocking `UnixStream`.
+/// Writes the server GUID into `server_guid_out` / `server_guid_len`.
+pub fn authenticate_external(
+    sock: *mut net.UnixStream,
+    uid: u32,
+    timeout_ms: i32,
+    server_guid_out: *mut [u8],
+    server_guid_len: *mut usize,
+) -> !wire.DbusError {
+    server_guid_len.* = 0_usize;
+
+    // Step 1: Mandatory initial NUL credential byte.
+    let nul_byte: [1]u8 = [0_u8; 1];
+    try write_all_timeout(sock, &nul_byte, timeout_ms);
+
+    // Step 2: AUTH EXTERNAL <hex_uid>\r\n
+    var cmd_buf: [64]u8 = [0_u8; 64];
+    let cmd_len = build_auth_external_cmd(uid, &mut cmd_buf);
+    if cmd_len == 0_usize {
+        return .AuthFailed;
+    }
+    let cmd_sl = cmd_buf.sub(0_usize, cmd_len) catch {
+        return .AuthFailed;
+    };
+    try write_all_timeout(sock, cmd_sl, timeout_ms);
+
+    // Step 3: Read server reply (handling optional DATA challenge up to MAX_SASL_ROUNDS).
+    var line_buf: [512]u8 = [0_u8; 512];
+    var round: usize = 0_usize;
+    while round < MAX_SASL_ROUNDS {
+        let line_len = try read_sasl_line(sock, &mut line_buf, timeout_ms);
+        let line_sl = line_buf.sub(0_usize, line_len) catch {
+            return .AuthFailed;
+        };
+        let kind = parse_sasl_reply(line_sl, server_guid_out, server_guid_len);
+        match kind {
+            .Ok => {
+                // Step 4: Send BEGIN\r\n and switch immediately to binary D-Bus framing.
+                try write_all_timeout(sock, "BEGIN\r\n".as_bytes(), timeout_ms);
+                return;
+            }
+            .Data => {
+                var data_buf: [64]u8 = [0_u8; 64];
+                let dlen = build_data_external_cmd(uid, &mut data_buf);
+                let dsl = data_buf.sub(0_usize, dlen) catch {
+                    return .AuthFailed;
+                };
+                try write_all_timeout(sock, dsl, timeout_ms);
+            }
+            .Rejected => {
+                return .AuthRejected;
+            }
+            .Err => {
+                return .AuthFailed;
+            }
+            .Unknown => {
+                return .AuthFailed;
+            }
+        }
+        round = round +% 1_usize;
+    }
+    return .AuthFailed;
+}

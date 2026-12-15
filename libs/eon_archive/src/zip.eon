@@ -1,0 +1,1133 @@
+module eon_archive.zip;
+
+import core.col;
+import core.hash;
+import eon_archive.security as sec;
+import eon_archive.inflate as inf;
+import eon_archive.deflate as def;
+
+// ============================================================================
+// Pure-Eon ZIP & ZIP64 O(1) EOCD Central Directory Reader + Streaming Builder
+// Store (0) & Deflate (8), UTF-8 GPBF bit 11 + CP437 fallback, Unix mode/mtime,
+// ZIP64 >4 GiB / >65535 entries, strict path sanitization & RatioMonitor.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// ============================================================================
+
+const SIG_LFH: u32        = 0x04034B50_u32;
+const SIG_CDFH: u32       = 0x02014B50_u32;
+const SIG_EOCD: u32       = 0x06054B50_u32;
+const SIG_ZIP64_EOCD: u32 = 0x06064B50_u32;
+const SIG_ZIP64_LOC: u32  = 0x07064B50_u32;
+
+const GPBF_ENCRYPTED: u16 = 0x0001_u16;
+const GPBF_UTF8: u16      = 0x0800_u16;
+
+const METHOD_STORE: u16   = 0_u16;
+const METHOD_DEFLATE: u16 = 8_u16;
+const METHOD_AES: u16     = 99_u16;
+
+const EXTRA_ZIP64: u16    = 0x0001_u16;
+const EXTRA_EXT_TIME: u16 = 0x5455_u16;
+
+const CP437_HIGH: [128]u16 = [
+    0x00C7_u16, 0x00FC_u16, 0x00E9_u16, 0x00E2_u16, 0x00E4_u16, 0x00E0_u16, 0x00E5_u16, 0x00E7_u16,
+    0x00EA_u16, 0x00EB_u16, 0x00E8_u16, 0x00EF_u16, 0x00EE_u16, 0x00EC_u16, 0x00C4_u16, 0x00C5_u16,
+    0x00C9_u16, 0x00E6_u16, 0x00C6_u16, 0x00F4_u16, 0x00F6_u16, 0x00F2_u16, 0x00FB_u16, 0x00F9_u16,
+    0x00FF_u16, 0x00D6_u16, 0x00DC_u16, 0x00A2_u16, 0x00A3_u16, 0x00A5_u16, 0x20A7_u16, 0x0192_u16,
+    0x00E1_u16, 0x00ED_u16, 0x00F3_u16, 0x00FA_u16, 0x00F1_u16, 0x00D1_u16, 0x00AA_u16, 0x00BA_u16,
+    0x00BF_u16, 0x2310_u16, 0x00AC_u16, 0x00BD_u16, 0x00BC_u16, 0x00A1_u16, 0x00AB_u16, 0x00BB_u16,
+    0x2591_u16, 0x2592_u16, 0x2593_u16, 0x2502_u16, 0x2524_u16, 0x2561_u16, 0x2562_u16, 0x2556_u16,
+    0x2555_u16, 0x2563_u16, 0x2551_u16, 0x2557_u16, 0x255D_u16, 0x255C_u16, 0x255B_u16, 0x2510_u16,
+    0x2514_u16, 0x2534_u16, 0x252C_u16, 0x251C_u16, 0x2500_u16, 0x253C_u16, 0x255E_u16, 0x255F_u16,
+    0x255A_u16, 0x2554_u16, 0x2569_u16, 0x2566_u16, 0x2560_u16, 0x2550_u16, 0x256C_u16, 0x2567_u16,
+    0x2568_u16, 0x2564_u16, 0x2565_u16, 0x2559_u16, 0x2558_u16, 0x2552_u16, 0x2553_u16, 0x256B_u16,
+    0x256A_u16, 0x2518_u16, 0x250C_u16, 0x2588_u16, 0x2584_u16, 0x258C_u16, 0x2590_u16, 0x2580_u16,
+    0x03B1_u16, 0x00DF_u16, 0x0393_u16, 0x03C0_u16, 0x03A3_u16, 0x03C3_u16, 0x00B5_u16, 0x03C4_u16,
+    0x03A6_u16, 0x0398_u16, 0x03A9_u16, 0x03B4_u16, 0x221E_u16, 0x03C6_u16, 0x03B5_u16, 0x2229_u16,
+    0x2261_u16, 0x00B1_u16, 0x2265_u16, 0x2264_u16, 0x2320_u16, 0x2321_u16, 0x00F7_u16, 0x2248_u16,
+    0x00B0_u16, 0x2219_u16, 0x00B7_u16, 0x221A_u16, 0x207F_u16, 0x00B2_u16, 0x25A0_u16, 0x00A0_u16,
+];
+
+pub linear struct ZipIndex {
+    pub entries: col.DynBuf[sec.ArchiveEntry];
+    pub path_arena: col.DynBuf[u8];
+    pub total_uncompressed: u64;
+    pub skipped_special: u32;
+    pub encrypted_count: u32;
+    pub has_unsupported_method: bool;
+}
+
+impl ZipIndex {
+    pub fn len(self: *Self) -> usize @noalloc {
+        return self.entries.len();
+    }
+
+    pub view fn entry_path(self: *Self, entry_idx: usize) -> ?*[u8] @noalloc {
+        let es = self.entries.as_slice();
+        if entry_idx >= es.len {
+            return null;
+        }
+        let e = es[entry_idx];
+        let off = e.path_off.widen.[usize]();
+        let n = e.path_len.widen.[usize]();
+        let arena = self.path_arena.as_slice();
+        if off > arena.len || n > arena.len - off {
+            return null;
+        }
+        let sl = arena.sub(off, off +% n) catch {
+            return null;
+        };
+        return sl;
+    }
+
+    pub fn destroy(self: ZipIndex, alloc: *mut AllocCap) {
+        let ZipIndex.{
+            entries,
+            path_arena,
+            total_uncompressed: _,
+            skipped_special: _,
+            encrypted_count: _,
+            has_unsupported_method: _,
+        } = self;
+        entries.destroy(alloc);
+        path_arena.destroy(alloc);
+    }
+}
+
+@inline
+fn read_le16(b: *[u8], off: usize) -> u16 @noalloc {
+    if b.len >= 2_usize && off <= b.len - 2_usize {
+        return b[off].widen.[u16]() | (b[off + 1_usize].widen.[u16]() <<% 8_u16);
+    }
+    return 0_u16;
+}
+
+@inline
+fn read_le32(b: *[u8], off: usize) -> u32 @noalloc {
+    if b.len >= 4_usize && off <= b.len - 4_usize {
+        return b[off].widen.[u32]()
+            | (b[off + 1_usize].widen.[u32]() <<% 8_u32)
+            | (b[off + 2_usize].widen.[u32]() <<% 16_u32)
+            | (b[off + 3_usize].widen.[u32]() <<% 24_u32);
+    }
+    return 0_u32;
+}
+
+@inline
+fn read_le64(b: *[u8], off: usize) -> u64 @noalloc {
+    let lo = read_le32(b, off).widen.[u64]();
+    let hi = read_le32(b, off +% 4_usize).widen.[u64]();
+    return lo | (hi <<% 32_u64);
+}
+
+fn push_le16(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u16) -> !sec.ArchiveError {
+    out.push(alloc, (v & 0xFF_u16).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 8_u16) & 0xFF_u16).trunc.[u8]()) catch { return .OutOfMemory; };
+    return;
+}
+
+fn push_le32(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u32) -> !sec.ArchiveError {
+    out.push(alloc, (v & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 8_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 16_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    out.push(alloc, ((v >> 24_u32) & 0xFF_u32).trunc.[u8]()) catch { return .OutOfMemory; };
+    return;
+}
+
+fn push_le64(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u64) -> !sec.ArchiveError {
+    try push_le32(alloc, out, (v & 0xFFFFFFFF_u64).trunc.[u32]());
+    try push_le32(alloc, out, ((v >> 32_u64) & 0xFFFFFFFF_u64).trunc.[u32]());
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Freestanding DOS Date/Time <-> Unix Epoch Conversion
+// ---------------------------------------------------------------------------
+
+fn days_from_civil(year_in: i64, month: i64, day: i64) -> i64 @noalloc {
+    let y = if month <= 2_i64 { year_in -% 1_i64 } else { year_in };
+    let era = if y >= 0_i64 { y / 400_i64 } else { (y -% 399_i64) / 400_i64 };
+    let yoe = y -% (era *% 400_i64);
+    let mp = if month > 2_i64 { month -% 3_i64 } else { month +% 9_i64 };
+    let doy = ((153_i64 *% mp) +% 2_i64) / 5_i64 +% day -% 1_i64;
+    let doe = (yoe *% 365_i64) +% (yoe / 4_i64) -% (yoe / 100_i64) +% doy;
+    return (era *% 146097_i64) +% doe -% 719468_i64;
+}
+
+fn dos_to_unix(dos_time: u16, dos_date: u16) -> i64 @noalloc {
+    if dos_date == 0_u16 && dos_time == 0_u16 {
+        return 0_i64;
+    }
+    let year = ((dos_date >> 9_u16) & 0x7F_u16).widen.[i64]() +% 1980_i64;
+    let month_raw = ((dos_date >> 5_u16) & 0x0F_u16).widen.[i64]();
+    let day_raw = (dos_date & 0x1F_u16).widen.[i64]();
+    let month = if month_raw >= 1_i64 && month_raw <= 12_i64 { month_raw } else { 1_i64 };
+    let day = if day_raw >= 1_i64 && day_raw <= 31_i64 { day_raw } else { 1_i64 };
+
+    let hour = ((dos_time >> 11_u16) & 0x1F_u16).widen.[i64]();
+    let min = ((dos_time >> 5_u16) & 0x3F_u16).widen.[i64]();
+    let sec_v = (dos_time & 0x1F_u16).widen.[i64]() *% 2_i64;
+
+    let days = days_from_civil(year, month, day);
+    return (days *% 86400_i64) +% (hour *% 3600_i64) +% (min *% 60_i64) +% sec_v;
+}
+
+struct DosStamp {
+    time: u16;
+    date: u16;
+}
+
+fn unix_to_dos(unix_ts: i64) -> DosStamp @noalloc {
+    // Minimum DOS date is 1980-01-01 00:00:00 (Unix 315532800)
+    if unix_ts <= 315532800_i64 {
+        return DosStamp.{ time: 0_u16, date: (1_u16 <<% 5_u16) | 1_u16 };
+    }
+    let days = unix_ts / 86400_i64;
+    let sod = unix_ts % 86400_i64;
+    let hour = (sod / 3600_i64).trunc.[u16]();
+    let min = ((sod % 3600_i64) / 60_i64).trunc.[u16]();
+    let sec_half = ((sod % 60_i64) / 2_i64).trunc.[u16]();
+
+    let z = days +% 719468_i64;
+    let era = z / 146097_i64;
+    let doe = z -% (era *% 146097_i64);
+    let yoe = (doe -% (doe / 1460_i64) +% (doe / 36524_i64) -% (doe / 146096_i64)) / 365_i64;
+    let mut_y = yoe +% (era *% 400_i64);
+    let doy = doe -% ((365_i64 *% yoe) +% (yoe / 4_i64) -% (yoe / 100_i64));
+    let mp = ((5_i64 *% doy) +% 2_i64) / 153_i64;
+    let day = (doy -% (((153_i64 *% mp) +% 2_i64) / 5_i64) +% 1_i64).trunc.[u16]();
+    let month = (if mp < 10_i64 { mp +% 3_i64 } else { mp -% 9_i64 }).trunc.[u16]();
+    let year = if month <= 2_u16 { mut_y +% 1_i64 } else { mut_y };
+    let dos_yr = if year < 1980_i64 {
+        0_u16
+    } else if year > 2107_i64 {
+        127_u16
+    } else {
+        (year - 1980_i64).trunc.[u16]()
+    };
+
+    let t = ((hour & 0x1F_u16) <<% 11_u16) | ((min & 0x3F_u16) <<% 5_u16) | (sec_half & 0x1F_u16);
+    let d = ((dos_yr & 0x7F_u16) <<% 9_u16) | ((month & 0x0F_u16) <<% 5_u16) | (day & 0x1F_u16);
+    return DosStamp.{ time: t, date: d };
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 Check & CP437 Fallback Conversion
+// ---------------------------------------------------------------------------
+
+fn is_valid_utf8(s: *[u8]) -> bool @noalloc {
+    var i: usize = 0_usize;
+    while i < s.len {
+        let b0 = s[i];
+        if b0 < 0x80_u8 {
+            i = i +% 1_usize;
+        } else if b0 >= 0xC2_u8 && b0 <= 0xDF_u8 {
+            if i +% 1_usize >= s.len || (s[i +% 1_usize] & 0xC0_u8) != 0x80_u8 {
+                return false;
+            }
+            i = i +% 2_usize;
+        } else if b0 >= 0xE0_u8 && b0 <= 0xEF_u8 {
+            if i +% 2_usize >= s.len {
+                return false;
+            }
+            let b1 = s[i +% 1_usize];
+            let b2 = s[i +% 2_usize];
+            if (b1 & 0xC0_u8) != 0x80_u8 || (b2 & 0xC0_u8) != 0x80_u8 {
+                return false;
+            }
+            if b0 == 0xE0_u8 && b1 < 0xA0_u8 { return false; }
+            if b0 == 0xED_u8 && b1 >= 0xA0_u8 { return false; }
+            i = i +% 3_usize;
+        } else if b0 >= 0xF0_u8 && b0 <= 0xF4_u8 {
+            if i +% 3_usize >= s.len {
+                return false;
+            }
+            let b1 = s[i +% 1_usize];
+            let b2 = s[i +% 2_usize];
+            let b3 = s[i +% 3_usize];
+            if (b1 & 0xC0_u8) != 0x80_u8 || (b2 & 0xC0_u8) != 0x80_u8 || (b3 & 0xC0_u8) != 0x80_u8 {
+                return false;
+            }
+            if b0 == 0xF0_u8 && b1 < 0x90_u8 { return false; }
+            if b0 == 0xF4_u8 && b1 > 0x8F_u8 { return false; }
+            i = i +% 4_usize;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn decode_cp437_to_utf8(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    out.clear();
+    var i: usize = 0_usize;
+    while i < src.len {
+        let b = src[i];
+        if b < 0x80_u8 {
+            out.push(alloc, b) catch { return .OutOfMemory; };
+        } else {
+            let cp = CP437_HIGH[(b - 0x80_u8).widen.[usize]()];
+            if cp < 0x0800_u16 {
+                out.push(alloc, (0xC0_u16 | (cp >> 6_u16)).trunc.[u8]()) catch { return .OutOfMemory; };
+                out.push(alloc, (0x80_u16 | (cp & 0x3F_u16)).trunc.[u8]()) catch { return .OutOfMemory; };
+            } else {
+                out.push(alloc, (0xE0_u16 | (cp >> 12_u16)).trunc.[u8]()) catch { return .OutOfMemory; };
+                out.push(alloc, (0x80_u16 | ((cp >> 6_u16) & 0x3F_u16)).trunc.[u8]()) catch { return .OutOfMemory; };
+                out.push(alloc, (0x80_u16 | (cp & 0x3F_u16)).trunc.[u8]()) catch { return .OutOfMemory; };
+            }
+        }
+        i = i +% 1_usize;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// O(1) EOCD & ZIP64 Central Directory Parser
+// ---------------------------------------------------------------------------
+
+struct CdLocation {
+    cd_offset: u64;
+    cd_size: u64;
+    total_entries: u64;
+    cd_upper_bound: u64;
+}
+
+struct ZipSpan {
+    start: u64;
+    end: u64;
+}
+
+@inline
+fn span_less(a: ZipSpan, b: ZipSpan) -> bool @noalloc {
+    if a.start != b.start {
+        return a.start < b.start;
+    }
+    return a.end < b.end;
+}
+
+fn sift_down_spans(s: *mut [ZipSpan], root_in: usize, heap_len: usize) @noalloc {
+    let lim = if heap_len <= s.len { heap_len } else { s.len };
+    var root = root_in;
+    while root < lim {
+        let left = (root *% 2_usize) +% 1_usize;
+        if left >= lim || left >= s.len {
+            break;
+        }
+        var largest = root;
+        if root < s.len && span_less(s[root], s[left]) {
+            largest = left;
+        }
+        let right = left +% 1_usize;
+        if right < lim && right < s.len && largest < s.len && span_less(s[largest], s[right]) {
+            largest = right;
+        }
+        if largest == root {
+            break;
+        }
+        if root < s.len && largest < s.len {
+            let tmp = s[root];
+            s[root] = s[largest];
+            s[largest] = tmp;
+        }
+        root = largest;
+    }
+}
+
+fn sort_zip_spans(s: *mut [ZipSpan]) @noalloc {
+    if s.len < 2_usize {
+        return;
+    }
+    var start = s.len / 2_usize;
+    while start > 0_usize {
+        start = start - 1_usize;
+        sift_down_spans(s, start, s.len);
+    }
+    var end = s.len - 1_usize;
+    while end > 0_usize {
+        let tmp = s[0_usize];
+        s[0_usize] = s[end];
+        s[end] = tmp;
+        sift_down_spans(s, 0_usize, end);
+        end = end - 1_usize;
+    }
+}
+
+fn locate_central_directory(bytes: *[u8]) -> CdLocation ! sec.ArchiveError @noalloc {
+    if bytes.len < 22_usize {
+        return .Truncated;
+    }
+    let max_back = if bytes.len - 22_usize > 65535_usize { 65535_usize } else { bytes.len - 22_usize };
+    let min_pos = (bytes.len - 22_usize) - max_back;
+
+    var found = false;
+    var eocd_pos: usize = 0_usize;
+    var p = bytes.len - 22_usize;
+    while true {
+        if read_le32(bytes, p) == SIG_EOCD {
+            let comment_len = read_le16(bytes, p +% 20_usize).widen.[usize]();
+            if p +% 22_usize +% comment_len == bytes.len {
+                eocd_pos = p;
+                found = true;
+                break;
+            }
+        }
+        if p <= min_pos {
+            break;
+        }
+        p = p - 1_usize;
+    }
+    if !found {
+        return .CorruptHeader;
+    }
+
+    let disk_num = read_le16(bytes, eocd_pos +% 4_usize);
+    let cd_disk = read_le16(bytes, eocd_pos +% 6_usize);
+    let entries16 = read_le16(bytes, eocd_pos +% 10_usize);
+    let cd_size32 = read_le32(bytes, eocd_pos +% 12_usize);
+    let cd_off32 = read_le32(bytes, eocd_pos +% 16_usize);
+
+    var total_entries = entries16.widen.[u64]();
+    var cd_size = cd_size32.widen.[u64]();
+    var cd_offset = cd_off32.widen.[u64]();
+    var cd_upper = eocd_pos.widen.[u64]();
+    var used_zip64 = false;
+
+    // Check for ZIP64 EOCD Locator immediately preceding EOCD
+    if eocd_pos >= 20_usize && read_le32(bytes, eocd_pos - 20_usize) == SIG_ZIP64_LOC {
+        let loc_pos = eocd_pos - 20_usize;
+        let z64_disk = read_le32(bytes, loc_pos +% 4_usize);
+        let z64_off = read_le64(bytes, loc_pos +% 8_usize);
+        let total_disks = read_le32(bytes, loc_pos +% 16_usize);
+        if z64_disk != 0_u32 || (total_disks != 0_u32 && total_disks != 1_u32) {
+            return .UnsupportedFormat;
+        }
+        let z64_end = sec.checked_add_u64(z64_off, 56_u64) orelse { return .CorruptHeader; };
+        if z64_end > loc_pos.widen.[u64]() {
+            return .CorruptHeader;
+        }
+        let z64_u = z64_off.trunc.[usize]();
+        if read_le32(bytes, z64_u) != SIG_ZIP64_EOCD {
+            return .CorruptHeader;
+        }
+        let rec_sz = read_le64(bytes, z64_u +% 4_usize);
+        if rec_sz < 44_u64 {
+            return .CorruptHeader;
+        }
+        let z_disk = read_le32(bytes, z64_u +% 16_usize);
+        let z_cd_disk = read_le32(bytes, z64_u +% 20_usize);
+        if z_disk != 0_u32 || z_cd_disk != 0_u32 {
+            return .UnsupportedFormat;
+        }
+        total_entries = read_le64(bytes, z64_u +% 32_usize);
+        cd_size = read_le64(bytes, z64_u +% 40_usize);
+        cd_offset = read_le64(bytes, z64_u +% 48_usize);
+        cd_upper = z64_off;
+        used_zip64 = true;
+    } else {
+        if disk_num != 0_u16 || cd_disk != 0_u16 {
+            return .UnsupportedFormat;
+        }
+        if entries16 == 0xFFFF_u16 || cd_size32 == 0xFFFFFFFF_u32 || cd_off32 == 0xFFFFFFFF_u32 {
+            return .CorruptHeader;
+        }
+    }
+
+    let cd_end = sec.checked_add_u64(cd_offset, cd_size) orelse { return .CorruptHeader; };
+    if cd_end > cd_upper || cd_end > bytes.len.widen.[u64]() {
+        return .CorruptHeader;
+    }
+    _ = used_zip64;
+
+    return CdLocation.{
+        cd_offset: cd_offset,
+        cd_size: cd_size,
+        total_entries: total_entries,
+        cd_upper_bound: cd_upper,
+    };
+}
+
+/// Parses ZIP / ZIP64 Central Directory in O(1) from EOF, validating every member path
+/// and enforcing `limits`.
+pub fn parse_zip_buffer(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    limits: sec.ArchiveLimits,
+) -> ZipIndex ! sec.ArchiveError {
+    let loc = try locate_central_directory(bytes);
+    if loc.total_entries > limits.max_entries.widen.[u64]() {
+        return .EntryLimitExceeded;
+    }
+
+    let init_entries = if loc.total_entries > 4096_u64 {
+        4096_usize
+    } else if loc.total_entries < 8_u64 {
+        8_usize
+    } else {
+        loc.total_entries.trunc.[usize]()
+    };
+    var entries = col.DynBuf.[sec.ArchiveEntry].init(alloc, init_entries) catch { return .OutOfMemory; };
+    errdefer entries.destroy(alloc);
+    var path_arena = col.DynBuf.[u8].init(alloc, 512_usize) catch { return .OutOfMemory; };
+    errdefer path_arena.destroy(alloc);
+
+    var cp_scratch = col.DynBuf.[u8].init(alloc, 128_usize) catch { return .OutOfMemory; };
+    defer cp_scratch.destroy(alloc);
+    var norm_scratch = col.DynBuf.[u8].init(alloc, 128_usize) catch { return .OutOfMemory; };
+    defer norm_scratch.destroy(alloc);
+    var spans = col.DynBuf.[ZipSpan].init(alloc, init_entries) catch { return .OutOfMemory; };
+    defer spans.destroy(alloc);
+
+    var total_uncompressed: u64 = 0_u64;
+    var skipped_special: u32 = 0_u32;
+    var encrypted_count: u32 = 0_u32;
+    var has_unsupported = false;
+
+    let cd_end = (loc.cd_offset +% loc.cd_size).trunc.[usize]();
+    var pos = loc.cd_offset.trunc.[usize]();
+    var idx_i: u64 = 0_u64;
+
+    while idx_i < loc.total_entries {
+        if pos > cd_end || cd_end - pos < 46_usize {
+            return .Truncated;
+        }
+        if read_le32(bytes, pos) != SIG_CDFH {
+            return .CorruptHeader;
+        }
+
+        let ver_made_by = read_le16(bytes, pos +% 4_usize);
+        let host_os = (ver_made_by >> 8_u16).trunc.[u8]();
+        let gpbf = read_le16(bytes, pos +% 8_usize);
+        let method = read_le16(bytes, pos +% 10_usize);
+        let dos_time = read_le16(bytes, pos +% 12_usize);
+        let dos_date = read_le16(bytes, pos +% 14_usize);
+        let crc = read_le32(bytes, pos +% 16_usize);
+        let comp32 = read_le32(bytes, pos +% 20_usize);
+        let uncomp32 = read_le32(bytes, pos +% 24_usize);
+        let name_len = read_le16(bytes, pos +% 28_usize).widen.[usize]();
+        let extra_len = read_le16(bytes, pos +% 30_usize).widen.[usize]();
+        let comment_len = read_le16(bytes, pos +% 32_usize).widen.[usize]();
+        let ext_attr = read_le32(bytes, pos +% 38_usize);
+        let lh_off32 = read_le32(bytes, pos +% 42_usize);
+
+        let name_start = pos +% 46_usize;
+        if name_start > cd_end || name_len > cd_end - name_start {
+            return .Truncated;
+        }
+        let extra_start = name_start +% name_len;
+        if extra_start > cd_end || extra_len > cd_end - extra_start {
+            return .Truncated;
+        }
+        let comment_start = extra_start +% extra_len;
+        if comment_start > cd_end || comment_len > cd_end - comment_start {
+            return .Truncated;
+        }
+        let next_pos = comment_start +% comment_len;
+
+        var comp_size = comp32.widen.[u64]();
+        var uncomp_size = uncomp32.widen.[u64]();
+        var lh_off = lh_off32.widen.[u64]();
+        var mtime_unix = dos_to_unix(dos_time, dos_date);
+
+        // Parse Extra Fields (ZIP64 0x0001 & Extended Timestamp 0x5455)
+        let extra_end = extra_start +% extra_len;
+        var ep = extra_start;
+        while ep <= extra_end && extra_end - ep >= 4_usize {
+            let eid = read_le16(bytes, ep);
+            let elen = read_le16(bytes, ep +% 2_usize).widen.[usize]();
+            let edata = ep +% 4_usize;
+            if edata > extra_end || elen > extra_end - edata {
+                break;
+            }
+            if eid == EXTRA_ZIP64 {
+                var zp = edata;
+                let zend = edata +% elen;
+                if uncomp32 == 0xFFFFFFFF_u32 {
+                    if zp > zend || zend - zp < 8_usize { return .CorruptHeader; }
+                    uncomp_size = read_le64(bytes, zp);
+                    zp = zp +% 8_usize;
+                }
+                if comp32 == 0xFFFFFFFF_u32 {
+                    if zp > zend || zend - zp < 8_usize { return .CorruptHeader; }
+                    comp_size = read_le64(bytes, zp);
+                    zp = zp +% 8_usize;
+                }
+                if lh_off32 == 0xFFFFFFFF_u32 {
+                    if zp > zend || zend - zp < 8_usize { return .CorruptHeader; }
+                    lh_off = read_le64(bytes, zp);
+                    zp = zp +% 8_usize;
+                }
+            } else if eid == EXTRA_EXT_TIME && elen >= 5_usize && edata < bytes.len {
+                let tflags = bytes[edata];
+                if (tflags & 0x01_u8) != 0_u8 {
+                    let ts32 = read_le32(bytes, edata +% 1_usize);
+                    mtime_unix = ts32.bitcast.[i32]().widen.[i64]();
+                }
+            }
+            ep = edata +% elen;
+        }
+
+        if lh_off >= loc.cd_offset {
+            return .CorruptHeader;
+        }
+
+        let raw_name = bytes.sub(name_start, name_start +% name_len) catch { return .Truncated; };
+        let trailing_slash = raw_name.len > 0_usize && raw_name[raw_name.len - 1_usize] == 0x2F_u8;
+
+        // Classify entry kind from Unix st_mode (if host_os == 3 Unix or 19 macOS) or DOS attrs
+        var unix_full_mode: u32 = 0_u32;
+        var kind: sec.EntryKind = .File;
+        if host_os == 3_u8 || host_os == 19_u8 {
+            unix_full_mode = ext_attr >> 16_u32;
+            kind = sec.classify_unix_mode(unix_full_mode, trailing_slash);
+        } else if trailing_slash || (ext_attr & 0x10_u32) != 0_u32 {
+            kind = .Dir;
+        }
+
+        if kind == .Special {
+            skipped_special = skipped_special +% 1_u32;
+            pos = next_pos;
+            idx_i = idx_i +% 1_u64;
+            continue;
+        }
+
+        // Convert CP437 -> UTF-8 only when GPBF UTF-8 bit is clear and bytes aren't valid UTF-8
+        var name_for_validate = raw_name;
+        if (gpbf & GPBF_UTF8) == 0_u16 && !is_valid_utf8(raw_name) {
+            try decode_cp437_to_utf8(alloc, raw_name, &mut cp_scratch);
+            name_for_validate = cp_scratch.as_slice();
+        }
+
+        _ = try sec.validate_member_path_with_limits(
+            alloc,
+            name_for_validate,
+            limits.max_path_bytes,
+            limits.max_path_depth,
+            &mut norm_scratch,
+        );
+
+        // Validate LFH bounds & record [lh_off, payload_end) span for overlap detection
+        let lfh_end = sec.checked_add_u64(lh_off, 30_u64) orelse { return .CorruptHeader; };
+        if lfh_end > loc.cd_offset {
+            return .CorruptHeader;
+        }
+        let lfh_u = lh_off.trunc.[usize]();
+        if read_le32(bytes, lfh_u) != SIG_LFH {
+            return .CorruptHeader;
+        }
+        let lfh_name_len = read_le16(bytes, lfh_u +% 26_usize).widen.[u64]();
+        let lfh_extra_len = read_le16(bytes, lfh_u +% 28_usize).widen.[u64]();
+        let lfh_p1 = sec.checked_add_u64(lfh_end, lfh_name_len) orelse { return .CorruptHeader; };
+        let lfh_pay_off = sec.checked_add_u64(lfh_p1, lfh_extra_len) orelse { return .CorruptHeader; };
+        let lfh_pay_end = sec.checked_add_u64(lfh_pay_off, comp_size) orelse { return .CorruptHeader; };
+        if lfh_pay_end > loc.cd_offset {
+            return .CorruptHeader;
+        }
+        spans.push(alloc, ZipSpan.{ start: lh_off, end: lfh_pay_end }) catch { return .OutOfMemory; };
+
+        let is_dir = kind == .Dir;
+        let is_encrypted = ((gpbf & GPBF_ENCRYPTED) != 0_u16) || (method == METHOD_AES);
+        if is_encrypted {
+            encrypted_count = encrypted_count +% 1_u32;
+        }
+        if method != METHOD_STORE && method != METHOD_DEFLATE {
+            has_unsupported = true;
+        }
+
+        total_uncompressed = try sec.checked_add_u64_limit(
+            total_uncompressed,
+            uncomp_size,
+            limits.max_total_uncompressed,
+        );
+
+        let norm = norm_scratch.as_slice();
+        if norm.len > 65535_usize {
+            return .InvalidMemberPath;
+        }
+        let p_off = path_arena.len();
+        if p_off.widen.[u64]() > 0xFFFFFFFF_u64 {
+            return .SizeLimitExceeded;
+        }
+        path_arena.push_slice(alloc, norm) catch { return .OutOfMemory; };
+
+        let entry = sec.ArchiveEntry.{
+            path_off: p_off.trunc.[u32](),
+            path_len: norm.len.trunc.[u16](),
+            kind: kind,
+            encrypted: is_encrypted,
+            method: method,
+            compressed_size: comp_size,
+            uncompressed_size: uncomp_size,
+            mtime_unix: mtime_unix,
+            unix_mode: sec.sanitize_unix_mode(unix_full_mode, is_dir),
+            crc32: crc,
+            data_offset: lh_off,
+        };
+        entries.push(alloc, entry) catch { return .OutOfMemory; };
+
+        pos = next_pos;
+        idx_i = idx_i +% 1_u64;
+    }
+
+    // Reject Fifield-style overlapping LFH/payload spans in O(n log n) worst-case time
+    let sp = spans.as_mut_slice();
+    sort_zip_spans(sp);
+    var si: usize = 1_usize;
+    while si < sp.len {
+        if sp[si - 1_usize].end > sp[si - 1_usize].start && sp[si].start < sp[si - 1_usize].end {
+            return .CompressionBombAborted;
+        }
+        si = si +% 1_usize;
+    }
+
+    // Validate aggregate archive compression ratio against caller limits
+    let agg_mon = sec.RatioMonitor.{
+        compressed_in: bytes.len.widen.[u64](),
+        uncompressed_out: total_uncompressed,
+        user_confirmed_ratio: limits.user_confirmed_ratio,
+    };
+    let agg_rc = agg_mon.check_with_limits(&limits);
+    if agg_rc == 2_u8 {
+        return .CompressionBombAborted;
+    }
+    if agg_rc == 1_u8 {
+        return .CompressionBombWarn;
+    }
+
+    return ZipIndex.{
+        entries: entries,
+        path_arena: path_arena,
+        total_uncompressed: total_uncompressed,
+        skipped_special: skipped_special,
+        encrypted_count: encrypted_count,
+        has_unsupported_method: has_unsupported,
+    };
+}
+
+/// Extracts a single ZIP entry directly from its `ArchiveEntry` metadata in O(1),
+/// verifying LFH, CRC32, exact uncompressed size, and `RatioMonitor`.
+pub fn extract_zip_entry_meta(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    e: sec.ArchiveEntry,
+    limits: sec.ArchiveLimits,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    if e.kind == .Special {
+        return .SymlinkEscapeDetected;
+    }
+    if e.kind == .Dir {
+        return;
+    }
+    if e.encrypted {
+        return .PasswordRequired;
+    }
+    if e.method != METHOD_STORE && e.method != METHOD_DEFLATE {
+        return .UnsupportedFormat;
+    }
+    if e.uncompressed_size > limits.max_total_uncompressed {
+        return .SizeLimitExceeded;
+    }
+
+    // Validate Local File Header
+    let lfh_end = sec.checked_add_u64(e.data_offset, 30_u64) orelse { return .CorruptHeader; };
+    if lfh_end > bytes.len.widen.[u64]() {
+        return .Truncated;
+    }
+    let lfh_u = e.data_offset.trunc.[usize]();
+    if read_le32(bytes, lfh_u) != SIG_LFH {
+        return .CorruptHeader;
+    }
+    let lfh_gpbf = read_le16(bytes, lfh_u +% 6_usize);
+    if (lfh_gpbf & GPBF_ENCRYPTED) != 0_u16 {
+        return .PasswordRequired;
+    }
+    let lfh_name_len = read_le16(bytes, lfh_u +% 26_usize).widen.[u64]();
+    let lfh_extra_len = read_le16(bytes, lfh_u +% 28_usize).widen.[u64]();
+
+    let p1 = sec.checked_add_u64(lfh_end, lfh_name_len) orelse { return .CorruptHeader; };
+    let payload_off = sec.checked_add_u64(p1, lfh_extra_len) orelse { return .CorruptHeader; };
+    let payload_end = sec.checked_add_u64(payload_off, e.compressed_size) orelse { return .Truncated; };
+    if payload_end > bytes.len.widen.[u64]() {
+        return .Truncated;
+    }
+
+    let payload = bytes.sub(payload_off.trunc.[usize](), payload_end.trunc.[usize]()) catch {
+        return .Truncated;
+    };
+    let out_start = out.len();
+
+    if e.method == METHOD_STORE {
+        if e.compressed_size != e.uncompressed_size {
+            return .CorruptData;
+        }
+        out.push_slice(alloc, payload) catch { return .OutOfMemory; };
+    } else {
+        var entry_limits = limits.clone();
+        if e.uncompressed_size < entry_limits.max_total_uncompressed {
+            entry_limits.max_total_uncompressed = e.uncompressed_size;
+        }
+        let res = try inf.inflate_into(alloc, payload, 0_usize, &entry_limits, out);
+        if res.bytes_written.widen.[u64]() != e.uncompressed_size {
+            return .CorruptData;
+        }
+    }
+
+    let out_slice = out.as_slice();
+    let extracted = out_slice.sub(out_start, out_slice.len) catch { return .CorruptData; };
+    if extracted.len.widen.[u64]() != e.uncompressed_size {
+        return .CorruptData;
+    }
+    if hash.crc32_ieee(extracted) != e.crc32 {
+        return .ChecksumMismatch;
+    }
+    return;
+}
+
+/// Extracts a single ZIP entry (`Store` 0 or `Deflate` 8) into `out`,
+/// verifying CRC32, exact uncompressed size, and `RatioMonitor`.
+pub fn extract_zip_entry(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    idx: *ZipIndex,
+    entry_idx: usize,
+    limits: sec.ArchiveLimits,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    let es = idx.entries.as_slice();
+    if entry_idx >= es.len {
+        return .EntryNotFound;
+    }
+    return try extract_zip_entry_meta(alloc, bytes, es[entry_idx], limits, out);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming ZIP / ZIP64 Builder (`ZipBuilder`)
+// ---------------------------------------------------------------------------
+
+struct ZipBuildRec {
+    name_off: u32;
+    name_len: u16;
+    method: u16;
+    dos_time: u16;
+    dos_date: u16;
+    crc32: u32;
+    comp_size: u64;
+    uncomp_size: u64;
+    lh_offset: u64;
+    ext_attr: u32;
+    mtime_unix: i64;
+    is_zip64: bool;
+}
+
+pub linear struct ZipBuilder {
+    data_buf: col.DynBuf[u8];
+    recs: col.DynBuf[ZipBuildRec];
+    names_buf: col.DynBuf[u8];
+    pub force_zip64: bool;
+}
+
+impl ZipBuilder {
+    pub fn init(alloc: *mut AllocCap) -> ZipBuilder ! sec.ArchiveError {
+        let db = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return .OutOfMemory; };
+        errdefer db.destroy(alloc);
+        let rs = col.DynBuf.[ZipBuildRec].init(alloc, 16_usize) catch { return .OutOfMemory; };
+        errdefer rs.destroy(alloc);
+        let nb = col.DynBuf.[u8].init(alloc, 256_usize) catch { return .OutOfMemory; };
+        return ZipBuilder.{
+            data_buf: db,
+            recs: rs,
+            names_buf: nb,
+            force_zip64: false,
+        };
+    }
+
+    fn emit_entry_raw(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        zip_name: *[u8],
+        payload: *[u8],
+        uncomp_size: u64,
+        crc: u32,
+        method: u16,
+        ext_attr: u32,
+        mtime: i64,
+    ) -> !sec.ArchiveError {
+        if zip_name.len > 65535_usize {
+            return .InvalidMemberPath;
+        }
+        let lh_off = self.data_buf.len().widen.[u64]();
+        let comp_size = payload.len.widen.[u64]();
+        let need_z64_sizes = self.force_zip64
+            || comp_size >= 0xFFFFFFFF_u64
+            || uncomp_size >= 0xFFFFFFFF_u64;
+        let need_z64_rec = need_z64_sizes || lh_off >= 0xFFFFFFFF_u64;
+        let ver_needed: u16 = if need_z64_rec { 45_u16 } else { 20_u16 };
+        let stamp = unix_to_dos(mtime);
+
+        // LFH extra fields: optional ZIP64 (20 B) + Extended Timestamp 0x5455 (9 B)
+        let lfh_extra_len: u16 = (if need_z64_sizes { 20_u16 } else { 0_u16 }) +% 9_u16;
+
+        try push_le32(alloc, &mut self.data_buf, SIG_LFH);
+        try push_le16(alloc, &mut self.data_buf, ver_needed);
+        try push_le16(alloc, &mut self.data_buf, GPBF_UTF8);
+        try push_le16(alloc, &mut self.data_buf, method);
+        try push_le16(alloc, &mut self.data_buf, stamp.time);
+        try push_le16(alloc, &mut self.data_buf, stamp.date);
+        try push_le32(alloc, &mut self.data_buf, crc);
+        try push_le32(alloc, &mut self.data_buf, if need_z64_sizes { 0xFFFFFFFF_u32 } else { comp_size.trunc.[u32]() });
+        try push_le32(alloc, &mut self.data_buf, if need_z64_sizes { 0xFFFFFFFF_u32 } else { uncomp_size.trunc.[u32]() });
+        try push_le16(alloc, &mut self.data_buf, zip_name.len.trunc.[u16]());
+        try push_le16(alloc, &mut self.data_buf, lfh_extra_len);
+
+        self.data_buf.push_slice(alloc, zip_name) catch { return .OutOfMemory; };
+
+        if need_z64_sizes {
+            try push_le16(alloc, &mut self.data_buf, EXTRA_ZIP64);
+            try push_le16(alloc, &mut self.data_buf, 16_u16);
+            try push_le64(alloc, &mut self.data_buf, uncomp_size);
+            try push_le64(alloc, &mut self.data_buf, comp_size);
+        }
+        // Extended Timestamp 0x5455 (flags=1, mtime u32 LE)
+        try push_le16(alloc, &mut self.data_buf, EXTRA_EXT_TIME);
+        try push_le16(alloc, &mut self.data_buf, 5_u16);
+        self.data_buf.push(alloc, 0x01_u8) catch { return .OutOfMemory; };
+        try push_le32(alloc, &mut self.data_buf, mtime.bitcast.[u64]().trunc.[u32]());
+
+        self.data_buf.push_slice(alloc, payload) catch { return .OutOfMemory; };
+
+        let n_off = self.names_buf.len();
+        if n_off.widen.[u64]() > 0xFFFFFFFF_u64 {
+            return .SizeLimitExceeded;
+        }
+        self.names_buf.push_slice(alloc, zip_name) catch { return .OutOfMemory; };
+
+        let rec = ZipBuildRec.{
+            name_off: n_off.trunc.[u32](),
+            name_len: zip_name.len.trunc.[u16](),
+            method: method,
+            dos_time: stamp.time,
+            dos_date: stamp.date,
+            crc32: crc,
+            comp_size: comp_size,
+            uncomp_size: uncomp_size,
+            lh_offset: lh_off,
+            ext_attr: ext_attr,
+            mtime_unix: mtime,
+            is_zip64: need_z64_rec,
+        };
+        self.recs.push(alloc, rec) catch { return .OutOfMemory; };
+        return;
+    }
+
+    pub fn add_dir(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        name: *[u8],
+        mode: u32,
+        mtime: i64,
+    ) -> !sec.ArchiveError {
+        var norm = col.DynBuf.[u8].init(alloc, 64_usize) catch { return .OutOfMemory; };
+        defer norm.destroy(alloc);
+        _ = try sec.validate_member_path(alloc, name, &mut norm);
+        norm.push(alloc, 0x2F_u8) catch { return .OutOfMemory; };
+
+        let perms = sec.sanitize_unix_mode(mode, true);
+        let ext_attr = ((0x4000_u32 | perms) <<% 16_u32) | 0x10_u32;
+        return try self.emit_entry_raw(
+            alloc,
+            norm.as_slice(),
+            "".as_bytes(),
+            0_u64,
+            0_u32,
+            METHOD_STORE,
+            ext_attr,
+            mtime,
+        );
+    }
+
+    pub fn add_file(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        name: *[u8],
+        data: *[u8],
+        mode: u32,
+        mtime: i64,
+        level: u8,
+    ) -> !sec.ArchiveError {
+        var norm = col.DynBuf.[u8].init(alloc, 64_usize) catch { return .OutOfMemory; };
+        defer norm.destroy(alloc);
+        _ = try sec.validate_member_path(alloc, name, &mut norm);
+
+        let perms = sec.sanitize_unix_mode(mode, false);
+        let ext_attr = (0x8000_u32 | perms) <<% 16_u32;
+        let crc = hash.crc32_ieee(data);
+        let uncomp_u64 = data.len.widen.[u64]();
+
+        if level > 0_u8 && data.len > 0_usize {
+            let comp = try def.deflate_compress_buf(alloc, data, level);
+            errdefer comp.destroy(alloc);
+            if comp.len() < data.len {
+                try self.emit_entry_raw(
+                    alloc,
+                    norm.as_slice(),
+                    comp.as_slice(),
+                    uncomp_u64,
+                    crc,
+                    METHOD_DEFLATE,
+                    ext_attr,
+                    mtime,
+                );
+                comp.destroy(alloc);
+                return;
+            }
+            comp.destroy(alloc);
+        }
+
+        return try self.emit_entry_raw(
+            alloc,
+            norm.as_slice(),
+            data,
+            uncomp_u64,
+            crc,
+            METHOD_STORE,
+            ext_attr,
+            mtime,
+        );
+    }
+
+    /// Finalizes the ZIP / ZIP64 archive (Central Directory + optional ZIP64 EOCD/Locator + EOCD)
+    /// into `out`.
+    pub fn finish(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        out: *mut col.DynBuf[u8],
+    ) -> !sec.ArchiveError {
+        let out_base = out.len();
+        out.push_slice(alloc, self.data_buf.as_slice()) catch { return .OutOfMemory; };
+
+        let cd_start = out.len();
+        let cd_offset = if cd_start >= out_base { (cd_start - out_base).widen.[u64]() } else { 0_u64 };
+        let recs_s = self.recs.as_slice();
+        let names_s = self.names_buf.as_slice();
+
+        var i: usize = 0_usize;
+        while i < recs_s.len {
+            let r = recs_s[i];
+            let need_u = self.force_zip64 || r.uncomp_size >= 0xFFFFFFFF_u64;
+            let need_c = self.force_zip64 || r.comp_size >= 0xFFFFFFFF_u64;
+            let need_o = self.force_zip64 || r.lh_offset >= 0xFFFFFFFF_u64;
+            let z64_fields: u16 = (if need_u { 8_u16 } else { 0_u16 })
+                +% (if need_c { 8_u16 } else { 0_u16 })
+                +% (if need_o { 8_u16 } else { 0_u16 });
+            let z64_extra: u16 = if z64_fields > 0_u16 { 4_u16 +% z64_fields } else { 0_u16 };
+            let cd_extra_len: u16 = z64_extra +% 9_u16;
+
+            let ver_needed: u16 = if r.is_zip64 || z64_fields > 0_u16 { 45_u16 } else { 20_u16 };
+            let ver_made_by: u16 = (3_u16 <<% 8_u16) | ver_needed; // 3 = Unix
+
+            try push_le32(alloc, out, SIG_CDFH);
+            try push_le16(alloc, out, ver_made_by);
+            try push_le16(alloc, out, ver_needed);
+            try push_le16(alloc, out, GPBF_UTF8);
+            try push_le16(alloc, out, r.method);
+            try push_le16(alloc, out, r.dos_time);
+            try push_le16(alloc, out, r.dos_date);
+            try push_le32(alloc, out, r.crc32);
+            try push_le32(alloc, out, if need_c { 0xFFFFFFFF_u32 } else { r.comp_size.trunc.[u32]() });
+            try push_le32(alloc, out, if need_u { 0xFFFFFFFF_u32 } else { r.uncomp_size.trunc.[u32]() });
+            try push_le16(alloc, out, r.name_len);
+            try push_le16(alloc, out, cd_extra_len);
+            try push_le16(alloc, out, 0_u16); // comment len
+            try push_le16(alloc, out, 0_u16); // disk start
+            try push_le16(alloc, out, 0_u16); // internal attrs
+            try push_le32(alloc, out, r.ext_attr);
+            try push_le32(alloc, out, if need_o { 0xFFFFFFFF_u32 } else { r.lh_offset.trunc.[u32]() });
+
+            let noff = r.name_off.widen.[usize]();
+            let nlen = r.name_len.widen.[usize]();
+            let nslice = names_s.sub(noff, noff +% nlen) catch { return .CorruptData; };
+            out.push_slice(alloc, nslice) catch { return .OutOfMemory; };
+
+            if z64_fields > 0_u16 {
+                try push_le16(alloc, out, EXTRA_ZIP64);
+                try push_le16(alloc, out, z64_fields);
+                if need_u { try push_le64(alloc, out, r.uncomp_size); }
+                if need_c { try push_le64(alloc, out, r.comp_size); }
+                if need_o { try push_le64(alloc, out, r.lh_offset); }
+            }
+            try push_le16(alloc, out, EXTRA_EXT_TIME);
+            try push_le16(alloc, out, 5_u16);
+            out.push(alloc, 0x01_u8) catch { return .OutOfMemory; };
+            try push_le32(alloc, out, r.mtime_unix.bitcast.[u64]().trunc.[u32]());
+
+            i = i +% 1_usize;
+        }
+
+        let cur_out_len = out.len();
+        let cd_size = if cur_out_len >= cd_start { (cur_out_len - cd_start).widen.[u64]() } else { 0_u64 };
+        let entry_cnt = recs_s.len.widen.[u64]();
+        let need_z64_eocd = self.force_zip64
+            || entry_cnt >= 0xFFFF_u64
+            || cd_size >= 0xFFFFFFFF_u64
+            || cd_offset >= 0xFFFFFFFF_u64;
+
+        if need_z64_eocd {
+            let z64_eocd_off = if cur_out_len >= out_base { (cur_out_len - out_base).widen.[u64]() } else { 0_u64 };
+            // ZIP64 EOCD Record (56 bytes)
+            try push_le32(alloc, out, SIG_ZIP64_EOCD);
+            try push_le64(alloc, out, 44_u64);
+            try push_le16(alloc, out, (3_u16 <<% 8_u16) | 45_u16);
+            try push_le16(alloc, out, 45_u16);
+            try push_le32(alloc, out, 0_u32);
+            try push_le32(alloc, out, 0_u32);
+            try push_le64(alloc, out, entry_cnt);
+            try push_le64(alloc, out, entry_cnt);
+            try push_le64(alloc, out, cd_size);
+            try push_le64(alloc, out, cd_offset);
+
+            // ZIP64 EOCD Locator (20 bytes)
+            try push_le32(alloc, out, SIG_ZIP64_LOC);
+            try push_le32(alloc, out, 0_u32);
+            try push_le64(alloc, out, z64_eocd_off);
+            try push_le32(alloc, out, 1_u32);
+        }
+
+        // Standard EOCD (22 bytes)
+        let eocd_cnt: u16 = if need_z64_eocd || entry_cnt >= 0xFFFF_u64 {
+            0xFFFF_u16
+        } else {
+            entry_cnt.trunc.[u16]()
+        };
+        let eocd_cd_sz: u32 = if need_z64_eocd || cd_size >= 0xFFFFFFFF_u64 {
+            0xFFFFFFFF_u32
+        } else {
+            cd_size.trunc.[u32]()
+        };
+        let eocd_cd_off: u32 = if need_z64_eocd || cd_offset >= 0xFFFFFFFF_u64 {
+            0xFFFFFFFF_u32
+        } else {
+            cd_offset.trunc.[u32]()
+        };
+
+        try push_le32(alloc, out, SIG_EOCD);
+        try push_le16(alloc, out, 0_u16);
+        try push_le16(alloc, out, 0_u16);
+        try push_le16(alloc, out, eocd_cnt);
+        try push_le16(alloc, out, eocd_cnt);
+        try push_le32(alloc, out, eocd_cd_sz);
+        try push_le32(alloc, out, eocd_cd_off);
+        try push_le16(alloc, out, 0_u16);
+        return;
+    }
+
+    pub fn destroy(self: ZipBuilder, alloc: *mut AllocCap) {
+        let ZipBuilder.{ data_buf, recs, names_buf, force_zip64: _ } = self;
+        data_buf.destroy(alloc);
+        recs.destroy(alloc);
+        names_buf.destroy(alloc);
+    }
+}

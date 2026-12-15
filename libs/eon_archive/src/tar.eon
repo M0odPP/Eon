@@ -1,0 +1,907 @@
+module eon_archive.tar;
+
+import core.col;
+import eon_archive.security as sec;
+
+// ============================================================================
+// Pure-Eon POSIX USTAR, GNU LongName ('L'/'K'), & PAX ('x'/'g') TAR Codec
+// Strict path sanitization, SUID/SGID/sticky stripping, special-entry skipping.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// ============================================================================
+
+const TAR_BLOCK: usize = 512_usize;
+const MAX_META_PAYLOAD: u64 = 1_048_576_u64; // 1 MiB cap on PAX / GNU metadata blocks
+const OCTAL_11_MAX: u64 = 0x1FFFFFFFF_u64;   // 0o77777777777 (8 GiB - 1)
+
+pub linear struct TarIndex {
+    pub entries: col.DynBuf[sec.ArchiveEntry];
+    pub path_arena: col.DynBuf[u8];
+    pub total_uncompressed: u64;
+    pub skipped_special_count: u32;
+}
+
+impl TarIndex {
+    pub fn len(self: *Self) -> usize @noalloc {
+        return self.entries.len();
+    }
+
+    pub view fn entry_path(self: *Self, entry_idx: usize) -> ?*[u8] @noalloc {
+        let es = self.entries.as_slice();
+        if entry_idx >= es.len {
+            return null;
+        }
+        let e = es[entry_idx];
+        let off = e.path_off.widen.[usize]();
+        let n = e.path_len.widen.[usize]();
+        let arena = self.path_arena.as_slice();
+        if off > arena.len || n > arena.len - off {
+            return null;
+        }
+        let sl = arena.sub(off, off +% n) catch {
+            return null;
+        };
+        return sl;
+    }
+
+    pub fn destroy(self: TarIndex, alloc: *mut AllocCap) {
+        let TarIndex.{
+            entries,
+            path_arena,
+            total_uncompressed: _,
+            skipped_special_count: _,
+        } = self;
+        entries.destroy(alloc);
+        path_arena.destroy(alloc);
+    }
+}
+
+@inline
+fn is_all_zero_block(blk: *[u8]) -> bool @noalloc {
+    var i: usize = 0_usize;
+    while i < blk.len {
+        if blk[i] != 0_u8 {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+@inline
+fn trim_nul_len(field: *[u8]) -> usize @noalloc {
+    var i: usize = 0_usize;
+    while i < field.len {
+        if field[i] == 0_u8 {
+            return i;
+        }
+        i = i +% 1_usize;
+    }
+    return field.len;
+}
+
+fn parse_octal_u64(field: *[u8]) -> u64 ! sec.ArchiveError @noalloc {
+    if field.len == 0_usize {
+        return 0_u64;
+    }
+    // GNU base-256 big-endian extension
+    if (field[0_usize] & 0x80_u8) != 0_u8 {
+        if (field[0_usize] & 0x40_u8) != 0_u8 {
+            return .CorruptHeader; // Negative value invalid for unsigned field
+        }
+        var acc: u64 = (field[0_usize] & 0x3F_u8).widen.[u64]();
+        var i: usize = 1_usize;
+        while i < field.len {
+            if acc > 0x00FFFFFFFFFFFFFF_u64 {
+                return .SizeLimitExceeded;
+            }
+            acc = (acc <<% 8_u64) | field[i].widen.[u64]();
+            i = i +% 1_usize;
+        }
+        return acc;
+    }
+
+    var i: usize = 0_usize;
+    while i < field.len && (field[i] == 0x20_u8 || field[i] == 0x00_u8) {
+        i = i +% 1_usize;
+    }
+    var acc: u64 = 0_u64;
+    while i < field.len {
+        let b = field[i];
+        if b == 0x00_u8 || b == 0x20_u8 {
+            break;
+        }
+        if b < 0x30_u8 || b > 0x37_u8 {
+            return .CorruptHeader;
+        }
+        if acc > 0x1FFFFFFFFFFFFFFF_u64 {
+            return .SizeLimitExceeded;
+        }
+        acc = (acc <<% 3_u64) | (b - 0x30_u8).widen.[u64]();
+        i = i +% 1_usize;
+    }
+    return acc;
+}
+
+fn parse_tar_mtime_i64(field: *[u8]) -> i64 ! sec.ArchiveError @noalloc {
+    if field.len == 0_usize {
+        return 0_i64;
+    }
+    if (field[0_usize] & 0x80_u8) != 0_u8 {
+        let neg = (field[0_usize] & 0x40_u8) != 0_u8;
+        var acc: u64 = if neg { 0xFFFFFFFFFFFFFFFF_u64 } else { 0_u64 };
+        let b0 = if neg { (field[0_usize] | 0x80_u8).widen.[u64]() } else { (field[0_usize] & 0x7F_u8).widen.[u64]() };
+        acc = (acc <<% 8_u64) | b0;
+        var i: usize = 1_usize;
+        while i < field.len {
+            acc = (acc <<% 8_u64) | field[i].widen.[u64]();
+            i = i +% 1_usize;
+        }
+        return acc.bitcast.[i64]();
+    }
+    let u = try parse_octal_u64(field);
+    return u.bitcast.[i64]();
+}
+
+fn verify_tar_checksum(hdr: *[u8]) -> bool @noalloc {
+    if hdr.len < TAR_BLOCK {
+        return false;
+    }
+    let chk_field = hdr.sub(148_usize, 156_usize) catch { return false; };
+    let stored = parse_octal_u64(chk_field) catch { return false; };
+
+    var usum: u64 = 0_u64;
+    var ssum: i64 = 0_i64;
+    var i: usize = 0_usize;
+    while i < TAR_BLOCK {
+        let b: u8 = if i >= 148_usize && i < 156_usize { 0x20_u8 } else { hdr[i] };
+        usum = usum +% b.widen.[u64]();
+        let sb: i64 = if b >= 128_u8 { b.widen.[i64]() -% 256_i64 } else { b.widen.[i64]() };
+        ssum = ssum +% sb;
+        i = i +% 1_usize;
+    }
+    if stored == usum {
+        return true;
+    }
+    return ssum >= 0_i64 && stored == ssum.bitcast.[u64]();
+}
+
+@inline
+fn is_ustar_magic(hdr: *[u8]) -> bool @noalloc {
+    if hdr.len < 263_usize {
+        return false;
+    }
+    return hdr[257_usize] == 0x75_u8
+        && hdr[258_usize] == 0x73_u8
+        && hdr[259_usize] == 0x74_u8
+        && hdr[260_usize] == 0x61_u8
+        && hdr[261_usize] == 0x72_u8
+        && hdr[262_usize] == 0x00_u8;
+}
+
+@inline
+fn slice_eq_lit(s: *[u8], lit: *str) -> bool @noalloc {
+    let b = lit.as_bytes();
+    if s.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < s.len {
+        if s[i] != b[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn parse_dec_u64(s: *[u8]) -> ?u64 @noalloc {
+    if s.len == 0_usize {
+        return null;
+    }
+    var acc: u64 = 0_u64;
+    var i: usize = 0_usize;
+    while i < s.len {
+        let b = s[i];
+        if b < 0x30_u8 || b > 0x39_u8 {
+            return null;
+        }
+        let d = (b - 0x30_u8).widen.[u64]();
+        let m = sec.checked_mul_u64(acc, 10_u64) orelse { return null; };
+        acc = sec.checked_add_u64(m, d) orelse { return null; };
+        i = i +% 1_usize;
+    }
+    return acc;
+}
+
+fn parse_pax_mtime_i64(s: *[u8]) -> ?i64 @noalloc {
+    if s.len == 0_usize {
+        return null;
+    }
+    var neg = false;
+    var start: usize = 0_usize;
+    if s[0_usize] == 0x2D_u8 {
+        neg = true;
+        start = 1_usize;
+    }
+    var end = start;
+    while end < s.len && s[end] != 0x2E_u8 {
+        end = end +% 1_usize;
+    }
+    if end <= start {
+        return null;
+    }
+    let int_part = s.sub(start, end) catch { return null; };
+    let mag = parse_dec_u64(int_part) orelse { return null; };
+    if mag > 0x7FFFFFFFFFFFFFFF_u64 {
+        return null;
+    }
+    let val = mag.bitcast.[i64]();
+    return if neg { 0_i64 -% val } else { val };
+}
+
+linear struct PaxState {
+    has_path: bool;
+    path: col.DynBuf[u8];
+    has_size: bool;
+    size: u64;
+    has_mtime: bool;
+    mtime: i64;
+}
+
+impl PaxState {
+    fn init(alloc: *mut AllocCap) -> PaxState ! sec.ArchiveError {
+        let p = col.DynBuf.[u8].init(alloc, 32_usize) catch { return .OutOfMemory; };
+        return PaxState.{
+            has_path: false,
+            path: p,
+            has_size: false,
+            size: 0_u64,
+            has_mtime: false,
+            mtime: 0_i64,
+        };
+    }
+
+    fn clear(self: *mut Self) @noalloc {
+        self.has_path = false;
+        self.path.clear();
+        self.has_size = false;
+        self.size = 0_u64;
+        self.has_mtime = false;
+        self.mtime = 0_i64;
+    }
+
+    fn destroy(self: PaxState, alloc: *mut AllocCap) {
+        let PaxState.{
+            has_path: _,
+            path,
+            has_size: _,
+            size: _,
+            has_mtime: _,
+            mtime: _,
+        } = self;
+        path.destroy(alloc);
+    }
+}
+
+fn parse_pax_records(
+    alloc: *mut AllocCap,
+    payload: *[u8],
+    dst: *mut PaxState,
+) -> !sec.ArchiveError {
+    var pos: usize = 0_usize;
+    while pos < payload.len {
+        // Parse `<len> <key>=<value>\n`
+        var sp = pos;
+        while sp < payload.len && payload[sp] != 0x20_u8 {
+            sp = sp +% 1_usize;
+        }
+        if sp == pos || sp >= payload.len {
+            return .CorruptHeader;
+        }
+        let len_str = payload.sub(pos, sp) catch { return .CorruptHeader; };
+        let rec_len_u64 = parse_dec_u64(len_str) orelse { return .CorruptHeader; };
+        if rec_len_u64 < 5_u64 || rec_len_u64 > (payload.len - pos).widen.[u64]() {
+            return .CorruptHeader;
+        }
+        let rec_len = rec_len_u64.trunc.[usize]();
+        let rec_end = pos +% rec_len;
+        if payload[rec_end - 1_usize] != 0x0A_u8 {
+            return .CorruptHeader;
+        }
+
+        let kv_start = sp +% 1_usize;
+        let kv_end = rec_end - 1_usize;
+        var eq = kv_start;
+        while eq < kv_end && payload[eq] != 0x3D_u8 {
+            eq = eq +% 1_usize;
+        }
+        if eq > kv_start && eq < kv_end {
+            let key = payload.sub(kv_start, eq) catch { return .CorruptHeader; };
+            let val = payload.sub(eq +% 1_usize, kv_end) catch { return .CorruptHeader; };
+            if slice_eq_lit(key, "path") {
+                dst.path.clear();
+                dst.path.push_slice(alloc, val) catch { return .OutOfMemory; };
+                dst.has_path = true;
+            } else if slice_eq_lit(key, "size") {
+                let sz_v = parse_dec_u64(val) orelse { return .CorruptHeader; };
+                dst.size = sz_v;
+                dst.has_size = true;
+            } else if slice_eq_lit(key, "mtime") {
+                let mt_opt = parse_pax_mtime_i64(val);
+                if mt_opt != null {
+                    dst.mtime = mt_opt orelse 0_i64;
+                    dst.has_mtime = true;
+                }
+            }
+        }
+        pos = rec_end;
+    }
+    return;
+}
+
+@inline
+fn checked_pad_512(size: u64) -> ?u64 @noalloc {
+    let rem = size & 511_u64;
+    if rem == 0_u64 {
+        return size;
+    }
+    return sec.checked_add_u64(size, 512_u64 - rem);
+}
+
+/// Parses an uncompressed TAR buffer (USTAR, GNU LongName, PAX 'x'/'g') into a flat `TarIndex`.
+/// Enforces `limits`, validates every regular/dir member path, strips SUID/SGID/sticky,
+/// and skips symlinks/hardlinks/devices/FIFOs cleanly.
+pub fn parse_tar_buffer(
+    alloc: *mut AllocCap,
+    tar_bytes: *[u8],
+    limits: sec.ArchiveLimits,
+) -> TarIndex ! sec.ArchiveError {
+    var entries = col.DynBuf.[sec.ArchiveEntry].init(alloc, 32_usize) catch { return .OutOfMemory; };
+    errdefer entries.destroy(alloc);
+    var path_arena = col.DynBuf.[u8].init(alloc, 512_usize) catch { return .OutOfMemory; };
+    errdefer path_arena.destroy(alloc);
+
+    var pax_global = try PaxState.init(alloc);
+    defer pax_global.destroy(alloc);
+    var pax_next = try PaxState.init(alloc);
+    defer pax_next.destroy(alloc);
+    var gnu_longname = col.DynBuf.[u8].init(alloc, 64_usize) catch { return .OutOfMemory; };
+    defer gnu_longname.destroy(alloc);
+    var has_gnu_longname = false;
+
+    var raw_path_scratch = col.DynBuf.[u8].init(alloc, 256_usize) catch { return .OutOfMemory; };
+    defer raw_path_scratch.destroy(alloc);
+    var norm_scratch = col.DynBuf.[u8].init(alloc, 256_usize) catch { return .OutOfMemory; };
+    defer norm_scratch.destroy(alloc);
+
+    var total_uncompressed: u64 = 0_u64;
+    var skipped_special: u32 = 0_u32;
+    var pos: usize = 0_usize;
+
+    while pos < tar_bytes.len {
+        if tar_bytes.len - pos < TAR_BLOCK {
+            let tail = tar_bytes.sub(pos, tar_bytes.len) catch { return .Truncated; };
+            if is_all_zero_block(tail) {
+                break;
+            }
+            return .Truncated;
+        }
+
+        let hdr = tar_bytes.sub(pos, pos +% TAR_BLOCK) catch { return .Truncated; };
+        if is_all_zero_block(hdr) {
+            break;
+        }
+        if !verify_tar_checksum(hdr) {
+            return .CorruptHeader;
+        }
+
+        let mode_field = hdr.sub(100_usize, 108_usize) catch { return .CorruptHeader; };
+        let size_field = hdr.sub(124_usize, 136_usize) catch { return .CorruptHeader; };
+        let mtime_field = hdr.sub(136_usize, 148_usize) catch { return .CorruptHeader; };
+        let raw_mode = (try parse_octal_u64(mode_field)).trunc.[u32]();
+        let hdr_size = try parse_octal_u64(size_field);
+        let hdr_mtime = try parse_tar_mtime_i64(mtime_field);
+        let typeflag = hdr[156_usize];
+
+        let data_off = pos +% TAR_BLOCK;
+
+        // Metadata headers ('L', 'K', 'x', 'g')
+        if typeflag == 0x4C_u8 || typeflag == 0x4B_u8 || typeflag == 0x78_u8 || typeflag == 0x67_u8 {
+            if hdr_size > MAX_META_PAYLOAD {
+                return .MemoryLimitExceeded;
+            }
+            let padded_u64 = checked_pad_512(hdr_size) orelse { return .SizeLimitExceeded; };
+            let rem_bytes = (tar_bytes.len - data_off).widen.[u64]();
+            if hdr_size > rem_bytes {
+                return .Truncated;
+            }
+            let meta_end = data_off +% hdr_size.trunc.[usize]();
+            let meta_payload = tar_bytes.sub(data_off, meta_end) catch { return .Truncated; };
+
+            if typeflag == 0x4C_u8 {
+                // GNU LongName
+                var end_i = meta_payload.len;
+                while end_i > 0_usize && meta_payload[end_i - 1_usize] == 0_u8 {
+                    end_i = end_i - 1_usize;
+                }
+                gnu_longname.clear();
+                let trimmed = meta_payload.sub(0_usize, end_i) catch { return .CorruptHeader; };
+                gnu_longname.push_slice(alloc, trimmed) catch { return .OutOfMemory; };
+                has_gnu_longname = true;
+            } else if typeflag == 0x78_u8 {
+                try parse_pax_records(alloc, meta_payload, &mut pax_next);
+            } else if typeflag == 0x67_u8 {
+                try parse_pax_records(alloc, meta_payload, &mut pax_global);
+            }
+            // 'K' (GNU LongLink) payload intentionally ignored (links are skipped)
+
+            if padded_u64 > rem_bytes {
+                return .Truncated;
+            }
+            pos = data_off +% padded_u64.trunc.[usize]();
+            continue;
+        }
+
+        // Resolve effective size & mtime (PAX per-file > PAX global > header)
+        let eff_size = if pax_next.has_size {
+            pax_next.size
+        } else if pax_global.has_size {
+            pax_global.size
+        } else {
+            hdr_size
+        };
+        let eff_mtime = if pax_next.has_mtime {
+            pax_next.mtime
+        } else if pax_global.has_mtime {
+            pax_global.mtime
+        } else {
+            hdr_mtime
+        };
+
+        let padded_u64 = checked_pad_512(eff_size) orelse { return .SizeLimitExceeded; };
+        let rem_bytes = (tar_bytes.len - data_off).widen.[u64]();
+        if eff_size > rem_bytes {
+            return .Truncated;
+        }
+        let next_pos = if padded_u64 <= rem_bytes {
+            data_off +% padded_u64.trunc.[usize]()
+        } else {
+            // Exact tail without final padding block
+            tar_bytes.len
+        };
+
+        // Special filesystem entries: hardlink '1', symlink '2', char '3', block '4', FIFO '6'
+        if typeflag == 0x31_u8 || typeflag == 0x32_u8 || typeflag == 0x33_u8
+            || typeflag == 0x34_u8 || typeflag == 0x36_u8
+        {
+            skipped_special = skipped_special +% 1_u32;
+            pax_next.clear();
+            gnu_longname.clear();
+            has_gnu_longname = false;
+            pos = next_pos;
+            continue;
+        }
+
+        // Regular file ('0' or NUL) or Directory ('5')
+        if typeflag == 0x30_u8 || typeflag == 0x00_u8 || typeflag == 0x35_u8 {
+            if entries.len().widen.[u64]() >= limits.max_entries.widen.[u64]() {
+                return .EntryLimitExceeded;
+            }
+            total_uncompressed = try sec.checked_add_u64_limit(
+                total_uncompressed,
+                eff_size,
+                limits.max_total_uncompressed,
+            );
+
+            // Resolve raw path (PAX 'x' > GNU 'L' > PAX 'g' > USTAR prefix+name > header name)
+            raw_path_scratch.clear();
+            if pax_next.has_path {
+                raw_path_scratch.push_slice(alloc, pax_next.path.as_slice()) catch { return .OutOfMemory; };
+            } else if has_gnu_longname {
+                raw_path_scratch.push_slice(alloc, gnu_longname.as_slice()) catch { return .OutOfMemory; };
+            } else if pax_global.has_path {
+                raw_path_scratch.push_slice(alloc, pax_global.path.as_slice()) catch { return .OutOfMemory; };
+            } else {
+                let name_field = hdr.sub(0_usize, 100_usize) catch { return .CorruptHeader; };
+                let nlen = trim_nul_len(name_field);
+                let name_s = name_field.sub(0_usize, nlen) catch { return .CorruptHeader; };
+                if is_ustar_magic(hdr) {
+                    let pref_field = hdr.sub(345_usize, 500_usize) catch { return .CorruptHeader; };
+                    let plen = trim_nul_len(pref_field);
+                    if plen > 0_usize {
+                        let pref_s = pref_field.sub(0_usize, plen) catch { return .CorruptHeader; };
+                        raw_path_scratch.push_slice(alloc, pref_s) catch { return .OutOfMemory; };
+                        if pref_s[plen - 1_usize] != 0x2F_u8 {
+                            raw_path_scratch.push(alloc, 0x2F_u8) catch { return .OutOfMemory; };
+                        }
+                    }
+                }
+                raw_path_scratch.push_slice(alloc, name_s) catch { return .OutOfMemory; };
+            }
+
+            let rp = raw_path_scratch.as_slice();
+            let trailing_slash = rp.len > 0_usize && rp[rp.len - 1_usize] == 0x2F_u8;
+            let is_dir = (typeflag == 0x35_u8) || trailing_slash;
+
+            // Ignore benign root "." / "./" directory entries created by `tar -cf x.tar .`
+            var is_dot_root = false;
+            if rp.len == 1_usize && rp[0_usize] == 0x2E_u8 {
+                is_dot_root = true;
+            } else if rp.len == 2_usize && rp[0_usize] == 0x2E_u8 && rp[1_usize] == 0x2F_u8 {
+                is_dot_root = true;
+            }
+            if !(is_dir && is_dot_root) {
+                _ = try sec.validate_member_path_with_limits(
+                    alloc,
+                    rp,
+                    limits.max_path_bytes,
+                    limits.max_path_depth,
+                    &mut norm_scratch,
+                );
+                let norm = norm_scratch.as_slice();
+                if norm.len > 65535_usize {
+                    return .InvalidMemberPath;
+                }
+                let p_off = path_arena.len();
+                if p_off.widen.[u64]() > 0xFFFFFFFF_u64 {
+                    return .SizeLimitExceeded;
+                }
+                path_arena.push_slice(alloc, norm) catch { return .OutOfMemory; };
+
+                let ekind: sec.EntryKind = if is_dir { .Dir } else { .File };
+                let entry = sec.ArchiveEntry.{
+                    path_off: p_off.trunc.[u32](),
+                    path_len: norm.len.trunc.[u16](),
+                    kind: ekind,
+                    encrypted: false,
+                    method: 0_u16,
+                    compressed_size: if is_dir { 0_u64 } else { eff_size },
+                    uncompressed_size: if is_dir { 0_u64 } else { eff_size },
+                    mtime_unix: eff_mtime,
+                    unix_mode: sec.sanitize_unix_mode(raw_mode, is_dir),
+                    crc32: 0_u32,
+                    data_offset: data_off.widen.[u64](),
+                };
+                entries.push(alloc, entry) catch { return .OutOfMemory; };
+            }
+        }
+
+        pax_next.clear();
+        gnu_longname.clear();
+        has_gnu_longname = false;
+        pos = next_pos;
+    }
+
+    return TarIndex.{
+        entries: entries,
+        path_arena: path_arena,
+        total_uncompressed: total_uncompressed,
+        skipped_special_count: skipped_special,
+    };
+}
+
+/// Extracts a single file entry from `tar_bytes` into `out`, enforcing `limits`.
+pub fn extract_tar_entry(
+    alloc: *mut AllocCap,
+    tar_bytes: *[u8],
+    idx: *TarIndex,
+    entry_idx: usize,
+    limits: sec.ArchiveLimits,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    let es = idx.entries.as_slice();
+    if entry_idx >= es.len {
+        return .EntryNotFound;
+    }
+    let e = es[entry_idx];
+    if e.kind == .Special {
+        return .SymlinkEscapeDetected;
+    }
+    if e.kind == .Dir {
+        return;
+    }
+    if e.uncompressed_size > limits.max_total_uncompressed {
+        return .SizeLimitExceeded;
+    }
+    let end_u64 = sec.checked_add_u64(e.data_offset, e.uncompressed_size) orelse { return .Truncated; };
+    if end_u64 > tar_bytes.len.widen.[u64]() {
+        return .Truncated;
+    }
+    let start_u = e.data_offset.trunc.[usize]();
+    let end_u = end_u64.trunc.[usize]();
+    let slice = tar_bytes.sub(start_u, end_u) catch { return .Truncated; };
+    out.push_slice(alloc, slice) catch { return .OutOfMemory; };
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// POSIX USTAR + Automatic PAX Extended Header Builder (`TarBuilder`)
+// ---------------------------------------------------------------------------
+
+fn write_octal_field(dst: *mut [u8], val: u64, width: usize) @noalloc {
+    // Writes `width - 1` zero-padded octal digits + trailing NUL
+    if width == 0_usize || width > dst.len {
+        return;
+    }
+    dst[width - 1_usize] = 0_u8;
+    var v = val;
+    var i = width - 1_usize;
+    while i > 0_usize {
+        i = i - 1_usize;
+        dst[i] = 0x30_u8 +% (v & 7_u64).trunc.[u8]();
+        v = v >> 3_u64;
+    }
+}
+
+fn decimal_len_u64(v: u64) -> usize @noalloc {
+    var n: usize = 1_usize;
+    var x = v;
+    while x >= 10_u64 {
+        x = x / 10_u64;
+        n = n +% 1_usize;
+    }
+    return n;
+}
+
+fn push_decimal_u64(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u64) -> !sec.ArchiveError {
+    var tmp: [24]u8 = [0_u8; 24];
+    var len: usize = 0_usize;
+    var x = v;
+    if x == 0_u64 {
+        out.push(alloc, 0x30_u8) catch { return .OutOfMemory; };
+        return;
+    }
+    while x > 0_u64 && len < 24_usize {
+        tmp[len] = 0x30_u8 +% (x % 10_u64).trunc.[u8]();
+        x = x / 10_u64;
+        len = len +% 1_usize;
+    }
+    while len > 0_usize {
+        len = len - 1_usize;
+        if len < 24_usize {
+            out.push(alloc, tmp[len]) catch { return .OutOfMemory; };
+        }
+    }
+    return;
+}
+
+fn push_pax_kv(
+    alloc: *mut AllocCap,
+    pax: *mut col.DynBuf[u8],
+    key: *str,
+    val: *[u8],
+) -> !sec.ArchiveError {
+    // Record format: `<total_len> <key>=<val>\n`
+    let kb = key.as_bytes();
+    let body_len = 1_usize +% kb.len +% 1_usize +% val.len +% 1_usize;
+    var total_len = body_len +% decimal_len_u64(body_len.widen.[u64]());
+    while decimal_len_u64(total_len.widen.[u64]()) +% body_len != total_len {
+        total_len = decimal_len_u64(total_len.widen.[u64]()) +% body_len;
+    }
+    try push_decimal_u64(alloc, pax, total_len.widen.[u64]());
+    pax.push(alloc, 0x20_u8) catch { return .OutOfMemory; };
+    pax.push_slice(alloc, kb) catch { return .OutOfMemory; };
+    pax.push(alloc, 0x3D_u8) catch { return .OutOfMemory; };
+    pax.push_slice(alloc, val) catch { return .OutOfMemory; };
+    pax.push(alloc, 0x0A_u8) catch { return .OutOfMemory; };
+    return;
+}
+
+fn emit_ustar_header(
+    alloc: *mut AllocCap,
+    out: *mut col.DynBuf[u8],
+    name: *[u8],
+    mode: u32,
+    size: u64,
+    mtime: i64,
+    typeflag: u8,
+) -> !sec.ArchiveError {
+    var hdr: [512]u8 = [0_u8; 512];
+    let ncopy = if name.len > 100_usize { 100_usize } else { name.len };
+    var i: usize = 0_usize;
+    while i < ncopy {
+        hdr[i] = name[i];
+        i = i +% 1_usize;
+    }
+
+    let mode_dst = hdr.sub_mut(100_usize, 108_usize) catch { return .CorruptHeader; };
+    write_octal_field(mode_dst, (mode & sec.ALLOWED_MODE_MASK).widen.[u64](), 8_usize);
+    let uid_dst = hdr.sub_mut(108_usize, 116_usize) catch { return .CorruptHeader; };
+    write_octal_field(uid_dst, 0_u64, 8_usize);
+    let gid_dst = hdr.sub_mut(116_usize, 124_usize) catch { return .CorruptHeader; };
+    write_octal_field(gid_dst, 0_u64, 8_usize);
+
+    let clamped_sz = if size > OCTAL_11_MAX { 0_u64 } else { size };
+    let size_dst = hdr.sub_mut(124_usize, 136_usize) catch { return .CorruptHeader; };
+    write_octal_field(size_dst, clamped_sz, 12_usize);
+
+    let mt_u64: u64 = if mtime < 0_i64 || mtime.bitcast.[u64]() > OCTAL_11_MAX {
+        0_u64
+    } else {
+        mtime.bitcast.[u64]()
+    };
+    let mtime_dst = hdr.sub_mut(136_usize, 148_usize) catch { return .CorruptHeader; };
+    write_octal_field(mtime_dst, mt_u64, 12_usize);
+
+    // Fill checksum slot with 8 spaces prior to summing
+    i = 148_usize;
+    while i < 156_usize {
+        hdr[i] = 0x20_u8;
+        i = i +% 1_usize;
+    }
+
+    hdr[156_usize] = typeflag;
+    // USTAR magic "ustar\0" + version "00"
+    hdr[257_usize] = 0x75_u8;
+    hdr[258_usize] = 0x73_u8;
+    hdr[259_usize] = 0x74_u8;
+    hdr[260_usize] = 0x61_u8;
+    hdr[261_usize] = 0x72_u8;
+    hdr[262_usize] = 0x00_u8;
+    hdr[263_usize] = 0x30_u8;
+    hdr[264_usize] = 0x30_u8;
+
+    var sum: u64 = 0_u64;
+    i = 0_usize;
+    while i < TAR_BLOCK {
+        sum = sum +% hdr[i].widen.[u64]();
+        i = i +% 1_usize;
+    }
+    let chk_dst = hdr.sub_mut(148_usize, 155_usize) catch { return .CorruptHeader; };
+    write_octal_field(chk_dst, sum, 7_usize);
+    hdr[155_usize] = 0x20_u8;
+
+    out.push_slice(alloc, &hdr) catch { return .OutOfMemory; };
+    return;
+}
+
+fn push_zero_pad_512(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], payload_len: usize) -> !sec.ArchiveError {
+    let rem = payload_len & 511_usize;
+    if rem == 0_usize {
+        return;
+    }
+    let pad = TAR_BLOCK - rem;
+    let zeros: [512]u8 = [0_u8; 512];
+    let z = zeros.sub(0_usize, pad) catch { return .CorruptData; };
+    out.push_slice(alloc, z) catch { return .OutOfMemory; };
+    return;
+}
+
+pub linear struct TarBuilder {
+    buf: col.DynBuf[u8];
+}
+
+impl TarBuilder {
+    pub fn init(alloc: *mut AllocCap) -> TarBuilder ! sec.ArchiveError {
+        let b = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return .OutOfMemory; };
+        return TarBuilder.{ buf: b };
+    }
+
+    fn emit_pax_if_needed(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        tar_name: *[u8],
+        size: u64,
+        mtime: i64,
+    ) -> !sec.ArchiveError {
+        let need_path = tar_name.len > 100_usize;
+        let need_size = size > OCTAL_11_MAX;
+        let need_mtime = mtime < 0_i64 || mtime.bitcast.[u64]() > OCTAL_11_MAX;
+        if !need_path && !need_size && !need_mtime {
+            return;
+        }
+
+        var pax_body = col.DynBuf.[u8].init(alloc, 128_usize) catch { return .OutOfMemory; };
+        defer pax_body.destroy(alloc);
+        if need_path {
+            try push_pax_kv(alloc, &mut pax_body, "path", tar_name);
+        }
+        if need_size {
+            var sb = col.DynBuf.[u8].init(alloc, 32_usize) catch { return .OutOfMemory; };
+            errdefer sb.destroy(alloc);
+            try push_decimal_u64(alloc, &mut sb, size);
+            try push_pax_kv(alloc, &mut pax_body, "size", sb.as_slice());
+            sb.destroy(alloc);
+        }
+        if need_mtime {
+            var mb = col.DynBuf.[u8].init(alloc, 32_usize) catch { return .OutOfMemory; };
+            errdefer mb.destroy(alloc);
+            if mtime < 0_i64 {
+                mb.push(alloc, 0x2D_u8) catch { return .OutOfMemory; };
+                let mag = 0_u64 -% mtime.bitcast.[u64]();
+                try push_decimal_u64(alloc, &mut mb, mag);
+            } else {
+                try push_decimal_u64(alloc, &mut mb, mtime.bitcast.[u64]());
+            }
+            try push_pax_kv(alloc, &mut pax_body, "mtime", mb.as_slice());
+            mb.destroy(alloc);
+        }
+
+        let pax_bytes = pax_body.as_slice();
+        try emit_ustar_header(
+            alloc,
+            &mut self.buf,
+            "PaxHeaders.0/entry".as_bytes(),
+            0x1A4_u32,
+            pax_bytes.len.widen.[u64](),
+            mtime,
+            0x78_u8, // 'x'
+        );
+        self.buf.push_slice(alloc, pax_bytes) catch { return .OutOfMemory; };
+        try push_zero_pad_512(alloc, &mut self.buf, pax_bytes.len);
+        return;
+    }
+
+    pub fn add_dir(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        name: *[u8],
+        mode: u32,
+        mtime: i64,
+    ) -> !sec.ArchiveError {
+        var norm = col.DynBuf.[u8].init(alloc, 64_usize) catch { return .OutOfMemory; };
+        defer norm.destroy(alloc);
+        _ = try sec.validate_member_path(alloc, name, &mut norm);
+        norm.push(alloc, 0x2F_u8) catch { return .OutOfMemory; }; // Canonical TAR trailing '/'
+
+        let dir_name = norm.as_slice();
+        try self.emit_pax_if_needed(alloc, dir_name, 0_u64, mtime);
+        try emit_ustar_header(
+            alloc,
+            &mut self.buf,
+            dir_name,
+            sec.sanitize_unix_mode(mode, true),
+            0_u64,
+            mtime,
+            0x35_u8, // '5'
+        );
+        return;
+    }
+
+    pub fn add_file(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        name: *[u8],
+        data: *[u8],
+        mode: u32,
+        mtime: i64,
+    ) -> !sec.ArchiveError {
+        var norm = col.DynBuf.[u8].init(alloc, 64_usize) catch { return .OutOfMemory; };
+        defer norm.destroy(alloc);
+        _ = try sec.validate_member_path(alloc, name, &mut norm);
+
+        let file_name = norm.as_slice();
+        let sz_u64 = data.len.widen.[u64]();
+        try self.emit_pax_if_needed(alloc, file_name, sz_u64, mtime);
+        try emit_ustar_header(
+            alloc,
+            &mut self.buf,
+            file_name,
+            sec.sanitize_unix_mode(mode, false),
+            sz_u64,
+            mtime,
+            0x30_u8, // '0'
+        );
+        self.buf.push_slice(alloc, data) catch { return .OutOfMemory; };
+        try push_zero_pad_512(alloc, &mut self.buf, data.len);
+        return;
+    }
+
+    /// Writes the finished TAR stream (including two 512-byte EOF zero blocks) into `out`.
+    pub fn finish(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        out: *mut col.DynBuf[u8],
+    ) -> !sec.ArchiveError {
+        out.push_slice(alloc, self.buf.as_slice()) catch { return .OutOfMemory; };
+        let zeros: [512]u8 = [0_u8; 512];
+        out.push_slice(alloc, &zeros) catch { return .OutOfMemory; };
+        out.push_slice(alloc, &zeros) catch { return .OutOfMemory; };
+        return;
+    }
+
+    pub fn destroy(self: TarBuilder, alloc: *mut AllocCap) {
+        let TarBuilder.{ buf } = self;
+        buf.destroy(alloc);
+    }
+}

@@ -1,0 +1,263 @@
+module eon_json.json_write;
+
+import core.col;
+import eon_json.lib as dom;
+
+// ============================================================================
+// Canonical Compact & Pretty-Printed RFC 8259 JSON Writer
+// (`libs/eon_json/src/json_write.eon`) — 100% freestanding, zero internal allocs.
+// ============================================================================
+
+/// Writes `s` as an RFC 8259 double-quoted escaped JSON string into `out`.
+@inline
+pub fn write_escaped_str(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], s: *[u8]) -> !OutOfMemory {
+    try dom.write_quoted_str(alloc, out, s, false);
+    return;
+}
+
+/// Streaming compact or pretty-printed JSON writer targeting any `*mut col.DynBuf[u8]`.
+/// Tracks exact per-level comma/indent state across 512 independent nesting levels (and safely tracks
+/// deeper overflow nesting without corrupting any outer frame!).
+pub struct JsonWriter {
+    pub pretty: bool;
+    pub indent_spaces: u8;
+    depth: u16;
+    has_item_bits: [8]u64;
+    overflow_has_item: bool;
+    expect_val: bool;
+}
+
+impl JsonWriter {
+    pub fn new(pretty: bool) -> JsonWriter @noalloc {
+        return JsonWriter.{
+            pretty: pretty,
+            indent_spaces: 2_u8,
+            depth: 0_u16,
+            has_item_bits: [0_u64; 8],
+            overflow_has_item: false,
+            expect_val: false,
+        };
+    }
+
+    pub fn new_indented(pretty: bool, indent_spaces: u8) -> JsonWriter @noalloc {
+        return JsonWriter.{
+            pretty: pretty,
+            indent_spaces: indent_spaces,
+            depth: 0_u16,
+            has_item_bits: [0_u64; 8],
+            overflow_has_item: false,
+            expect_val: false,
+        };
+    }
+
+    @inline
+    fn get_has_item(self: *Self, d: u16) -> bool @noalloc {
+        if d < 512_u16 {
+            let w = (d >> 6_u16).widen.[usize]();
+            let b = (d & 63_u16).widen.[u64]();
+            return ((self.has_item_bits[w] >> b) & 1_u64) != 0_u64;
+        }
+        return self.overflow_has_item;
+    }
+
+    @inline
+    fn set_has_item(self: *mut Self, d: u16, v: bool) @noalloc {
+        if d < 512_u16 {
+            let w = (d >> 6_u16).widen.[usize]();
+            let b = (d & 63_u16).widen.[u64]();
+            let mask = 1_u64 <<% b;
+            if v {
+                self.has_item_bits[w] = self.has_item_bits[w] | mask;
+            } else {
+                self.has_item_bits[w] = self.has_item_bits[w] & (~mask);
+            }
+        } else {
+            self.overflow_has_item = v;
+        }
+    }
+
+    fn write_indent(self: *Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8], level: u16) -> !OutOfMemory {
+        let clamped: usize = if level <= 512_u16 { level.widen.[usize]() } else { 512_usize };
+        let total = clamped *% self.indent_spaces.widen.[usize]();
+        if total == 0_usize { return; }
+        try out.reserve(alloc, total);
+        var i: usize = 0_usize;
+        while i < total { try out.push(alloc, b' '); i = i +% 1_usize; }
+        return;
+    }
+
+    fn before_value(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8]) -> !OutOfMemory {
+        if self.expect_val { self.expect_val = false; return; }
+        if self.depth > 0_u16 {
+            if self.get_has_item(self.depth) { try out.push(alloc, b','); } else { self.set_has_item(self.depth, true); }
+            if self.pretty {
+                try out.push(alloc, b'\n');
+                try self.write_indent(alloc, out, self.depth);
+            }
+        }
+        return;
+    }
+
+    pub fn begin_obj(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8]) -> !OutOfMemory {
+        try self.before_value(alloc, out);
+        try out.push(alloc, b'{');
+        if self.depth < 65535_u16 {
+            self.depth = self.depth +% 1_u16;
+            self.set_has_item(self.depth, false);
+        }
+        return;
+    }
+
+    pub fn end_obj(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8]) -> !OutOfMemory {
+        let had_items = self.depth > 0_u16 && self.get_has_item(self.depth);
+        if self.depth > 0_u16 {
+            self.set_has_item(self.depth, false);
+            self.depth = self.depth -% 1_u16;
+        }
+        if self.pretty && had_items {
+            try out.push(alloc, b'\n');
+            try self.write_indent(alloc, out, self.depth);
+        }
+        try out.push(alloc, b'}');
+        self.expect_val = false;
+        return;
+    }
+
+    pub fn begin_arr(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8]) -> !OutOfMemory {
+        try self.before_value(alloc, out);
+        try out.push(alloc, b'[');
+        if self.depth < 65535_u16 {
+            self.depth = self.depth +% 1_u16;
+            self.set_has_item(self.depth, false);
+        }
+        return;
+    }
+
+    pub fn end_arr(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8]) -> !OutOfMemory {
+        let had_items = self.depth > 0_u16 && self.get_has_item(self.depth);
+        if self.depth > 0_u16 {
+            self.set_has_item(self.depth, false);
+            self.depth = self.depth -% 1_u16;
+        }
+        if self.pretty && had_items {
+            try out.push(alloc, b'\n');
+            try self.write_indent(alloc, out, self.depth);
+        }
+        try out.push(alloc, b']');
+        self.expect_val = false;
+        return;
+    }
+
+    pub fn key(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8], k: *[u8]) -> !OutOfMemory {
+        if self.depth > 0_u16 {
+            if self.get_has_item(self.depth) { try out.push(alloc, b','); } else { self.set_has_item(self.depth, true); }
+            if self.pretty {
+                try out.push(alloc, b'\n');
+                try self.write_indent(alloc, out, self.depth);
+            }
+        }
+        try write_escaped_str(alloc, out, k);
+        try out.push_slice(alloc, if self.pretty { ": ".as_bytes() } else { ":".as_bytes() });
+        self.expect_val = true;
+        return;
+    }
+
+    pub fn val_null(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8]) -> !OutOfMemory {
+        try self.before_value(alloc, out);
+        try out.push_slice(alloc, "null".as_bytes());
+        return;
+    }
+
+    pub fn val_bool(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: bool) -> !OutOfMemory {
+        try self.before_value(alloc, out);
+        try out.push_slice(alloc, if v { "true".as_bytes() } else { "false".as_bytes() });
+        return;
+    }
+
+    pub fn val_i64(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: i64) -> !OutOfMemory {
+        try self.before_value(alloc, out);
+        try dom.append_i64(alloc, out, v);
+        return;
+    }
+
+    pub fn val_u64(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: u64) -> !OutOfMemory {
+        try self.before_value(alloc, out);
+        try dom.append_u64(alloc, out, v);
+        return;
+    }
+
+    pub fn val_f64(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8], v: f64) -> !OutOfMemory {
+        try self.before_value(alloc, out);
+        try dom.append_f64(alloc, out, v, false);
+        return;
+    }
+
+    pub fn val_str(self: *mut Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8], s: *[u8]) -> !OutOfMemory {
+        try self.before_value(alloc, out);
+        try write_escaped_str(alloc, out, s);
+        return;
+    }
+}
+
+@recursive
+pub fn write_node(
+    alloc: *mut AllocCap,
+    doc: *dom.Doc,
+    node_id: u32,
+    w: *mut JsonWriter,
+    out: *mut col.DynBuf[u8],
+    depth: u16,
+) -> !OutOfMemory {
+    if depth > dom.MAX_ALLOWED_DEPTH { try w.val_null(alloc, out); return; }
+    match doc.kind(node_id) {
+        .Null => { try w.val_null(alloc, out); }
+        .Bool => { try w.val_bool(alloc, out, doc.as_bool(node_id) orelse false); }
+        .Int => { try w.val_i64(alloc, out, doc.as_i64(node_id) orelse 0_i64); }
+        .Float => { try w.val_f64(alloc, out, doc.as_number(node_id) orelse 0.0_f64); }
+        .Str => { try w.val_str(alloc, out, doc.as_str(node_id) orelse "".as_bytes()); }
+        .Array => {
+            try w.begin_arr(alloc, out);
+            let n = doc.arr_len(node_id);
+            var i: usize = 0_usize;
+            while i < n {
+                if let eid = doc.arr_get(node_id, i) {
+                    try write_node(alloc, doc, eid, w, out, depth +% 1_u16);
+                }
+                i = i +% 1_usize;
+            }
+            try w.end_arr(alloc, out);
+        }
+        .Object => {
+            try w.begin_obj(alloc, out);
+            let n = doc.obj_len(node_id);
+            var i: usize = 0_usize;
+            while i < n {
+                if let mk = doc.obj_key(node_id, i) {
+                    try w.key(alloc, out, mk);
+                    if let mv = doc.obj_val(node_id, i) {
+                        try write_node(alloc, doc, mv, w, out, depth +% 1_u16);
+                    } else {
+                        try w.val_null(alloc, out);
+                    }
+                }
+                i = i +% 1_usize;
+            }
+            try w.end_obj(alloc, out);
+        }
+    }
+    return;
+}
+
+/// Serialize `doc` (starting at `doc.root()`) as RFC 8259 compact or pretty-printed JSON.
+pub fn write_doc(alloc: *mut AllocCap, doc: *dom.Doc, out: *mut col.DynBuf[u8], pretty: bool) -> !OutOfMemory {
+    var w = JsonWriter.new(pretty);
+    try write_node(alloc, doc, doc.root(), &mut w, out, 0_u16);
+    return;
+}
+
+impl dom.Doc {
+    pub fn write_json(self: *Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8], pretty: bool) -> !OutOfMemory {
+        try write_doc(alloc, self, out, pretty);
+        return;
+    }
+}

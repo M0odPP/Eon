@@ -4,6 +4,7 @@ import core.col;
 import core.color;
 import core.math;
 import core.math_vec;
+import eon_gpu.atlas;
 import eon_gpu.scene;
 
 // ============================================================================
@@ -49,8 +50,10 @@ fn select_corner_r(px: f32, py: f32, r: f32x4) -> f32 {
     return if px > 0.0_f32 { r[1_usize] } else { r[0_usize] };
 }
 
+/// Exact CPU parity with `shaders.rounded_rect_coverage`:
+/// signed rounded-box SDF + analytic gradient integrated over the axis-aligned pixel square.
 @inline
-fn rounded_rect_sdf(px: f32, py: f32, hx: f32, hy: f32, radii: f32x4) -> f32 {
+fn rounded_rect_coverage(px: f32, py: f32, hx: f32, hy: f32, radii: f32x4) -> f32 {
     let max_r = math_vec.min_f32(hx, hy);
     let r = math_vec.clamp_f32(select_corner_r(px, py, radii), 0.0_f32, max_r);
     let qx = math.abs_f32(px) - hx + r;
@@ -59,7 +62,124 @@ fn rounded_rect_sdf(px: f32, py: f32, hx: f32, hy: f32, radii: f32x4) -> f32 {
     let oy = math_vec.max_f32(qy, 0.0_f32);
     let outside = @sqrt(@fma(ox, ox, oy * oy));
     let inside = math_vec.min_f32(math_vec.max_f32(qx, qy), 0.0_f32);
-    return outside + inside - r;
+    let d = outside + inside - r;
+    let a = -d;
+
+    let cov: f32 = if a >= 0.70710678_f32 {
+        1.0_f32
+    } else if a <= -0.70710678_f32 {
+        0.0_f32
+    } else {
+        let has_arc = outside > 0.00001_f32;
+        let gx: f32 = if has_arc {
+            ox / outside
+        } else if qx >= qy {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let gy: f32 = if has_arc {
+            oy / outside
+        } else if qx >= qy {
+            0.0_f32
+        } else {
+            1.0_f32
+        };
+        let w1 = math_vec.max_f32(gx, gy);
+        let w2 = math_vec.min_f32(gx, gy);
+
+        let h = 0.5_f32 * (w1 + w2);
+        let c = 0.5_f32 * (w1 - w2);
+        if a >= h {
+            1.0_f32
+        } else if a <= -h {
+            0.0_f32
+        } else if w2 < 0.0001_f32 {
+            math_vec.clamp_f32(a / math_vec.max_f32(w1, 0.0001_f32) + 0.5_f32, 0.0_f32, 1.0_f32)
+        } else if a <= -c {
+            let t = a + h;
+            (t * t) / (2.0_f32 * w1 * w2)
+        } else if a <= c {
+            w2 / (2.0_f32 * w1) + (a + c) / w1
+        } else {
+            let t = h - a;
+            1.0_f32 - (t * t) / (2.0_f32 * w1 * w2)
+        }
+    };
+    return cov;
+}
+
+/// Exact CPU parity with `shaders.rounded_rect_perimeter_pos`.
+fn rounded_rect_perimeter_pos(px: f32, py: f32, hx: f32, hy: f32, radii: f32x4) -> f32 {
+    let max_r = math_vec.min_f32(hx, hy);
+    let r_tl = math_vec.clamp_f32(radii[0_usize], 0.0_f32, max_r);
+    let r_tr = math_vec.clamp_f32(radii[1_usize], 0.0_f32, max_r);
+    let r_br = math_vec.clamp_f32(radii[2_usize], 0.0_f32, max_r);
+    let r_bl = math_vec.clamp_f32(radii[3_usize], 0.0_f32, max_r);
+
+    let w_top = math_vec.max_f32(hx * 2.0_f32 - r_tl - r_tr, 0.0_f32);
+    let w_right = math_vec.max_f32(hy * 2.0_f32 - r_tr - r_br, 0.0_f32);
+    let w_bot = math_vec.max_f32(hx * 2.0_f32 - r_br - r_bl, 0.0_f32);
+    let w_left = math_vec.max_f32(hy * 2.0_f32 - r_bl - r_tl, 0.0_f32);
+
+    let c_tr = 1.5707963_f32 * r_tr;
+    let c_br = 1.5707963_f32 * r_br;
+    let c_bl = 1.5707963_f32 * r_bl;
+    let c_tl = 1.5707963_f32 * r_tl;
+
+    if r_tr > 0.01_f32 && px > hx - r_tr && py < -(hy - r_tr) {
+        let dx = px - (hx - r_tr);
+        let dy = -(hy - r_tr) - py;
+        let frac = dx / math_vec.max_f32(dx + dy, 0.0001_f32);
+        return w_top + c_tr * frac;
+    }
+    if r_br > 0.01_f32 && px > hx - r_br && py > hy - r_br {
+        let dx = px - (hx - r_br);
+        let dy = py - (hy - r_br);
+        let frac = dy / math_vec.max_f32(dx + dy, 0.0001_f32);
+        return w_top + c_tr + w_right + c_br * frac;
+    }
+    if r_bl > 0.01_f32 && px < -(hx - r_bl) && py > hy - r_bl {
+        let dx = -(hx - r_bl) - px;
+        let dy = py - (hy - r_bl);
+        let frac = dx / math_vec.max_f32(dx + dy, 0.0001_f32);
+        return w_top + c_tr + w_right + c_br + w_bot + c_bl * frac;
+    }
+    if r_tl > 0.01_f32 && px < -(hx - r_tl) && py < -(hy - r_tl) {
+        let dx = -(hx - r_tl) - px;
+        let dy = -(hy - r_tl) - py;
+        let frac = dy / math_vec.max_f32(dx + dy, 0.0001_f32);
+        return w_top + c_tr + w_right + c_br + w_bot + c_bl + w_left + c_tl * frac;
+    }
+
+    let dh = hy - math.abs_f32(py);
+    let dv = hx - math.abs_f32(px);
+    if dh <= dv {
+        if py <= 0.0_f32 {
+            return math_vec.clamp_f32(px + (hx - r_tl), 0.0_f32, w_top);
+        }
+        return w_top + c_tr + w_right + c_br + math_vec.clamp_f32((hx - r_br) - px, 0.0_f32, w_bot);
+    }
+    if px >= 0.0_f32 {
+        return w_top + c_tr + math_vec.clamp_f32(py + (hy - r_tr), 0.0_f32, w_right);
+    }
+    return w_top + c_tr + w_right + c_br + w_bot + c_bl + math_vec.clamp_f32((hy - r_bl) - py, 0.0_f32, w_left);
+}
+
+/// Exact CPU parity with `shaders.dashed_border_alpha` (6.0px on / 4.0px off logical, scaled by `dash_scale`).
+fn dashed_border_alpha(px: f32, py: f32, hx: f32, hy: f32, radii: f32x4, dash_scale: f32) -> f32 {
+    let ds = math_vec.max_f32(dash_scale, 0.25_f32);
+    let period = 10.0_f32 * ds;
+    let half_dash = 3.0_f32 * ds;
+    let split = 8.0_f32 * ds;
+    let s = rounded_rect_perimeter_pos(px, py, hx, hy, radii);
+    let phase = s - math_vec.floor_f32(s / period) * period;
+    let sd: f32 = if phase <= split {
+        math.abs_f32(phase - half_dash) - half_dash
+    } else {
+        period - phase
+    };
+    return 1.0_f32 - math_vec.smoothstep_f32(-0.5_f32, 0.5_f32, sd);
 }
 
 @inline
@@ -129,7 +249,7 @@ fn blend_premul_px(fb: *mut [u8], off: usize, sr: f32, sg: f32, sb: f32, sa: f32
     if sa <= 0.001_f32 || fb.len < 4_usize || off > fb.len - 4_usize {
         return;
     }
-    if sa >= 0.996_f32 {
+    if sa >= 0.9985_f32 {
         fb[off] = u8_from_f32(sr);
         fb[off + 1_usize] = u8_from_f32(sg);
         fb[off + 2_usize] = u8_from_f32(sb);
@@ -142,14 +262,20 @@ fn blend_premul_px(fb: *mut [u8], off: usize, sr: f32, sg: f32, sb: f32, sa: f32
     let db = fb[off + 2_usize].to_float.[f32]() * inv_255;
     let da = fb[off + 3_usize].to_float.[f32]() * inv_255;
     let inv_a = 1.0_f32 - sa;
-    let out_r = @fma(dr, inv_a, sr);
-    let out_g = @fma(dg, inv_a, sg);
-    let out_b = @fma(db, inv_a, sb);
     let out_a = @fma(da, inv_a, sa);
-    fb[off] = u8_from_f32(out_r);
-    fb[off + 1_usize] = u8_from_f32(out_g);
-    fb[off + 2_usize] = u8_from_f32(out_b);
-    fb[off + 3_usize] = u8_from_f32(out_a);
+    if da >= 0.9985_f32 {
+        fb[off] = u8_from_f32(@fma(dr, inv_a, sr));
+        fb[off + 1_usize] = u8_from_f32(@fma(dg, inv_a, sg));
+        fb[off + 2_usize] = u8_from_f32(@fma(db, inv_a, sb));
+        fb[off + 3_usize] = 255_u8;
+    } else if out_a > 0.0001_f32 {
+        let d_fac = da * inv_a;
+        let inv_oa = 1.0_f32 / out_a;
+        fb[off] = u8_from_f32(@fma(dr, d_fac, sr) * inv_oa);
+        fb[off + 1_usize] = u8_from_f32(@fma(dg, d_fac, sg) * inv_oa);
+        fb[off + 2_usize] = u8_from_f32(@fma(db, d_fac, sb) * inv_oa);
+        fb[off + 3_usize] = u8_from_f32(out_a);
+    }
 }
 
 /// Clear the RGBA8 framebuffer to `clear_col`.
@@ -187,6 +313,11 @@ fn raster_quad(fb: *mut [u8], w: u32, h: u32, q: *scene.Quad) {
     let inv_w = 1.0_f32 / bw;
     let inv_h = 1.0_f32 / bh;
     let gmode = q.flags & scene.QUAD_FLAG_GRADIENT_MASK;
+    let is_dashed = (q.flags & scene.QUAD_FLAG_DASHED_BORDER) != 0_u32;
+    let dash_scale = scene.unpack_quad_scale(q._pad0);
+    let has_top_spec = (q.flags & scene.QUAD_FLAG_TOP_SPECULAR) != 0_u32;
+    let spec_raw = (q.flags >> 16_u32) & 0xFF_u32;
+    let spec_a: f32 = if spec_raw == 0_u32 { 0.08_f32 } else { spec_raw.to_float.[f32]() * (1.0_f32 / 255.0_f32) };
     let max_bw = math_vec.max_f32(
         math_vec.max_f32(q.border_widths[0_usize], q.border_widths[1_usize]),
         math_vec.max_f32(q.border_widths[2_usize], q.border_widths[3_usize]),
@@ -198,7 +329,7 @@ fn raster_quad(fb: *mut [u8], w: u32, h: u32, q: *scene.Quad) {
     );
 
     // Fast path for sharp solid opaque axis-aligned rectangle (huge speedup for backgrounds & dividers!)
-    if gmode == 0_u32 && !has_border && max_r <= 0.01_f32 && q.bg_color[3_usize] >= 0.996_f32 {
+    if gmode == 0_u32 && !has_border && !has_top_spec && max_r <= 0.01_f32 && q.bg_color[3_usize] >= 0.996_f32 {
         let rr = u8_from_f32(q.bg_color[0_usize]);
         let gg = u8_from_f32(q.bg_color[1_usize]);
         let bb = u8_from_f32(q.bg_color[2_usize]);
@@ -226,9 +357,10 @@ fn raster_quad(fb: *mut [u8], w: u32, h: u32, q: *scene.Quad) {
     let solid_g = u8_from_f32(q.bg_color[1_usize]);
     let solid_b = u8_from_f32(q.bg_color[2_usize]);
     let inset = max_r + max_bw + 1.5_f32;
+    let top_inset = if has_top_spec { math_vec.max_f32(inset, q.border_widths[0_usize] + 2.5_f32) } else { inset };
     let ix0 = clamp_i32(ceil_to_i32(q.bounds[0_usize] + inset), x0, x1);
     let ix1 = clamp_i32(floor_to_i32(q.bounds[0_usize] + bw - inset), x0, x1);
-    let iy0 = clamp_i32(ceil_to_i32(q.bounds[1_usize] + inset), y0, y1);
+    let iy0 = clamp_i32(ceil_to_i32(q.bounds[1_usize] + top_inset), y0, y1);
     let iy1 = clamp_i32(floor_to_i32(q.bounds[1_usize] + bh - inset), y0, y1);
     let has_interior = solid_fast && ix0 < ix1 && iy0 < iy1;
 
@@ -258,9 +390,8 @@ fn raster_quad(fb: *mut [u8], w: u32, h: u32, q: *scene.Quad) {
             }
             let fx = x.to_float.[f32]() + 0.5_f32;
             let px = fx - cx;
-            let outer_d = rounded_rect_sdf(px, py, hx, hy, q.corner_radii);
-            let outer_alpha = 1.0_f32 - math_vec.smoothstep_f32(-0.5_f32, 0.5_f32, outer_d);
-            if outer_alpha > 0.001_f32 {
+            let outer_cov = rounded_rect_coverage(px, py, hx, hy, q.corner_radii);
+            if outer_cov > 0.001_f32 {
                 var fr = q.bg_color[0_usize];
                 var fg = q.bg_color[1_usize];
                 var fb_c = q.bg_color[2_usize];
@@ -273,6 +404,7 @@ fn raster_quad(fb: *mut [u8], w: u32, h: u32, q: *scene.Quad) {
                     fb_c = math_vec.lerp_f32(q.bg_color[2_usize], q.bg_color_end[2_usize], t);
                     fa = math_vec.lerp_f32(q.bg_color[3_usize], q.bg_color_end[3_usize], t);
                 }
+                var solid_bmix: f32 = 0.0_f32;
                 if has_border {
                     let b_edge_x = if px < 0.0_f32 { q.border_widths[3_usize] } else { q.border_widths[1_usize] };
                     let b_edge_y = if py < 0.0_f32 { q.border_widths[0_usize] } else { q.border_widths[2_usize] };
@@ -287,8 +419,16 @@ fn raster_quad(fb: *mut [u8], w: u32, h: u32, q: *scene.Quad) {
                         math_vec.max_f32(q.corner_radii[2_usize] - eb, 0.0_f32),
                         math_vec.max_f32(q.corner_radii[3_usize] - eb, 0.0_f32),
                     };
-                    let inner_d = rounded_rect_sdf(ipx, ipy, ihx, ihy, ir);
-                    let bmix = math_vec.smoothstep_f32(-0.5_f32, 0.5_f32, inner_d);
+                    let inner_cov = math_vec.min_f32(rounded_rect_coverage(ipx, ipy, ihx, ihy, ir), outer_cov);
+                    solid_bmix = math_vec.clamp_f32(
+                        (outer_cov - inner_cov) / math_vec.max_f32(outer_cov, 0.0001_f32),
+                        0.0_f32,
+                        1.0_f32,
+                    );
+                    var bmix = solid_bmix;
+                    if is_dashed && bmix > 0.001_f32 {
+                        bmix = bmix * dashed_border_alpha(px, py, hx, hy, q.corner_radii, dash_scale);
+                    }
                     let ba = q.border_color[3_usize] * bmix;
                     let rem_a = fa * (1.0_f32 - ba);
                     let oa = ba + rem_a;
@@ -300,7 +440,25 @@ fn raster_quad(fb: *mut [u8], w: u32, h: u32, q: *scene.Quad) {
                         fa = oa;
                     }
                 }
-                let a = fa * outer_alpha;
+                if has_top_spec {
+                    let dist_top = py + hy;
+                    let spec_cy = q.border_widths[0_usize] + 0.5_f32;
+                    let spec_d = math.abs_f32(dist_top - spec_cy) - 0.5_f32;
+                    let spec_y = 1.0_f32 - math_vec.smoothstep_f32(-0.25_f32, 0.25_f32, spec_d);
+                    let left_ok = math_vec.smoothstep_f32(q.border_widths[3_usize] - 0.25_f32, q.border_widths[3_usize] + 0.25_f32, px + hx);
+                    let right_ok = math_vec.smoothstep_f32(q.border_widths[1_usize] - 0.25_f32, q.border_widths[1_usize] + 0.25_f32, hx - px);
+                    let sa = spec_a * spec_y * left_ok * right_ok * (1.0_f32 - solid_bmix);
+                    if sa > 0.0001_f32 {
+                        let rem_a = fa * (1.0_f32 - sa);
+                        let oa = sa + rem_a;
+                        let inv_oa = 1.0_f32 / math_vec.max_f32(oa, 0.0001_f32);
+                        fr = (sa + fr * rem_a) * inv_oa;
+                        fg = (sa + fg * rem_a) * inv_oa;
+                        fb_c = (sa + fb_c * rem_a) * inv_oa;
+                        fa = oa;
+                    }
+                }
+                let a = fa * outer_cov;
                 let off = (row +% x.bitcast.[u32]().widen.[usize]()) *% 4_usize;
                 blend_premul_px(fb, off, fr * a, fg * a, fb_c * a, a);
             }
@@ -403,16 +561,21 @@ fn raster_underline(fb: *mut [u8], w: u32, h: u32, u: *scene.Underline) {
 
 fn sample_r8(atlas: *[u8], aw: u32, ah: u32, u: f32, v: f32) -> f32 {
     if aw == 0_u32 || ah == 0_u32 || atlas.len == 0_usize { return 1.0_f32; }
-    let fx = math_vec.clamp_f32(u, 0.0_f32, 1.0_f32) * (aw.to_float.[f32]() - 1.0_f32);
-    let fy = math_vec.clamp_f32(v, 0.0_f32, 1.0_f32) * (ah.to_float.[f32]() - 1.0_f32);
+    // Exact Vulkan/Metal texel-center bilinear sampling (CLAMP_TO_EDGE) — zero blur/shift on 1:1 glyphs
+    let cu = math_vec.clamp_f32(u, 0.0_f32, 1.0_f32);
+    let cv = math_vec.clamp_f32(v, 0.0_f32, 1.0_f32);
+    let fx = cu * aw.to_float.[f32]() - 0.5_f32;
+    let fy = cv * ah.to_float.[f32]() - 0.5_f32;
+    let x0_raw = floor_to_i32(fx);
+    let y0_raw = floor_to_i32(fy);
+    let tx = math_vec.clamp_f32(fx - x0_raw.to_float.[f32](), 0.0_f32, 1.0_f32);
+    let ty = math_vec.clamp_f32(fy - y0_raw.to_float.[f32](), 0.0_f32, 1.0_f32);
     let max_x = (aw -% 1_u32).bitcast.[i32]();
     let max_y = (ah -% 1_u32).bitcast.[i32]();
-    let x0 = clamp_i32(floor_to_i32(fx), 0_i32, max_x);
-    let y0 = clamp_i32(floor_to_i32(fy), 0_i32, max_y);
-    let x1 = clamp_i32(x0 +% 1_i32, 0_i32, max_x);
-    let y1 = clamp_i32(y0 +% 1_i32, 0_i32, max_y);
-    let tx = fx - x0.to_float.[f32]();
-    let ty = fy - y0.to_float.[f32]();
+    let x0 = clamp_i32(x0_raw, 0_i32, max_x);
+    let y0 = clamp_i32(y0_raw, 0_i32, max_y);
+    let x1 = clamp_i32(x0_raw +% 1_i32, 0_i32, max_x);
+    let y1 = clamp_i32(y0_raw +% 1_i32, 0_i32, max_y);
     let awu = aw.widen.[usize]();
     let i00 = y0.bitcast.[u32]().widen.[usize]() *% awu +% x0.bitcast.[u32]().widen.[usize]();
     let i10 = y0.bitcast.[u32]().widen.[usize]() *% awu +% x1.bitcast.[u32]().widen.[usize]();
@@ -460,6 +623,57 @@ fn raster_mono_sprite(fb: *mut [u8], w: u32, h: u32, s: *scene.MonoSprite, atlas
     }
 }
 
+@inline
+fn read_rgba8_texel(atlas: *[u8], awu: usize, tx: i32, ty: i32) -> f32x4 {
+    let inv_255 = 1.0_f32 / 255.0_f32;
+    let ti = (ty.bitcast.[u32]().widen.[usize]() *% awu +% tx.bitcast.[u32]().widen.[usize]()) *% 4_usize;
+    if atlas.len >= 4_usize && ti <= atlas.len - 4_usize {
+        return .{
+            atlas[ti].to_float.[f32]() * inv_255,
+            atlas[ti + 1_usize].to_float.[f32]() * inv_255,
+            atlas[ti + 2_usize].to_float.[f32]() * inv_255,
+            atlas[ti + 3_usize].to_float.[f32]() * inv_255,
+        };
+    }
+    return .{ 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32 };
+}
+
+fn sample_rgba8(atlas: *[u8], aw: u32, ah: u32, u: f32, v: f32, nearest: bool) -> f32x4 {
+    if aw == 0_u32 || ah == 0_u32 || atlas.len < 4_usize {
+        return .{ 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32 };
+    }
+    let awu = aw.widen.[usize]();
+    let max_ax = (aw -% 1_u32).bitcast.[i32]();
+    let max_ay = (ah -% 1_u32).bitcast.[i32]();
+    let cu = math_vec.clamp_f32(u, 0.0_f32, 1.0_f32);
+    let cv = math_vec.clamp_f32(v, 0.0_f32, 1.0_f32);
+    if nearest {
+        let tx = clamp_i32(floor_to_i32(cu * aw.to_float.[f32]()), 0_i32, max_ax);
+        let ty = clamp_i32(floor_to_i32(cv * ah.to_float.[f32]()), 0_i32, max_ay);
+        return read_rgba8_texel(atlas, awu, tx, ty);
+    }
+    // Exact Vulkan/Metal texel-center bilinear sampling (CLAMP_TO_EDGE)
+    let fx = cu * aw.to_float.[f32]() - 0.5_f32;
+    let fy = cv * ah.to_float.[f32]() - 0.5_f32;
+    let x0_raw = floor_to_i32(fx);
+    let y0_raw = floor_to_i32(fy);
+    let frac_x = math_vec.clamp_f32(fx - x0_raw.to_float.[f32](), 0.0_f32, 1.0_f32);
+    let frac_y = math_vec.clamp_f32(fy - y0_raw.to_float.[f32](), 0.0_f32, 1.0_f32);
+    let x0 = clamp_i32(x0_raw, 0_i32, max_ax);
+    let y0 = clamp_i32(y0_raw, 0_i32, max_ay);
+    let x1 = clamp_i32(x0_raw +% 1_i32, 0_i32, max_ax);
+    let y1 = clamp_i32(y0_raw +% 1_i32, 0_i32, max_ay);
+    let c00 = read_rgba8_texel(atlas, awu, x0, y0);
+    let c10 = read_rgba8_texel(atlas, awu, x1, y0);
+    let c01 = read_rgba8_texel(atlas, awu, x0, y1);
+    let c11 = read_rgba8_texel(atlas, awu, x1, y1);
+    let r = math_vec.lerp_f32(math_vec.lerp_f32(c00[0_usize], c10[0_usize], frac_x), math_vec.lerp_f32(c01[0_usize], c11[0_usize], frac_x), frac_y);
+    let g = math_vec.lerp_f32(math_vec.lerp_f32(c00[1_usize], c10[1_usize], frac_x), math_vec.lerp_f32(c01[1_usize], c11[1_usize], frac_x), frac_y);
+    let b = math_vec.lerp_f32(math_vec.lerp_f32(c00[2_usize], c10[2_usize], frac_x), math_vec.lerp_f32(c01[2_usize], c11[2_usize], frac_x), frac_y);
+    let a = math_vec.lerp_f32(math_vec.lerp_f32(c00[3_usize], c10[3_usize], frac_x), math_vec.lerp_f32(c01[3_usize], c11[3_usize], frac_x), frac_y);
+    return .{ r, g, b, a };
+}
+
 fn raster_poly_sprite(fb: *mut [u8], w: u32, h: u32, s: *scene.PolySprite, atlas_rgba: *[u8], aw: u32, ah: u32) {
     let bw = s.bounds[2_usize];
     let bh = s.bounds[3_usize];
@@ -476,36 +690,58 @@ fn raster_poly_sprite(fb: *mut [u8], w: u32, h: u32, s: *scene.PolySprite, atlas
     let cy = s.bounds[1_usize] + hy;
     let inv_w = 1.0_f32 / bw;
     let inv_h = 1.0_f32 / bh;
-    let inv_255 = 1.0_f32 / 255.0_f32;
-    let awu = aw.widen.[usize]();
-    let max_ax = (aw -% 1_u32).bitcast.[i32]();
-    let max_ay = (ah -% 1_u32).bitcast.[i32]();
+    let nearest = (s.flags & scene.POLY_FLAG_NEAREST) != 0_u32;
+    let invert_rgb = (s.flags & scene.POLY_FLAG_INVERT_RGB) != 0_u32;
+    let rot = (s.flags & scene.POLY_FLAG_ROT_MASK) >> 2_u32;
     var y = y0;
     while y < y1 {
         let fy = y.to_float.[f32]() + 0.5_f32;
         let py = fy - cy;
-        let vy = (fy - s.bounds[1_usize]) * inv_h;
-        let v = math_vec.lerp_f32(s.uv_bounds[1_usize], s.uv_bounds[3_usize], vy);
-        let ty = clamp_i32(floor_to_i32(math_vec.clamp_f32(v, 0.0_f32, 1.0_f32) * (ah.to_float.[f32]() - 1.0_f32)), 0_i32, max_ay);
+        let ty = (fy - s.bounds[1_usize]) * inv_h;
         let row = (y.bitcast.[u32]() *% w).widen.[usize]();
         var x = x0;
         while x < x1 {
             let fx = x.to_float.[f32]() + 0.5_f32;
             let px = fx - cx;
-            let d = rounded_rect_sdf(px, py, hx, hy, s.corner_radii);
-            let mask_a = 1.0_f32 - math_vec.smoothstep_f32(-0.5_f32, 0.5_f32, d);
+            let mask_a = rounded_rect_coverage(px, py, hx, hy, s.corner_radii);
             if mask_a > 0.001_f32 {
-                let ux = (fx - s.bounds[0_usize]) * inv_w;
-                let u = math_vec.lerp_f32(s.uv_bounds[0_usize], s.uv_bounds[2_usize], ux);
-                let tx = clamp_i32(floor_to_i32(math_vec.clamp_f32(u, 0.0_f32, 1.0_f32) * (aw.to_float.[f32]() - 1.0_f32)), 0_i32, max_ax);
-                let ti = (ty.bitcast.[u32]().widen.[usize]() *% awu +% tx.bitcast.[u32]().widen.[usize]()) *% 4_usize;
-                if atlas_rgba.len >= 4_usize && ti <= atlas_rgba.len - 4_usize {
-                    let tr = atlas_rgba[ti].to_float.[f32]() * inv_255 * s.tint[0_usize];
-                    let tg = atlas_rgba[ti + 1_usize].to_float.[f32]() * inv_255 * s.tint[1_usize];
-                    let tb = atlas_rgba[ti + 2_usize].to_float.[f32]() * inv_255 * s.tint[2_usize];
-                    let ta = atlas_rgba[ti + 3_usize].to_float.[f32]() * inv_255 * s.tint[3_usize] * mask_a;
+                let tx = (fx - s.bounds[0_usize]) * inv_w;
+                let sx: f32 = if rot == 1_u32 {
+                    ty
+                } else if rot == 2_u32 {
+                    1.0_f32 - tx
+                } else if rot == 3_u32 {
+                    1.0_f32 - ty
+                } else {
+                    tx
+                };
+                let sy: f32 = if rot == 1_u32 {
+                    1.0_f32 - tx
+                } else if rot == 2_u32 {
+                    1.0_f32 - ty
+                } else if rot == 3_u32 {
+                    tx
+                } else {
+                    ty
+                };
+                let u = math_vec.lerp_f32(s.uv_bounds[0_usize], s.uv_bounds[2_usize], sx);
+                let v = math_vec.lerp_f32(s.uv_bounds[1_usize], s.uv_bounds[3_usize], sy);
+                let tex = sample_rgba8(atlas_rgba, aw, ah, u, v, nearest);
+                var tr = tex[0_usize];
+                var tg = tex[1_usize];
+                var tb = tex[2_usize];
+                if invert_rgb {
+                    tr = math_vec.clamp_f32(1.0_f32 - tr, 0.0_f32, 1.0_f32);
+                    tg = math_vec.clamp_f32(1.0_f32 - tg, 0.0_f32, 1.0_f32);
+                    tb = math_vec.clamp_f32(1.0_f32 - tb, 0.0_f32, 1.0_f32);
+                }
+                let r = tr * s.tint[0_usize];
+                let g = tg * s.tint[1_usize];
+                let b = tb * s.tint[2_usize];
+                let ta = tex[3_usize] * s.tint[3_usize] * mask_a;
+                if ta > 0.001_f32 {
                     let off = (row +% x.bitcast.[u32]().widen.[usize]()) *% 4_usize;
-                    blend_premul_px(fb, off, tr * ta, tg * ta, tb * ta, ta);
+                    blend_premul_px(fb, off, r * ta, g * ta, b * ta, ta);
                 }
             }
             x = x +% 1_i32;
@@ -647,6 +883,113 @@ pub fn render_batches(
             vi = vi +% 3_usize;
         }
     }
+}
+
+/// Render all GPUI primitive slices in painter's order using a multi-page + full-res `PolyAtlasPool`.
+/// Dispatches each `PolySprite` by `atlas.atlas_id_to_slot(s.atlas_id)` (`0..3` shelf pages, `16..23` full-res).
+pub fn render_batches_pool(
+    fb: *mut [u8],
+    w: u32,
+    h: u32,
+    clear_col: color.Rgba,
+    quads: *[scene.Quad],
+    shadows: *[scene.Shadow],
+    underlines: *[scene.Underline],
+    mono_sprites: *[scene.MonoSprite],
+    poly_sprites: *[scene.PolySprite],
+    path_verts: *[scene.PathVertex],
+    atlas_r8: *[u8],
+    atlas_r8_w: u32,
+    atlas_r8_h: u32,
+    atlas_pool: *atlas.PolyAtlasPool,
+) {
+    clear_rgba8(fb, w, h, clear_col);
+
+    var qi: usize = 0_usize;
+    var si: usize = 0_usize;
+    var ui: usize = 0_usize;
+    var mi: usize = 0_usize;
+    var pi: usize = 0_usize;
+    loop {
+        var best_kind: u8 = 0_u8;
+        var best_order: u32 = 0xFFFFFFFF_u32;
+        if si < shadows.len && shadows[si].order < best_order {
+            best_order = shadows[si].order;
+            best_kind = 1_u8;
+        }
+        if qi < quads.len && quads[qi].order < best_order {
+            best_order = quads[qi].order;
+            best_kind = 2_u8;
+        }
+        if pi < poly_sprites.len && poly_sprites[pi].order < best_order {
+            best_order = poly_sprites[pi].order;
+            best_kind = 3_u8;
+        }
+        if ui < underlines.len && underlines[ui].order < best_order {
+            best_order = underlines[ui].order;
+            best_kind = 4_u8;
+        }
+        if mi < mono_sprites.len && mono_sprites[mi].order < best_order {
+            best_order = mono_sprites[mi].order;
+            best_kind = 5_u8;
+        }
+        if best_kind == 0_u8 {
+            break;
+        }
+        if best_kind == 1_u8 && si < shadows.len {
+            raster_shadow(fb, w, h, &shadows[si]);
+            si = si +% 1_usize;
+        } else if best_kind == 2_u8 && qi < quads.len {
+            raster_quad(fb, w, h, &quads[qi]);
+            qi = qi +% 1_usize;
+        } else if best_kind == 3_u8 && pi < poly_sprites.len {
+            let slot = atlas.atlas_id_to_slot(poly_sprites[pi].atlas_id);
+            let (sw, sh) = atlas_pool.slot_dims(slot);
+            let px = atlas_pool.slot_pixels(slot);
+            raster_poly_sprite(fb, w, h, &poly_sprites[pi], px, sw, sh);
+            pi = pi +% 1_usize;
+        } else if best_kind == 4_u8 && ui < underlines.len {
+            raster_underline(fb, w, h, &underlines[ui]);
+            ui = ui +% 1_usize;
+        } else if mi < mono_sprites.len {
+            raster_mono_sprite(fb, w, h, &mono_sprites[mi], atlas_r8, atlas_r8_w, atlas_r8_h);
+            mi = mi +% 1_usize;
+        } else {
+            break;
+        }
+    }
+
+    if path_verts.len >= 3_usize {
+        var vi: usize = 0_usize;
+        while vi <= path_verts.len - 3_usize {
+            raster_path_tri(fb, w, h, &path_verts[vi], &path_verts[vi + 1_usize], &path_verts[vi + 2_usize]);
+            vi = vi +% 3_usize;
+        }
+    }
+}
+
+/// Render a dynamic `Scene` directly into an RGBA8 buffer using a `PolyAtlasPool`.
+pub fn render_scene_pool(
+    fb: *mut [u8],
+    w: u32,
+    h: u32,
+    sc: *scene.Scene,
+    atlas_r8: *[u8],
+    atlas_r8_w: u32,
+    atlas_r8_h: u32,
+    atlas_pool: *atlas.PolyAtlasPool,
+) {
+    render_batches_pool(
+        fb, w, h, sc.clear_color,
+        sc.quads.as_slice(),
+        sc.shadows.as_slice(),
+        sc.underlines.as_slice(),
+        sc.mono_sprites.as_slice(),
+        sc.poly_sprites.as_slice(),
+        sc.path_verts.as_slice(),
+        atlas_r8, atlas_r8_w, atlas_r8_h,
+        atlas_pool,
+    );
 }
 
 /// Render a dynamic `Scene` directly into an RGBA8 buffer.

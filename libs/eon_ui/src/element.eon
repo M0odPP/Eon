@@ -41,6 +41,14 @@ pub struct ElemMeta {
     pub underline_wavy: bool;
     pub underline_color: color.Rgba;
     pub brand_logo: bool;
+    pub poly_enabled: bool;
+    pub poly_uv: f32x4;
+    pub poly_tint: color.Rgba;
+    pub poly_flags: u32;
+    pub poly_atlas_id: u32;
+    pub mono_icon_enabled: bool;
+    pub mono_icon_uv: f32x4;
+    pub mono_icon_color: color.Rgba;
 }
 
 impl ElemMeta {
@@ -61,6 +69,14 @@ impl ElemMeta {
             underline_wavy: false,
             underline_color: color.Rgba.transparent(),
             brand_logo: false,
+            poly_enabled: false,
+            poly_uv: .{ 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32 },
+            poly_tint: color.Rgba.white(),
+            poly_flags: 0_u32,
+            poly_atlas_id: 0_u32,
+            mono_icon_enabled: false,
+            mono_icon_uv: .{ 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32 },
+            mono_icon_color: color.Rgba.white(),
         };
     }
 }
@@ -185,6 +201,14 @@ pub fn push_into_slices(
         underline_wavy: d.underline_wavy,
         underline_color: d.underline_color,
         brand_logo: d.brand_logo,
+        poly_enabled: d.poly_enabled,
+        poly_uv: d.poly_uv,
+        poly_tint: d.poly_tint,
+        poly_flags: d.poly_flags,
+        poly_atlas_id: d.poly_atlas_id,
+        mono_icon_enabled: d.mono_icon_enabled,
+        mono_icon_uv: d.mono_icon_uv,
+        mono_icon_color: d.mono_icon_color,
     };
 
     let nid = idx.trunc.[u32]();
@@ -214,11 +238,9 @@ pub fn phase_request_layout(
     return vis;
 }
 
-/// Phase 2 (`prepaint`): Compute final screen bounds, apply scroll offsets, intersect
-/// `ContentMask` clips, update spring press offsets, cull offscreen nodes in-place
-/// (compacting visible node IDs into `order_buf[0..visible_count]` for O(visible) paint!),
-/// and register visible `FocusTree` handles & `Hitbox`es.
-pub fn phase_prepaint(
+/// Phase 2 (`prepaint`) writing up to `MAX_HITBOXES` (2048) hitboxes into `ext_hitboxes`
+/// (when `ext_hitboxes.len > 0`) or into `cx.input`'s inline storage when empty.
+pub fn phase_prepaint_with_hitboxes(
     meta: *mut UiTreeMeta,
     nodes: *[layout.LayoutNode],
     styles: *[style.Style],
@@ -227,6 +249,7 @@ pub fn phase_prepaint(
     order_buf: *mut [u32],
     prepaint: *mut [PrepaintItem],
     cx: *mut context.UiContextCore,
+    ext_hitboxes: *mut [input.Hitbox],
     viewport_w: f32,
     viewport_h: f32,
 ) -> usize {
@@ -364,8 +387,9 @@ pub fn phase_prepaint(
                 || em.scroll_id != 0_u32
                 || st.has_hover_bg
                 || st.has_active_bg
+                || z_eff > 0_i16
             {
-                cx.input.push_hitbox(input.Hitbox.{
+                let hb = input.Hitbox.{
                     element_id: em.element_id,
                     parent_element_id: parent_eid,
                     action_id: em.action_id,
@@ -377,7 +401,12 @@ pub fn phase_prepaint(
                     cursor: st.cursor,
                     disabled: st.disabled,
                     blocks_behind: z_eff > 0_i16,
-                });
+                };
+                if ext_hitboxes.len > 0_usize {
+                    cx.input.push_hitbox_into(ext_hitboxes, hb);
+                } else {
+                    cx.input.push_hitbox(hb);
+                }
             }
         }
         i = i +% 1_usize;
@@ -385,6 +414,25 @@ pub fn phase_prepaint(
     meta.visible_count = visible_cnt;
     meta.has_overlays = any_overlays;
     return visible_cnt;
+}
+
+/// Phase 2 (`prepaint`): Backwards-compatible entrypoint using inline hitbox storage.
+pub fn phase_prepaint(
+    meta: *mut UiTreeMeta,
+    nodes: *[layout.LayoutNode],
+    styles: *[style.Style],
+    elems: *[ElemMeta],
+    rects: *[math_vec.Bounds],
+    order_buf: *mut [u32],
+    prepaint: *mut [PrepaintItem],
+    cx: *mut context.UiContextCore,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> usize {
+    var empty_hbs: [0]input.Hitbox = [];
+    return phase_prepaint_with_hitboxes(
+        meta, nodes, styles, elems, rects, order_buf, prepaint, cx, &mut empty_hbs, viewport_w, viewport_h,
+    );
 }
 
 @inline
@@ -411,9 +459,67 @@ fn resolve_border_color(st: *style.Style, pp: *PrepaintItem) -> color.Rgba {
     return c.with_alpha(c.a * alpha_mul);
 }
 
-/// Phase 3 (`paint` — Hosted `Scene`): Emit culled SDF quads, drop shadows, underlines,
-/// and anti-aliased TrueType text into `eon_gpu.scene.Scene` (grouped cleanly by z-layer).
-pub fn phase_paint_scene(
+@inline
+fn to_phys_bounds(b: math_vec.Bounds, scale: f32) -> math_vec.Bounds {
+    let sb = scene.snap_bounds(b, scale);
+    let x0 = math_vec.round_f32(sb.origin.x * scale);
+    let y0 = math_vec.round_f32(sb.origin.y * scale);
+    let x1 = math_vec.round_f32((sb.origin.x + sb.size.width) * scale);
+    let y1 = math_vec.round_f32((sb.origin.y + sb.size.height) * scale);
+    var w = math_vec.max_f32(x1 - x0, 0.0_f32);
+    var h = math_vec.max_f32(y1 - y0, 0.0_f32);
+    if b.size.width > 0.0_f32 && w <= 0.0_f32 {
+        w = 1.0_f32;
+    }
+    if b.size.height > 0.0_f32 && h <= 0.0_f32 {
+        h = 1.0_f32;
+    }
+    return math_vec.Bounds.from_xywh(x0, y0, w, h);
+}
+
+@inline
+fn scale_border_edge(w: f32, scale: f32) -> f32 {
+    if w <= 0.0001_f32 {
+        return 0.0_f32;
+    }
+    let pw = math_vec.round_f32(w * scale);
+    return if pw < 1.0_f32 { 1.0_f32 } else { pw };
+}
+
+@inline
+fn scale_border_edges(e: math_vec.Edges, scale: f32) -> math_vec.Edges {
+    return math_vec.Edges.new(
+        scale_border_edge(e.top, scale),
+        scale_border_edge(e.right, scale),
+        scale_border_edge(e.bottom, scale),
+        scale_border_edge(e.left, scale),
+    );
+}
+
+@inline
+fn scale_corners(c: math_vec.Corners, scale: f32) -> math_vec.Corners {
+    return math_vec.Corners.new(
+        c.top_left * scale,
+        c.top_right * scale,
+        c.bottom_right * scale,
+        c.bottom_left * scale,
+    );
+}
+
+@inline
+fn inset_corners_edges(c: math_vec.Corners, top: f32, right: f32, bottom: f32, left: f32) -> math_vec.Corners {
+    return math_vec.Corners.new(
+        math_vec.max_f32(c.top_left - math_vec.max_f32(top, left), 0.0_f32),
+        math_vec.max_f32(c.top_right - math_vec.max_f32(top, right), 0.0_f32),
+        math_vec.max_f32(c.bottom_right - math_vec.max_f32(bottom, right), 0.0_f32),
+        math_vec.max_f32(c.bottom_left - math_vec.max_f32(bottom, left), 0.0_f32),
+    );
+}
+
+/// Phase 3 (`paint` — Hosted `Scene`): Emit physical-pixel-snapped SDF quads, drop shadows,
+/// `PolySprite` RGBA8 icons/thumbnails, `MonoSprite` R8 icons, underlines, and TrueType text
+/// into `eon_gpu.scene.Scene` at physical DPI scale `scale_in`.
+pub fn phase_paint_scene_scaled(
     alloc: *mut AllocCap,
     meta: *UiTreeMeta,
     styles: *[style.Style],
@@ -423,7 +529,10 @@ pub fn phase_paint_scene(
     prepaint: *[PrepaintItem],
     sc: *mut scene.Scene,
     text_eng: *mut lib.TextEngine,
+    scale_in: f32,
 ) -> !OutOfMemory {
+    let scale = if scale_in > 0.25_f32 { scale_in } else { 1.0_f32 };
+    text_eng.set_scale_factor(scale);
     // Render base layer (`z <= 0`), then overlay layers (`z > 0`) — O(visible) compacted scan!
     let pass_lim: u8 = if meta.has_overlays { 2_u8 } else { 1_u8 };
     var pass: u8 = 0_u8;
@@ -445,18 +554,21 @@ pub fn phase_paint_scene(
 
             let st = &styles[ni];
             let em = &elems[ni];
-            let b = pp.screen_bounds;
+            let b = to_phys_bounds(pp.screen_bounds, scale);
+            let clip_b = to_phys_bounds(pp.clip_bounds, scale);
+            let radii_p = scale_corners(st.radii, scale);
+            let alpha_mul = if st.disabled { st.opacity * 0.45_f32 } else { st.opacity };
 
-            sc.push_clip(pp.clip_bounds);
+            sc.push_clip(clip_b);
 
             // 1. Optional analytical Gaussian drop shadow
             if st.shadow.enabled && st.shadow.color.a > 0.001_f32 {
-                let sb = b.translate(st.shadow.offset_x, st.shadow.offset_y);
+                let sb = b.translate(st.shadow.offset_x * scale, st.shadow.offset_y * scale);
                 let scol = st.shadow.color.with_alpha(st.shadow.color.a * st.opacity);
-                try sc.push_shadow(alloc, sb, scol, st.radii, st.shadow.blur, st.shadow.spread);
+                try sc.push_shadow(alloc, sb, scol, radii_p, st.shadow.blur * scale, st.shadow.spread * scale);
             }
 
-            // 2. Rounded SDF background quad (solid or gradient) + per-edge border
+            // 2. Rounded SDF background quad (solid or gradient) + per-edge/dashed border + top specular
             let bg = resolve_bg(st, pp);
             let bc = resolve_border_color(st, pp);
             let has_border = bc.a > 0.001_f32 && (
@@ -470,33 +582,69 @@ pub fn phase_paint_scene(
             } else {
                 st.border_widths
             };
+            let eff_bw_p = scale_border_edges(eff_bw, scale);
             let draw_border = has_border || (pp.focused && st.has_focus_border);
-            if bg.a > 0.001_f32 || draw_border {
+            let has_top_spec = (st.quad_flags & scene.QUAD_FLAG_TOP_SPECULAR) != 0_u32;
+            if bg.a > 0.001_f32 || draw_border || has_top_spec {
+                let extra_flags = st.quad_flags & (~scene.QUAD_FLAG_GRADIENT_MASK);
                 if st.grad_flag != 0_u32 && !(pp.active && st.has_active_bg) && !(pp.hovered && st.has_hover_bg) {
                     let bg_end = st.bg_end.with_alpha(st.bg_end.a * st.opacity);
-                    try sc.push_gradient_rect(alloc, b, bg, bg_end, st.grad_flag, st.radii, bc, eff_bw);
+                    let qflags = (st.grad_flag & scene.QUAD_FLAG_GRADIENT_MASK) | extra_flags;
+                    try sc.push_gradient_rect_with_flags_scaled(alloc, b, bg, bg_end, qflags, radii_p, bc, eff_bw_p, scale);
                 } else {
-                    try sc.push_rect(alloc, b, bg, st.radii, bc, eff_bw);
+                    try sc.push_rect_with_flags_scaled(alloc, b, bg, radii_p, bc, eff_bw_p, extra_flags, scale);
                 }
             }
 
+            // Compute physical inner box directly from snapped `b` minus snapped border + rounded padding
+            // so inner sprites/icons NEVER overwrite snapped 1px physical borders at fractional DPI scales!
+            let pad_p = math_vec.Edges.new(
+                math_vec.round_f32(st.padding.top * scale),
+                math_vec.round_f32(st.padding.right * scale),
+                math_vec.round_f32(st.padding.bottom * scale),
+                math_vec.round_f32(st.padding.left * scale),
+            );
+            let in_t = eff_bw_p.top + pad_p.top;
+            let in_r = eff_bw_p.right + pad_p.right;
+            let in_b = eff_bw_p.bottom + pad_p.bottom;
+            let in_l = eff_bw_p.left + pad_p.left;
+            let inner_p = b.inset(math_vec.Edges.new(in_t, in_r, in_b, in_l));
+
             // 3. Optional solid/wavy underline
             if em.underline_enabled && em.underline_color.a > 0.001_f32 {
+                let ul_h = math_vec.max_f32(math_vec.round_f32(2.0_f32 * scale), 2.0_f32);
+                let ul_thick = math_vec.max_f32(math_vec.round_f32(1.5_f32 * scale), 1.0_f32);
                 let ub = math_vec.Bounds.from_xywh(
-                    b.origin.x + st.padding.left,
-                    b.bottom() - st.padding.bottom - 2.0_f32,
-                    math_vec.max_f32(b.size.width - st.padding.horizontal(), 0.0_f32),
-                    2.0_f32,
+                    b.origin.x + pad_p.left,
+                    b.bottom() - pad_p.bottom - ul_h,
+                    math_vec.max_f32(b.size.width - (pad_p.left + pad_p.right), 0.0_f32),
+                    ul_h,
                 );
-                try sc.push_underline(alloc, ub, em.underline_color, 1.5_f32, em.underline_wavy);
+                try sc.push_underline(alloc, ub, em.underline_color, ul_thick, em.underline_wavy);
             }
 
-            // 4. Optional native vector Eon wing logo (`div().eon_logo()`)
+            // 4. Optional RGBA8 `PolySprite` image/icon/thumbnail (`div().poly_sprite(...)`)
+            if em.poly_enabled {
+                let spr_radii = inset_corners_edges(radii_p, in_t, in_r, in_b, in_l);
+                let tint_col = em.poly_tint.with_alpha(em.poly_tint.a * alpha_mul);
+                if !inner_p.is_empty() && tint_col.a > 0.001_f32 {
+                    try sc.push_poly_sprite_ex(alloc, inner_p, em.poly_uv, tint_col, spr_radii, em.poly_flags, em.poly_atlas_id);
+                }
+            }
+
+            // 5. Optional R8 `MonoSprite` icon (`div().mono_icon(...)`)
+            if em.mono_icon_enabled {
+                let icol = em.mono_icon_color.with_alpha(em.mono_icon_color.a * alpha_mul);
+                if !inner_p.is_empty() && icol.a > 0.001_f32 {
+                    try sc.push_mono_sprite(alloc, inner_p, em.mono_icon_uv, icol);
+                }
+            }
+
+            // 6. Optional native vector Eon wing logo (`div().eon_logo()`)
             if em.brand_logo {
-                let inner = b.inset(st.padding).inset(st.border_widths);
                 let lcol = st.text_color.with_alpha(st.text_color.a * st.opacity);
                 var pts: [210]math_vec.Point = [math_vec.Point.zero(); 210];
-                let nv = icon.tessellate_wing_logo(&mut pts, inner);
+                let nv = icon.tessellate_wing_logo(&mut pts, inner_p);
                 let nlim = if nv <= 210_usize { nv } else { 210_usize };
                 var vi: usize = 0_usize;
                 while nlim >= 3_usize && vi <= nlim - 3_usize {
@@ -505,32 +653,43 @@ pub fn phase_paint_scene(
                 }
             }
 
-            // 5. Optional TrueType text run (aligned, ellipsis, or wrapped)
+            // 7. Optional TrueType text run (aligned, ellipsis, or wrapped).
+            // `eon_text` takes LOGICAL `(x, y, box_w, box_h, font_size)` and internally
+            // rasterizes & emits physical `MonoSprite` bounds scaled by `text_eng.scale_factor`!
             if em.text_len > 0_u32 {
                 let t0 = em.text_off.widen.[usize]();
                 let t1 = t0 +% em.text_len.widen.[usize]();
                 let tslice = text_pool.sub(t0, t1) catch { "".as_bytes() };
                 if tslice.len > 0_usize {
-                    let inner = b.inset(st.padding).inset(st.border_widths);
-                    let tc_mul = if st.disabled { st.opacity * 0.45_f32 } else { st.opacity };
-                    let tcol = st.text_color.with_alpha(st.text_color.a * tc_mul);
+                    let inner_log = pp.screen_bounds.inset(st.padding).inset(st.border_widths);
+                    let tcol = st.text_color.with_alpha(st.text_color.a * alpha_mul);
                     sc.push_clip(b);
                     if st.text_wrap {
                         _ = try text_eng.push_text_wrapped(
-                            alloc, sc, st.font_id, tslice, inner.origin.x, inner.origin.y,
-                            inner.size.width, st.font_size, tcol,
+                            alloc, sc, st.font_id, tslice, inner_log.origin.x, inner_log.origin.y,
+                            inner_log.size.width, st.font_size, tcol,
                         );
                     } else if st.text_ellipsis {
                         let m = text_eng.measure_bytes(st.font_id, tslice, st.font_size);
-                        let dy = inner.origin.y + (inner.size.height - m.line_height) * 0.5_f32;
+                        let dy = inner_log.origin.y + (inner_log.size.height - m.line_height) * 0.5_f32;
+                        let dx: f32 = if m.width <= inner_log.size.width {
+                            match st.text_align {
+                                .Left => inner_log.origin.x,
+                                .Center => inner_log.origin.x + (inner_log.size.width - m.width) * 0.5_f32,
+                                .Right => inner_log.origin.x + (inner_log.size.width - m.width),
+                            }
+                        } else {
+                            inner_log.origin.x
+                        };
+                        let avail_w = math_vec.max_f32(inner_log.origin.x + inner_log.size.width - dx, 0.0_f32);
                         _ = try text_eng.push_text_ellipsis(
-                            alloc, sc, st.font_id, tslice, inner.origin.x, dy,
-                            inner.size.width, st.font_size, tcol,
+                            alloc, sc, st.font_id, tslice, dx, dy,
+                            avail_w, st.font_size, tcol,
                         );
                     } else {
                         _ = try text_eng.push_text_aligned(
-                            alloc, sc, st.font_id, tslice, inner.origin.x, inner.origin.y,
-                            inner.size.width, inner.size.height, st.font_size, st.text_align, tcol,
+                            alloc, sc, st.font_id, tslice, inner_log.origin.x, inner_log.origin.y,
+                            inner_log.size.width, inner_log.size.height, st.font_size, st.text_align, tcol,
                         );
                     }
                     sc.pop_clip();
@@ -542,6 +701,24 @@ pub fn phase_paint_scene(
         }
         pass = pass +% 1_u8;
     }
+    return;
+}
+
+/// Phase 3 (`paint` — Hosted `Scene` at 1.0x scale; backwards-compatible entrypoint).
+pub fn phase_paint_scene(
+    alloc: *mut AllocCap,
+    meta: *UiTreeMeta,
+    styles: *[style.Style],
+    elems: *[ElemMeta],
+    text_pool: *[u8],
+    order_buf: *[u32],
+    prepaint: *[PrepaintItem],
+    sc: *mut scene.Scene,
+    text_eng: *mut lib.TextEngine,
+) -> !OutOfMemory {
+    try phase_paint_scene_scaled(
+        alloc, meta, styles, elems, text_pool, order_buf, prepaint, sc, text_eng, 1.0_f32,
+    );
     return;
 }
 
@@ -601,8 +778,8 @@ pub fn phase_paint_slices(
             }
             let st = &styles[ni];
             let em = &elems[ni];
-            let b = pp.screen_bounds;
-            let clip_v = pp.clip_bounds.to_clip_f32x4();
+            let b = scene.snap_bounds(pp.screen_bounds, 1.0_f32);
+            let clip_v = scene.snap_bounds(pp.clip_bounds, 1.0_f32).to_clip_f32x4();
 
             if st.shadow.enabled && st.shadow.color.a > 0.001_f32 && cnt.shadows < out_shadows.len {
                 let sb = b.translate(st.shadow.offset_x, st.shadow.offset_y);
@@ -634,9 +811,11 @@ pub fn phase_paint_slices(
             } else {
                 st.border_widths
             };
-            if (bg.a > 0.001_f32 || has_border || (pp.focused && st.has_focus_border)) && cnt.quads < out_quads.len {
+            let has_top_spec = (st.quad_flags & scene.QUAD_FLAG_TOP_SPECULAR) != 0_u32;
+            if (bg.a > 0.001_f32 || has_border || (pp.focused && st.has_focus_border) || has_top_spec) && cnt.quads < out_quads.len {
                 let use_grad = st.grad_flag != 0_u32 && !(pp.active && st.has_active_bg) && !(pp.hovered && st.has_hover_bg);
                 let bg_end = if use_grad { st.bg_end.with_alpha(st.bg_end.a * st.opacity) } else { bg };
+                let extra_flags = st.quad_flags & (~scene.QUAD_FLAG_GRADIENT_MASK);
                 out_quads[cnt.quads] = scene.Quad.{
                     bounds: b.to_f32x4(),
                     clip_mask: clip_v,
@@ -646,12 +825,32 @@ pub fn phase_paint_slices(
                     corner_radii: st.radii.to_f32x4(),
                     border_widths: eff_bw.to_f32x4(),
                     order: cnt.next_order,
-                    flags: if use_grad { st.grad_flag & scene.QUAD_FLAG_GRADIENT_MASK } else { 0_u32 },
+                    flags: (if use_grad { st.grad_flag & scene.QUAD_FLAG_GRADIENT_MASK } else { 0_u32 }) | extra_flags,
                     _pad0: 0_u32,
                     _pad1: 0_u32,
                 };
                 cnt.quads = cnt.quads +% 1_usize;
                 cnt.next_order = cnt.next_order +% 1_u32;
+            }
+
+            if em.mono_icon_enabled && cnt.sprites < out_sprites.len {
+                let inner = scene.snap_bounds(b.inset(st.padding).inset(st.border_widths), 1.0_f32);
+                let alpha_mul = if st.disabled { st.opacity * 0.45_f32 } else { st.opacity };
+                let icol = em.mono_icon_color.with_alpha(em.mono_icon_color.a * alpha_mul);
+                if !inner.is_empty() && icol.a > 0.001_f32 {
+                    out_sprites[cnt.sprites] = scene.MonoSprite.{
+                        bounds: inner.to_f32x4(),
+                        clip_mask: clip_v,
+                        uv_bounds: em.mono_icon_uv,
+                        color: icol.to_f32x4(),
+                        order: cnt.next_order,
+                        atlas_id: 0_u32,
+                        _pad0: 0_u32,
+                        _pad1: 0_u32,
+                    };
+                    cnt.sprites = cnt.sprites +% 1_usize;
+                    cnt.next_order = cnt.next_order +% 1_u32;
+                }
             }
 
             if em.underline_enabled && em.underline_color.a > 0.001_f32 && cnt.underlines < out_underlines.len {
@@ -700,8 +899,11 @@ pub fn phase_paint_slices(
                     let inner = b.inset(st.padding).inset(st.border_widths);
                     let tc_mul = if st.disabled { st.opacity * 0.45_f32 } else { st.opacity };
                     let tcol = st.text_color.with_alpha(st.text_color.a * tc_mul);
-                    let fdata = if st.font_id == lib.FONT_UI_MONO { mono_ttf } else { sans_ttf };
-                    let font_ref = if st.font_id == lib.FONT_UI_MONO { text_core.mono } else { text_core.sans };
+                    let is_mono_fid = st.font_id == lib.FONT_UI_MONO
+                        || st.font_id == lib.FONT_UI_MONO_MEDIUM
+                        || st.font_id == lib.FONT_UI_MONO_BOLD;
+                    let fdata = if is_mono_fid { mono_ttf } else { sans_ttf };
+                    let font_ref = if is_mono_fid { text_core.mono } else { text_core.sans };
                     let m = shaper.measure_line(&font_ref, fdata, tslice, st.font_size);
                     let draw_x = match st.text_align {
                         .Left => inner.origin.x,
@@ -845,6 +1047,14 @@ impl UiTree {
             underline_wavy: d.underline_wavy,
             underline_color: d.underline_color,
             brand_logo: d.brand_logo,
+            poly_enabled: d.poly_enabled,
+            poly_uv: d.poly_uv,
+            poly_tint: d.poly_tint,
+            poly_flags: d.poly_flags,
+            poly_atlas_id: d.poly_atlas_id,
+            mono_icon_enabled: d.mono_icon_enabled,
+            mono_icon_uv: d.mono_icon_uv,
+            mono_icon_color: d.mono_icon_color,
         });
         try self.rects.push(alloc, math_vec.Bounds.zero());
         try self.order_buf.push(alloc, 0_u32);
@@ -931,7 +1141,7 @@ impl UiTree {
         sc: *mut scene.Scene,
         text_eng: *mut lib.TextEngine,
     ) -> !OutOfMemory {
-        try phase_paint_scene(
+        try phase_paint_scene_scaled(
             alloc,
             &self.meta,
             self.styles.as_slice(),
@@ -941,6 +1151,29 @@ impl UiTree {
             self.prepaint.as_slice(),
             sc,
             text_eng,
+            1.0_f32,
+        );
+        return;
+    }
+
+    pub fn paint_scaled(
+        self: *Self,
+        alloc: *mut AllocCap,
+        sc: *mut scene.Scene,
+        text_eng: *mut lib.TextEngine,
+        scale: f32,
+    ) -> !OutOfMemory {
+        try phase_paint_scene_scaled(
+            alloc,
+            &self.meta,
+            self.styles.as_slice(),
+            self.elems.as_slice(),
+            self.text_pool.as_slice(),
+            self.order_buf.as_slice(),
+            self.prepaint.as_slice(),
+            sc,
+            text_eng,
+            scale,
         );
         return;
     }

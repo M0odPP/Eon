@@ -1,0 +1,924 @@
+module eon_dbus_tests.main;
+
+import core.col;
+import std.env;
+import std.rt;
+import eon_dbus.wire as wire;
+import eon_dbus.msg as msg;
+import eon_dbus.auth as auth;
+import eon_dbus.std_ifaces as ifaces;
+import eon_dbus.server as srv;
+import eon_dbus.lib as dbus;
+
+// ============================================================================
+// Comprehensive Verification Suite for `libs/eon_dbus`
+//   1. Wire encoder/decoder round-trip (LE & BE, all types, empty-array align)
+//   2. Nested UDisks2 `a{oa{sa{sv}}}` & `PropertiesChanged` (`sa{sv}as`) LE & BE
+//   3. Adversarial bounds/malformed/truncated/depth>64/oversized rejection
+//   4. Address parser (`unix:path=`, `unix:abstract=`, `;`, `%XX`, `,guid=`) & SASL hex
+//   5. Live private `dbus-daemon --session` client + server + `send_call_secret` 0x00 proof
+// ============================================================================
+
+fn fail(tag: *str) -> i32 {
+    rt.eprint_str("FAIL [eon_dbus]: ");
+    rt.eprint_str(tag);
+    rt.eprint_nl();
+    return 1_i32;
+}
+
+fn contains_sub(hay: *[u8], needle: *[u8]) -> bool @noalloc {
+    if needle.len == 0_usize {
+        return true;
+    }
+    if hay.len < needle.len {
+        return false;
+    }
+    let last = hay.len - needle.len;
+    var i: usize = 0_usize;
+    while i <= last {
+        var j: usize = 0_usize;
+        var ok = true;
+        while j < needle.len {
+            let idx = i +% j;
+            if idx >= hay.len || hay[idx] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j +% 1_usize;
+        }
+        if ok {
+            return true;
+        }
+        i = i +% 1_usize;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: Primitive & Alignment Round-Trip (LE + BE + Empty Array Edge Case)
+// ---------------------------------------------------------------------------
+
+fn test_wire_primitives_endian(alloc: *mut AllocCap, be: bool) -> bool {
+    var w = wire.WireWriter.init_with_endian(alloc, 256_usize, be) catch { return false; };
+    defer w.destroy(alloc);
+
+    w.write_u8(alloc, 0xA5_u8) catch { return false; };
+    w.write_u16(alloc, 0x1234_u16) catch { return false; };
+    w.write_i16(alloc, -12345_i16) catch { return false; };
+    w.write_u8(alloc, 0x7F_u8) catch { return false; };
+    w.write_bool(alloc, true) catch { return false; };
+    w.write_bool(alloc, false) catch { return false; };
+    w.write_i32(alloc, -987654321_i32) catch { return false; };
+    w.write_u32(alloc, 0xDEADBEEF_u32) catch { return false; };
+    w.write_u8(alloc, 0x01_u8) catch { return false; };
+    w.write_i64(alloc, -0x123456789ABCDEF_i64) catch { return false; };
+    w.write_u64(alloc, 0xFEDCBA9876543210_u64) catch { return false; };
+    w.write_f64(alloc, 3.141592653589793_f64) catch { return false; };
+    w.write_string(alloc, "Hello UTF-8: RixFiles".as_bytes()) catch { return false; };
+    w.write_object_path(alloc, "/org/freedesktop/UDisks2/block_devices/nvme0n1p2".as_bytes()) catch { return false; };
+    w.write_signature(alloc, "a{oa{sa{sv}}}".as_bytes()) catch { return false; };
+    w.write_unix_fd(alloc, 7_u32) catch { return false; };
+
+    let raw_bytes = w.as_slice();
+    var r = wire.WireReader.init(raw_bytes, be);
+
+    let v_y1 = r.read_u8() catch { return false; };
+    let v_q  = r.read_u16() catch { return false; };
+    let v_n  = r.read_i16() catch { return false; };
+    let v_y2 = r.read_u8() catch { return false; };
+    let v_b1 = r.read_bool() catch { return false; };
+    let v_b2 = r.read_bool() catch { return false; };
+    let v_i  = r.read_i32() catch { return false; };
+    let v_u  = r.read_u32() catch { return false; };
+    let v_y3 = r.read_u8() catch { return false; };
+    let v_x  = r.read_i64() catch { return false; };
+    let v_t  = r.read_u64() catch { return false; };
+    let v_d  = r.read_f64() catch { return false; };
+    let sp_s = r.read_string_span() catch { return false; };
+    let sp_o = r.read_object_path_span() catch { return false; };
+    let sp_g = r.read_signature_span() catch { return false; };
+    let v_h  = r.read_unix_fd() catch { return false; };
+
+    if !r.is_eof() { return false; }
+    if v_y1 != 0xA5_u8 || v_q != 0x1234_u16 || v_n != -12345_i16 { return false; }
+    if v_y2 != 0x7F_u8 || !v_b1 || v_b2 { return false; }
+    if v_i != -987654321_i32 || v_u != 0xDEADBEEF_u32 || v_y3 != 0x01_u8 { return false; }
+    if v_x != -0x123456789ABCDEF_i64 || v_t != 0xFEDCBA9876543210_u64 { return false; }
+    if v_d.bitcast.[u64]() != (3.141592653589793_f64).bitcast.[u64]() { return false; }
+    if !wire.bytes_eq(wire.span_slice(raw_bytes, sp_s), "Hello UTF-8: RixFiles".as_bytes()) { return false; }
+    if !wire.bytes_eq(wire.span_slice(raw_bytes, sp_o), "/org/freedesktop/UDisks2/block_devices/nvme0n1p2".as_bytes()) { return false; }
+    if !wire.bytes_eq(wire.span_slice(raw_bytes, sp_g), "a{oa{sa{sv}}}".as_bytes()) { return false; }
+    if v_h != 7_u32 { return false; }
+
+    // Also test skip_value over the entire primitive sequence!
+    var r2 = wire.WireReader.init(raw_bytes, be);
+    r2.skip_value("yqnybbiuyxtdsogh".as_bytes()) catch { return false; };
+    if !r2.is_eof() { return false; }
+    return true;
+}
+
+fn test_empty_array_alignment(alloc: *mut AllocCap) -> bool {
+    // At offset 0: empty `a(uu)` MUST occupy 8 bytes (4B len=0 + 4B alignment pad to 8!).
+    var w = wire.WireWriter.init(alloc, 32_usize) catch { return false; };
+    defer w.destroy(alloc);
+
+    let m = w.begin_array(alloc, 8_usize) catch { return false; };
+    w.end_array(m) catch { return false; };
+    if w.len() != 8_usize { return false; }
+    w.write_u8(alloc, 0xCC_u8) catch { return false; };
+    if w.len() != 9_usize { return false; }
+
+    let sl = w.as_slice();
+    if sl.len != 9_usize { return false; }
+    var i: usize = 0_usize;
+    while i < 8_usize {
+        if sl[i] != 0_u8 { return false; }
+        i = i +% 1_usize;
+    }
+    if sl[8_usize] != 0xCC_u8 { return false; }
+
+    var r = wire.WireReader.init(sl, false);
+    let end_pos = r.read_array_end(8_usize) catch { return false; };
+    if end_pos != 8_usize || r.pos != 8_usize { return false; }
+    let tail = r.read_u8() catch { return false; };
+    if tail != 0xCC_u8 || !r.is_eof() { return false; }
+
+    // Also test via `skip_value("a(uu)y")`
+    var r2 = wire.WireReader.init(sl, false);
+    r2.skip_value("a(uu)y".as_bytes()) catch { return false; };
+    if !r2.is_eof() { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: Nested `a{oa{sa{sv}}}` & `PropertiesChanged` (`sa{sv}as`) (LE & BE)
+// ---------------------------------------------------------------------------
+
+fn test_nested_managed_objects_endian(alloc: *mut AllocCap, be: bool) -> bool {
+    var w = wire.WireWriter.init_with_endian(alloc, 512_usize, be) catch { return false; };
+    defer w.destroy(alloc);
+
+    let outer = w.begin_array(alloc, 8_usize) catch { return false; };
+
+    // Object 1: /org/freedesktop/UDisks2/block_devices/sda1
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_object_path(alloc, "/org/freedesktop/UDisks2/block_devices/sda1".as_bytes()) catch { return false; };
+    let ifaces1 = w.begin_array(alloc, 8_usize) catch { return false; };
+    // Interface 1a: Block
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_string(alloc, "org.freedesktop.UDisks2.Block".as_bytes()) catch { return false; };
+    let props1a = w.begin_array(alloc, 8_usize) catch { return false; };
+    w.write_dict_entry_sv_str(alloc, "IdLabel".as_bytes(), "MyUSB".as_bytes()) catch { return false; };
+    w.write_dict_entry_sv_bool(alloc, "HintSystem".as_bytes(), false) catch { return false; };
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_string(alloc, "Size".as_bytes()) catch { return false; };
+    w.write_variant_u64(alloc, 500_107_862_016_u64) catch { return false; };
+    w.end_dict_entry();
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_string(alloc, "Device".as_bytes()) catch { return false; };
+    w.write_variant_header(alloc, "ay".as_bytes()) catch { return false; };
+    w.write_byte_array(alloc, "/dev/sda1".as_bytes()) catch { return false; };
+    w.end_dict_entry();
+    w.end_array(props1a) catch { return false; };
+    w.end_dict_entry();
+    // Interface 1b: Filesystem (nested `aay`!)
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_string(alloc, "org.freedesktop.UDisks2.Filesystem".as_bytes()) catch { return false; };
+    let props1b = w.begin_array(alloc, 8_usize) catch { return false; };
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_string(alloc, "MountPoints".as_bytes()) catch { return false; };
+    w.write_variant_header(alloc, "aay".as_bytes()) catch { return false; };
+    let mps = w.begin_array(alloc, 4_usize) catch { return false; };
+    w.write_byte_array(alloc, "/run/media/user/MyUSB".as_bytes()) catch { return false; };
+    w.end_array(mps) catch { return false; };
+    w.end_dict_entry();
+    w.end_array(props1b) catch { return false; };
+    w.end_dict_entry();
+    w.end_array(ifaces1) catch { return false; };
+    w.end_dict_entry();
+
+    // Object 2: /org/freedesktop/UDisks2/block_devices/nvme0n1p2 (Encrypted)
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_object_path(alloc, "/org/freedesktop/UDisks2/block_devices/nvme0n1p2".as_bytes()) catch { return false; };
+    let ifaces2 = w.begin_array(alloc, 8_usize) catch { return false; };
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_string(alloc, "org.freedesktop.UDisks2.Encrypted".as_bytes()) catch { return false; };
+    let props2 = w.begin_array(alloc, 8_usize) catch { return false; };
+    w.begin_dict_entry(alloc) catch { return false; };
+    w.write_string(alloc, "CleartextDevice".as_bytes()) catch { return false; };
+    w.write_variant_object_path(alloc, "/".as_bytes()) catch { return false; };
+    w.end_dict_entry();
+    w.end_array(props2) catch { return false; };
+    w.end_dict_entry();
+    w.end_array(ifaces2) catch { return false; };
+    w.end_dict_entry();
+
+    w.end_array(outer) catch { return false; };
+
+    // Wrap into full DbusMessage (LE or BE!), serialize -> peek -> parse -> verify!
+    var m = msg.DbusMessage.new_method_return(
+        alloc,
+        42_u32,
+        ":1.99".as_bytes(),
+        "a{oa{sa{sv}}}".as_bytes(),
+        w.as_slice(),
+    ) catch { return false; };
+    defer m.destroy(alloc);
+    m.big_endian = be;
+
+    var wire_frame = col.DynBuf.[u8].init(alloc, 512_usize) catch { return false; };
+    defer wire_frame.destroy(alloc);
+    msg.serialize_message(alloc, &m, 77_u32, &mut wire_frame) catch { return false; };
+
+    let peek = msg.peek_frame(wire_frame.as_slice(), wire.MAX_MSG_BYTES) catch { return false; };
+    if !peek.ready || peek.total_len != wire_frame.len() || peek.big_endian != be || peek.serial != 77_u32 {
+        return false;
+    }
+
+    let parsed = msg.parse_message(alloc, wire_frame.as_slice(), wire.MAX_MSG_BYTES) catch { return false; };
+    defer parsed.destroy(alloc);
+    if parsed.reply_serial != 42_u32 || parsed.big_endian != be {
+        return false;
+    }
+    let obj_count = ifaces.count_managed_objects(&parsed) catch { return false; };
+    if obj_count != 2_usize {
+        return false;
+    }
+    var r = parsed.body_reader();
+    r.skip_value("a{oa{sa{sv}}}".as_bytes()) catch { return false; };
+    if !r.is_eof() { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: Adversarial Bounds, Depth > 64, Malformed & Oversized Rejections
+// ---------------------------------------------------------------------------
+
+fn expect_invalid_sig(sig: *[u8]) -> bool {
+    let ok = wire.validate_signature(sig) catch { return true; };
+    _ = ok;
+    return false;
+}
+
+fn expect_invalid_path(path: *[u8]) -> bool {
+    let ok = wire.validate_object_path(path) catch { return true; };
+    _ = ok;
+    return false;
+}
+
+fn expect_peek_err(buf: *[u8]) -> bool {
+    _ = msg.peek_frame(buf, wire.MAX_MSG_BYTES) catch { return true; };
+    return false;
+}
+
+fn expect_bool_err(buf: *[u8]) -> bool {
+    var r = wire.WireReader.init(buf, false);
+    _ = r.read_bool() catch { return true; };
+    return false;
+}
+
+fn expect_u32_after_u8_err(buf: *[u8]) -> bool {
+    var r = wire.WireReader.init(buf, false);
+    _ = r.read_u8() catch { return false; };
+    _ = r.read_u32() catch { return true; };
+    return false;
+}
+
+fn expect_str_err(buf: *[u8]) -> bool {
+    var r = wire.WireReader.init(buf, false);
+    _ = r.read_string_span() catch { return true; };
+    return false;
+}
+
+fn test_adversarial_bounds(alloc: *mut AllocCap) -> bool {
+    // 1. Oversized message rejected at peek_frame BEFORE full frame read!
+    var fake_hdr: [16]u8 = [0_u8; 16];
+    fake_hdr[0_usize] = b'l';
+    fake_hdr[1_usize] = 1_u8;
+    fake_hdr[2_usize] = 0_u8;
+    fake_hdr[3_usize] = 1_u8;
+    // body_len = 20_000_000 (> 16 MiB)
+    wire.patch_u32_at(&mut fake_hdr, 4_usize, 20_000_000_u32, false);
+    wire.patch_u32_at(&mut fake_hdr, 8_usize, 1_u32, false);
+    wire.patch_u32_at(&mut fake_hdr, 12_usize, 0_u32, false);
+    if !expect_peek_err(&fake_hdr) { return false; }
+
+    // 2. Serial == 0 rejected
+    wire.patch_u32_at(&mut fake_hdr, 4_usize, 0_u32, false);
+    wire.patch_u32_at(&mut fake_hdr, 8_usize, 0_u32, false);
+    if !expect_peek_err(&fake_hdr) { return false; }
+
+    // 3. Truncated (< 16B) returns ready == false on peek and error on parse_message
+    let short_hdr: [8]u8 = [b'l', 1_u8, 0_u8, 1_u8, 0_u8, 0_u8, 0_u8, 0_u8];
+    let pshort = msg.peek_frame(&short_hdr, wire.MAX_MSG_BYTES) catch { return false; };
+    if pshort.ready { return false; }
+    let mshort = msg.parse_message(alloc, &short_hdr, wire.MAX_MSG_BYTES) catch {
+        return true;
+    };
+    mshort.destroy(alloc);
+    return false;
+}
+
+fn test_adversarial_depth_and_types(alloc: *mut AllocCap) -> bool {
+    // 1. Depth == 64 arrays valid; Depth == 65 arrays rejected!
+    var sig64: [65]u8 = [b'a'; 65];
+    sig64[64_usize] = b'y';
+    wire.validate_signature(&sig64) catch { return false; };
+
+    var sig65: [66]u8 = [b'a'; 66];
+    sig65[65_usize] = b'y';
+    if !expect_invalid_sig(&sig65) { return false; }
+
+    // 2. Depth == 65 structs `(((...y...)))` rejected!
+    var st65: [131]u8 = [0_u8; 131];
+    var i: usize = 0_usize;
+    while i < 65_usize {
+        st65[i] = b'(';
+        st65[66_usize +% i] = b')';
+        i = i +% 1_usize;
+    }
+    st65[65_usize] = b'y';
+    if !expect_invalid_sig(&st65) { return false; }
+
+    // 3. 65 nested runtime variants rejected by WireReader.skip_variant!
+    var vw = wire.WireWriter.init(alloc, 256_usize) catch { return false; };
+    defer vw.destroy(alloc);
+    var d: usize = 0_usize;
+    while d < 65_usize {
+        vw.write_variant_header(alloc, "v".as_bytes()) catch { return false; };
+        d = d +% 1_usize;
+    }
+    vw.write_variant_u8(alloc, 42_u8) catch { return false; };
+    var vr = wire.WireReader.init(vw.as_slice(), false);
+    var rejected_vdepth = false;
+    vr.skip_variant() catch { rejected_vdepth = true; };
+    if !rejected_vdepth { return false; }
+
+    // 4. Invalid signatures & object paths
+    if !expect_invalid_sig("()".as_bytes()) { return false; }
+    if !expect_invalid_sig("{sv}".as_bytes()) { return false; }
+    if !expect_invalid_sig("a{a{sv}u}".as_bytes()) { return false; }
+    if !expect_invalid_sig("(uu".as_bytes()) { return false; }
+    if !expect_invalid_sig("z".as_bytes()) { return false; }
+
+    if !expect_invalid_path("".as_bytes()) { return false; }
+    if !expect_invalid_path("no/leading".as_bytes()) { return false; }
+    if !expect_invalid_path("/trailing/".as_bytes()) { return false; }
+    if !expect_invalid_path("/double//slash".as_bytes()) { return false; }
+    if !expect_invalid_path("/bad-char".as_bytes()) { return false; }
+
+    // 5. Invalid bool (value 2) rejected
+    let bad_bool: [4]u8 = [2_u8, 0_u8, 0_u8, 0_u8];
+    if !expect_bool_err(&bad_bool) { return false; }
+
+    // 6. Non-zero alignment padding rejected
+    let bad_pad: [8]u8 = [0x01_u8, 0xFF_u8, 0x00_u8, 0x00_u8, 0x2A_u8, 0x00_u8, 0x00_u8, 0x00_u8];
+    if !expect_u32_after_u8_err(&bad_pad) { return false; }
+
+    // 7. Invalid UTF-8 (overlong 0xC0 0xAF) & embedded NUL rejected
+    let bad_utf8: [7]u8 = [2_u8, 0_u8, 0_u8, 0_u8, 0xC0_u8, 0xAF_u8, 0_u8];
+    if !expect_str_err(&bad_utf8) { return false; }
+
+    let bad_nul: [8]u8 = [3_u8, 0_u8, 0_u8, 0_u8, b'a', 0_u8, b'b', 0_u8];
+    if !expect_str_err(&bad_nul) { return false; }
+
+    // 8. Unknown header field (code 42) gracefully skipped per D-Bus spec!
+    var hw = wire.WireWriter.init(alloc, 128_usize) catch { return false; };
+    defer hw.destroy(alloc);
+    hw.write_u8(alloc, b'l') catch { return false; };
+    hw.write_u8(alloc, 2_u8) catch { return false; }; // MethodReturn
+    hw.write_u8(alloc, 0_u8) catch { return false; };
+    hw.write_u8(alloc, 1_u8) catch { return false; };
+    hw.write_u32(alloc, 0_u32) catch { return false; }; // body_len = 0
+    hw.write_u32(alloc, 5_u32) catch { return false; }; // serial = 5
+    let farr = hw.begin_array(alloc, 8_usize) catch { return false; };
+    // Field 5: REPLY_SERIAL = 3
+    hw.begin_struct(alloc) catch { return false; };
+    hw.write_u8(alloc, msg.FIELD_REPLY_SERIAL) catch { return false; };
+    hw.write_variant_u32(alloc, 3_u32) catch { return false; };
+    hw.end_struct();
+    // Unknown field 42: variant string
+    hw.begin_struct(alloc) catch { return false; };
+    hw.write_u8(alloc, 42_u8) catch { return false; };
+    hw.write_variant_string(alloc, "future-hdr".as_bytes()) catch { return false; };
+    hw.end_struct();
+    hw.end_array(farr) catch { return false; };
+    hw.align_to(alloc, 8_usize) catch { return false; };
+
+    let parsed_u = msg.parse_message(alloc, hw.as_slice(), wire.MAX_MSG_BYTES) catch { return false; };
+    defer parsed_u.destroy(alloc);
+    if parsed_u.reply_serial != 3_u32 || parsed_u.serial != 5_u32 { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: Address Parser & SASL EXTERNAL Hex Encoding
+// ---------------------------------------------------------------------------
+
+fn test_addr_and_sasl(alloc: *mut AllocCap) -> bool {
+    // 1. Standard unix:path
+    let a1 = dbus.parse_dbus_addr(alloc, "unix:path=/run/dbus/system_bus_socket".as_bytes()) catch { return false; };
+    defer a1.destroy(alloc);
+    if a1.is_abstract || !wire.bytes_eq(a1.sock_path.as_slice(), "/run/dbus/system_bus_socket".as_bytes()) {
+        return false;
+    }
+
+    // 2. Escaped unix:path with ,guid=
+    let a2 = dbus.parse_dbus_addr(alloc, "unix:path=/tmp/my%20bus%2Csock,guid=0123abcd".as_bytes()) catch { return false; };
+    defer a2.destroy(alloc);
+    if a2.is_abstract
+        || !wire.bytes_eq(a2.sock_path.as_slice(), "/tmp/my bus,sock".as_bytes())
+        || !wire.bytes_eq(a2.guid.as_slice(), "0123abcd".as_bytes())
+    {
+        return false;
+    }
+
+    // 3. unix:abstract= prepends 0x00 for std.net.UnixStream.connect_path!
+    let a3 = dbus.parse_dbus_addr(alloc, "unix:abstract=/tmp/dbus-AbC123,guid=deadbeef".as_bytes()) catch { return false; };
+    defer a3.destroy(alloc);
+    let sp3 = a3.sock_path.as_slice();
+    if !a3.is_abstract || sp3.len != 17_usize || sp3[0_usize] != 0_u8 {
+        return false;
+    }
+    let sub3 = sp3.sub(1_usize, sp3.len) catch { return false; };
+    if !wire.bytes_eq(sub3, "/tmp/dbus-AbC123".as_bytes()) { return false; }
+    if !wire.bytes_eq(a3.guid.as_slice(), "deadbeef".as_bytes()) { return false; }
+
+    // 4. Multi-address list separated by `;` skips tcp: and takes unix:abstract=
+    let a4 = dbus.parse_dbus_addr(
+        alloc,
+        "tcp:host=127.0.0.1,port=9999;unix:abstract=/tmp/dbus-multi,guid=4242".as_bytes(),
+    ) catch { return false; };
+    defer a4.destroy(alloc);
+    if !a4.is_abstract || !wire.bytes_eq(a4.guid.as_slice(), "4242".as_bytes()) { return false; }
+
+    // 5. Reject malformed / unsupported addresses
+    if !expect_addr_err(alloc, "".as_bytes()) { return false; }
+    if !expect_addr_err(alloc, "unix:path=/tmp/bad%ZZ".as_bytes()) { return false; }
+    if !expect_addr_err(alloc, "unix:path=/tmp/a%00b".as_bytes()) { return false; }
+    if !expect_addr_err(alloc, "unix:path=/a,abstract=/b".as_bytes()) { return false; }
+    if !expect_addr_err(alloc, "tcp:host=localhost,port=1234".as_bytes()) { return false; }
+    return test_sasl_hex_only();
+}
+
+fn expect_addr_err(alloc: *mut AllocCap, addr: *[u8]) -> bool {
+    let parsed = dbus.parse_dbus_addr(alloc, addr) catch { return true; };
+    parsed.destroy(alloc);
+    return false;
+}
+
+fn test_sasl_hex_only() -> bool {
+    var buf: [32]u8 = [0_u8; 32];
+    let n0 = auth.encode_uid_sasl_hex(0_u32, &mut buf);
+    let s0 = buf.sub(0_usize, n0) catch { return false; };
+    if !wire.bytes_eq(s0, "30".as_bytes()) { return false; }
+
+    let n1000 = auth.encode_uid_sasl_hex(1000_u32, &mut buf);
+    let s1000 = buf.sub(0_usize, n1000) catch { return false; };
+    if !wire.bytes_eq(s1000, "31303030".as_bytes()) { return false; }
+
+    var cmd: [64]u8 = [0_u8; 64];
+    let cn = auth.build_auth_external_cmd(1000_u32, &mut cmd);
+    let csl = cmd.sub(0_usize, cn) catch { return false; };
+    if !wire.bytes_eq(csl, "AUTH EXTERNAL 31303030\r\n".as_bytes()) { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: Live Private `dbus-daemon --session` Client + Server + Secret Proof
+// ---------------------------------------------------------------------------
+
+fn recv_next_method_call(
+    alloc: *mut AllocCap,
+    conn: *mut dbus.DbusConn,
+) -> ?msg.DbusMessage {
+    var tries: usize = 0_usize;
+    while tries < 20_usize {
+        let opt = conn.wait_message(alloc, 2000_i32) catch { return null; };
+        if let m = opt {
+            if m.msg_type == .MethodCall {
+                return m;
+            }
+            // Skip bus daemon signals like NameAcquired
+            m.destroy(alloc);
+        }
+        tries = tries +% 1_usize;
+    }
+    return null;
+}
+
+fn handle_fm_show_items(alloc: *mut AllocCap, server: *mut dbus.DbusConn, got_fm: msg.DbusMessage) -> bool {
+    defer got_fm.destroy(alloc);
+    if srv.match_service_call(&got_fm) != .FmShowItems {
+        return false;
+    }
+    var uris_flat = col.DynBuf.[u8].init(alloc, 64_usize) catch { return false; };
+    defer uris_flat.destroy(alloc);
+    var uri_spans = col.DynBuf.[wire.ByteSpan].init(alloc, 4_usize) catch { return false; };
+    defer uri_spans.destroy(alloc);
+    var startup_id = col.DynBuf.[u8].init(alloc, 32_usize) catch { return false; };
+    defer startup_id.destroy(alloc);
+    srv.decode_fm_call(alloc, &got_fm, &mut uris_flat, &mut uri_spans, &mut startup_id) catch { return false; };
+    let spans = uri_spans.as_slice();
+    if spans.len != 1_usize { return false; }
+    let sp0 = spans[0_usize];
+    if !wire.bytes_eq(wire.span_slice(uris_flat.as_slice(), sp0), "file:///home/user/test.txt".as_bytes()) {
+        return false;
+    }
+    if !wire.bytes_eq(startup_id.as_slice(), "rix-startup-42".as_bytes()) {
+        return false;
+    }
+    let empty_b: [0]u8 = [];
+    _ = server.send_reply(alloc, got_fm.serial, got_fm.sender.as_slice(), &empty_b, &empty_b) catch {
+        return false;
+    };
+    return true;
+}
+
+fn handle_app_open(alloc: *mut AllocCap, server: *mut dbus.DbusConn, got_app: msg.DbusMessage) -> bool {
+    defer got_app.destroy(alloc);
+    if srv.match_service_call(&got_app) != .AppOpen {
+        return false;
+    }
+    var uris_flat = col.DynBuf.[u8].init(alloc, 64_usize) catch { return false; };
+    defer uris_flat.destroy(alloc);
+    var uri_spans = col.DynBuf.[wire.ByteSpan].init(alloc, 4_usize) catch { return false; };
+    defer uri_spans.destroy(alloc);
+    srv.decode_app_open(alloc, &got_app, &mut uris_flat, &mut uri_spans) catch { return false; };
+    let spans = uri_spans.as_slice();
+    if spans.len != 1_usize { return false; }
+    let sp0 = spans[0_usize];
+    if !wire.bytes_eq(wire.span_slice(uris_flat.as_slice(), sp0), "file:///tmp/demo-folder".as_bytes()) {
+        return false;
+    }
+    let empty_b: [0]u8 = [];
+    _ = server.send_reply(alloc, got_app.serial, got_app.sender.as_slice(), &empty_b, &empty_b) catch {
+        return false;
+    };
+    return true;
+}
+
+fn handle_introspect(alloc: *mut AllocCap, server: *mut dbus.DbusConn, got_intro: msg.DbusMessage) -> bool {
+    defer got_intro.destroy(alloc);
+    if srv.match_service_call(&got_intro) != .Introspect { return false; }
+    let xml_body = srv.encode_default_introspect_reply_body(alloc) catch { return false; };
+    defer xml_body.destroy(alloc);
+    _ = server.send_reply(alloc, got_intro.serial, got_intro.sender.as_slice(), "s".as_bytes(), xml_body.as_slice()) catch {
+        return false;
+    };
+    return true;
+}
+
+fn test_live_dbus_daemon(alloc: *mut AllocCap, net_cap: *NetCap) -> bool {
+    // Require DBUS_SESSION_BUS_ADDRESS pointing at our temporary private dbus-daemon!
+    var env_addr = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+    defer env_addr.destroy(alloc);
+    let has_bus = env.getenv_bytes(alloc, "DBUS_SESSION_BUS_ADDRESS".as_bytes(), &mut env_addr) catch {
+        return false;
+    };
+    if !has_bus || env_addr.len() == 0_usize {
+        rt.eprint_str("ERROR: DBUS_SESSION_BUS_ADDRESS not set for live dbus-daemon test!\n");
+        return false;
+    }
+
+    // Connect TWO independent DbusConn instances: `server` and `client`!
+    var server = dbus.DbusConn.connect(alloc, net_cap, .Session) catch { return false; };
+    defer server.destroy(alloc);
+    var client = dbus.DbusConn.connect(alloc, net_cap, .Session) catch { return false; };
+    defer client.destroy(alloc);
+
+    if server.unique_name().len == 0_usize || client.unique_name().len == 0_usize {
+        return false;
+    }
+    if wire.bytes_eq(server.unique_name(), client.unique_name()) {
+        return false;
+    }
+    if server.server_guid().len == 0_usize {
+        return false;
+    }
+
+    // 5a. Server acquires well-known name `org.rixde.Files.Test` -> PRIMARY_OWNER (1)
+    let svc_name = "org.rixde.Files.Test".as_bytes();
+    let req1 = server.request_name(alloc, svc_name, ifaces.NAME_FLAG_DO_NOT_QUEUE) catch { return false; };
+    if req1 != ifaces.REQUEST_NAME_REPLY_PRIMARY_OWNER {
+        return false;
+    }
+    // Second client requesting same name with DO_NOT_QUEUE -> EXISTS (3)
+    let req2 = client.request_name(alloc, svc_name, ifaces.NAME_FLAG_DO_NOT_QUEUE) catch { return false; };
+    if req2 != ifaces.REQUEST_NAME_REPLY_EXISTS {
+        return false;
+    }
+
+    // 5b. Client calls `org.freedesktop.FileManager1.ShowItems` -> Server handles & replies!
+    let fm_call = srv.build_fm_show_items(
+        alloc,
+        svc_name,
+        "file:///home/user/test.txt".as_bytes(),
+        "rix-startup-42".as_bytes(),
+    ) catch { return false; };
+    let fm_serial = client.send_call(alloc, &fm_call) catch {
+        fm_call.destroy(alloc);
+        return false;
+    };
+    fm_call.destroy(alloc);
+
+    let got_fm_opt = recv_next_method_call(alloc, &mut server);
+    if let got_fm = got_fm_opt {
+        if !handle_fm_show_items(alloc, &mut server, got_fm) { return false; }
+    } else {
+        return false;
+    }
+
+    let fm_reply = client.wait_reply(alloc, fm_serial, 2000_i32) catch { return false; };
+    let fm_ok = fm_reply.msg_type == .MethodReturn && fm_reply.reply_serial == fm_serial;
+    fm_reply.destroy(alloc);
+    if !fm_ok { return false; }
+
+    // 5c. Client calls `org.freedesktop.Application.Open` -> Server handles & replies!
+    let app_call = srv.build_app_open_single(
+        alloc,
+        svc_name,
+        "/org/rixde/Files".as_bytes(),
+        "file:///tmp/demo-folder".as_bytes(),
+    ) catch { return false; };
+    let app_serial = client.send_call(alloc, &app_call) catch {
+        app_call.destroy(alloc);
+        return false;
+    };
+    app_call.destroy(alloc);
+
+    let got_app_opt = recv_next_method_call(alloc, &mut server);
+    if let got_app = got_app_opt {
+        if !handle_app_open(alloc, &mut server, got_app) { return false; }
+    } else {
+        return false;
+    }
+
+    let app_reply = client.wait_reply(alloc, app_serial, 2000_i32) catch { return false; };
+    let app_ok = app_reply.msg_type == .MethodReturn && app_reply.reply_serial == app_serial;
+    app_reply.destroy(alloc);
+    if !app_ok { return false; }
+
+    // 5d. Client calls `org.freedesktop.DBus.Introspectable.Introspect` -> Server replies XML!
+    let intro_call = ifaces.build_introspect(alloc, svc_name, "/org/rixde/Files".as_bytes()) catch { return false; };
+    let intro_serial = client.send_call(alloc, &intro_call) catch {
+        intro_call.destroy(alloc);
+        return false;
+    };
+    intro_call.destroy(alloc);
+
+    let got_intro_opt = recv_next_method_call(alloc, &mut server);
+    if let got_intro = got_intro_opt {
+        if !handle_introspect(alloc, &mut server, got_intro) { return false; }
+    } else {
+        return false;
+    }
+
+    let intro_reply = client.wait_reply(alloc, intro_serial, 2000_i32) catch { return false; };
+    defer intro_reply.destroy(alloc);
+    var xml_out = col.DynBuf.[u8].init(alloc, 256_usize) catch { return false; };
+    defer xml_out.destroy(alloc);
+    ifaces.decode_string_reply(alloc, &intro_reply, &mut xml_out) catch { return false; };
+    if !contains_sub(xml_out.as_slice(), "org.freedesktop.FileManager1".as_bytes()) { return false; }
+    if !contains_sub(xml_out.as_slice(), "org.freedesktop.Application".as_bytes()) { return false; }
+
+    // 5e. Server `send_error` round-trip!
+    let empty_b2: [0]u8 = [];
+    let unk_call = msg.DbusMessage.new_method_call(
+        alloc,
+        svc_name,
+        "/org/rixde/Files".as_bytes(),
+        "org.rixde.Files.Debug".as_bytes(),
+        "NoSuchMethod".as_bytes(),
+        &empty_b2,
+        &empty_b2,
+    ) catch { return false; };
+    let unk_serial = client.send_call(alloc, &unk_call) catch {
+        unk_call.destroy(alloc);
+        return false;
+    };
+    unk_call.destroy(alloc);
+
+    let got_unk_opt = recv_next_method_call(alloc, &mut server);
+    if let got_unk = got_unk_opt {
+        defer got_unk.destroy(alloc);
+        if srv.match_service_call(&got_unk) != .Unknown { return false; }
+        _ = server.send_error(
+            alloc,
+            got_unk.serial,
+            got_unk.sender.as_slice(),
+            "org.freedesktop.DBus.Error.UnknownMethod".as_bytes(),
+            "Method not supported".as_bytes(),
+        ) catch { return false; };
+    } else {
+        return false;
+    }
+
+    let err_reply = client.wait_reply(alloc, unk_serial, 2000_i32) catch { return false; };
+    defer err_reply.destroy(alloc);
+    if err_reply.msg_type != .Error { return false; }
+    if !wire.bytes_eq(err_reply.error_name.as_slice(), "org.freedesktop.DBus.Error.UnknownMethod".as_bytes()) {
+        return false;
+    }
+    var err_txt = col.DynBuf.[u8].init(alloc, 32_usize) catch { return false; };
+    defer err_txt.destroy(alloc);
+    ifaces.decode_error_text(alloc, &err_reply, &mut err_txt) catch { return false; };
+    if !wire.bytes_eq(err_txt.as_slice(), "Method not supported".as_bytes()) { return false; }
+
+    // 5f. LIVE `AddMatch` + `PropertiesChanged` signal delivery!
+    client.add_match(
+        alloc,
+        "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'".as_bytes(),
+    ) catch { return false; };
+    var sw = wire.WireWriter.init(alloc, 128_usize) catch { return false; };
+    defer sw.destroy(alloc);
+    sw.write_string(alloc, "org.freedesktop.UDisks2.Filesystem".as_bytes()) catch { return false; };
+    let changed = sw.begin_array(alloc, 8_usize) catch { return false; };
+    sw.write_dict_entry_sv_str(alloc, "Label".as_bytes(), "BackupDrive".as_bytes()) catch { return false; };
+    sw.end_array(changed) catch { return false; };
+    let inval = sw.begin_array(alloc, 4_usize) catch { return false; };
+    sw.end_array(inval) catch { return false; };
+
+    let sig_msg = msg.DbusMessage.new_signal(
+        alloc,
+        "/org/freedesktop/UDisks2/block_devices/sda1".as_bytes(),
+        "org.freedesktop.DBus.Properties".as_bytes(),
+        "PropertiesChanged".as_bytes(),
+        "sa{sv}as".as_bytes(),
+        sw.as_slice(),
+    ) catch { return false; };
+    _ = server.send_call(alloc, &sig_msg) catch {
+        sig_msg.destroy(alloc);
+        return false;
+    };
+    sig_msg.destroy(alloc);
+
+    var got_sig = false;
+    var stries: usize = 0_usize;
+    while stries < 16_usize && !got_sig {
+        let sopt = client.wait_message(alloc, 2000_i32) catch { return false; };
+        if let sm = sopt {
+            if sm.msg_type == .Signal && wire.bytes_eq(sm.member.as_slice(), "PropertiesChanged".as_bytes()) {
+                var sr = sm.body_reader();
+                sr.skip_value("sa{sv}as".as_bytes()) catch {
+                    sm.destroy(alloc);
+                    return false;
+                };
+                if sr.is_eof() {
+                    got_sig = true;
+                }
+            }
+            sm.destroy(alloc);
+        }
+        stries = stries +% 1_usize;
+    }
+    if !got_sig { return false; }
+
+    // 5g. MANDATORY `send_call_secret` 0x00 ZEROIZATION PROOF (Live Wire Round-Trip!)
+    let secret_pass = "RixFiles-LUKS-TopSecret-99887766!".as_bytes();
+    var sec_w = wire.WireWriter.init(alloc, 96_usize) catch { return false; };
+    sec_w.write_string(alloc, secret_pass) catch {
+        sec_w.wipe_and_destroy(alloc);
+        return false;
+    };
+    sec_w.write_empty_vardict(alloc) catch {
+        sec_w.wipe_and_destroy(alloc);
+        return false;
+    };
+    let sec_msg = msg.DbusMessage.new_method_call(
+        alloc,
+        svc_name,
+        "/org/freedesktop/UDisks2/block_devices/sda2".as_bytes(),
+        "org.freedesktop.UDisks2.Encrypted".as_bytes(),
+        "Unlock".as_bytes(),
+        "sa{sv}".as_bytes(),
+        sec_w.as_slice(),
+    ) catch {
+        sec_w.wipe_and_destroy(alloc);
+        return false;
+    };
+    sec_w.wipe_and_destroy(alloc);
+
+    let sec_serial = client.send_call_secret(alloc, &sec_msg) catch {
+        sec_msg.wipe_and_destroy(alloc);
+        return false;
+    };
+    sec_msg.wipe_and_destroy(alloc);
+
+    // PROOF: `tx_buf` holds the exact serialized frame length (> 120B) AND 100% of bytes are 0x00!
+    if client.has_pending_tx() {
+        return false;
+    }
+    let tx_after = client.tx_buf_slice();
+    if tx_after.len < 120_usize {
+        return false;
+    }
+    var zi: usize = 0_usize;
+    while zi < tx_after.len {
+        if tx_after[zi] != 0_u8 {
+            return false;
+        }
+        zi = zi +% 1_usize;
+    }
+
+    // Server receives the live secret call, verifies payload arrived intact, wipes & replies!
+    let got_sec_opt = recv_next_method_call(alloc, &mut server);
+    if let got_sec = got_sec_opt {
+        var rr = got_sec.body_reader();
+        let pass_sp = rr.read_string_span() catch {
+            got_sec.wipe_and_destroy(alloc);
+            return false;
+        };
+        let pass_ok = wire.bytes_eq(wire.span_slice(got_sec.body.as_slice(), pass_sp), secret_pass);
+        if !pass_ok {
+            got_sec.wipe_and_destroy(alloc);
+            return false;
+        }
+        var rw = wire.WireWriter.init(alloc, 64_usize) catch {
+            got_sec.wipe_and_destroy(alloc);
+            return false;
+        };
+        rw.write_object_path(alloc, "/org/freedesktop/UDisks2/block_devices/dm_0".as_bytes()) catch {
+            rw.destroy(alloc);
+            got_sec.wipe_and_destroy(alloc);
+            return false;
+        };
+        _ = server.send_reply(alloc, got_sec.serial, got_sec.sender.as_slice(), "o".as_bytes(), rw.as_slice()) catch {
+            rw.destroy(alloc);
+            got_sec.wipe_and_destroy(alloc);
+            return false;
+        };
+        rw.destroy(alloc);
+        got_sec.wipe_and_destroy(alloc);
+    } else {
+        return false;
+    }
+
+    let sec_reply = client.wait_reply(alloc, sec_serial, 2000_i32) catch { return false; };
+    defer sec_reply.destroy(alloc);
+    var cleartext_path = col.DynBuf.[u8].init(alloc, 64_usize) catch { return false; };
+    defer cleartext_path.destroy(alloc);
+    ifaces.decode_object_path_reply(alloc, &sec_reply, &mut cleartext_path) catch { return false; };
+    if !wire.bytes_eq(cleartext_path.as_slice(), "/org/freedesktop/UDisks2/block_devices/dm_0".as_bytes()) {
+        return false;
+    }
+
+    // 5h. Release well-known name -> RELEASED (1)
+    let rel = server.release_name(alloc, svc_name) catch { return false; };
+    if rel != ifaces.RELEASE_NAME_REPLY_RELEASED {
+        return false;
+    }
+
+    // 5i. Verify `BusKind.System` honors `$DBUS_SYSTEM_BUS_ADDRESS` override when set (UDisks2 mock-bus support!)
+    var sys_env = col.DynBuf.[u8].init(alloc, 128_usize) catch { return false; };
+    defer sys_env.destroy(alloc);
+    let has_sys = env.getenv_bytes(alloc, "DBUS_SYSTEM_BUS_ADDRESS".as_bytes(), &mut sys_env) catch {
+        return false;
+    };
+    if has_sys && sys_env.len() > 0_usize {
+        let sys_conn = dbus.DbusConn.connect(alloc, net_cap, .System) catch { return false; };
+        let ok_sys = sys_conn.unique_name().len > 0_usize;
+        sys_conn.destroy(alloc);
+        if !ok_sys {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn main(env: *mut Env) -> i32 {
+    if !test_wire_primitives_endian(&mut env.alloc, false) {
+        return fail("wire_primitives_LE");
+    }
+    if !test_wire_primitives_endian(&mut env.alloc, true) {
+        return fail("wire_primitives_BE");
+    }
+    if !test_empty_array_alignment(&mut env.alloc) {
+        return fail("empty_array_alignment");
+    }
+    if !test_nested_managed_objects_endian(&mut env.alloc, false) {
+        return fail("nested_managed_objects_LE");
+    }
+    if !test_nested_managed_objects_endian(&mut env.alloc, true) {
+        return fail("nested_managed_objects_BE");
+    }
+    if !test_adversarial_bounds(&mut env.alloc) {
+        return fail("adversarial_bounds");
+    }
+    if !test_adversarial_depth_and_types(&mut env.alloc) {
+        return fail("adversarial_depth_and_types");
+    }
+    if !test_addr_and_sasl(&mut env.alloc) {
+        return fail("addr_and_sasl");
+    }
+    if !test_live_dbus_daemon(&mut env.alloc, &env.net) {
+        return fail("live_dbus_daemon");
+    }
+
+    if env.alloc.live_allocs() != 0_usize {
+        return fail("memory_leak_detected");
+    }
+
+    rt.print_str("PASS: eon_dbus (9/9 suites, LE+BE wire, depth>64/bounds, live dbus-daemon client+server, send_call_secret 0x00 proof, 0 leaks)\n");
+    return 0_i32;
+}

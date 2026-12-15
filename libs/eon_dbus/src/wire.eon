@@ -1,0 +1,1345 @@
+module eon_dbus.wire;
+
+import core.col;
+import core.hal;
+
+// ============================================================================
+// Pure-Eon D-Bus Wire Protocol v1 Canonical Encoder & Bounds-Checked Decoder
+// Alignment (1/2/4/8B), full LE ('l') & BE ('B') support, strict UTF-8/NUL,
+// object-path, signature, depth<=64, and MAX_MSG_BYTES=16 MiB enforcement.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`.
+// ============================================================================
+
+pub const MAX_MSG_BYTES: usize       = 16_777_216_usize; // 16 MiB default cap
+pub const MAX_ARRAY_BYTES: usize     = 67_108_864_usize; // 64 MiB D-Bus spec cap
+pub const MAX_CONTAINER_DEPTH: u32   = 64_u32;
+pub const MAX_SIGNATURE_LEN: usize   = 255_usize;
+pub const MAX_NAME_LEN: usize        = 255_usize;
+
+pub const ENDIAN_LITTLE: u8 = b'l';
+pub const ENDIAN_BIG: u8    = b'B';
+
+pub error DbusError {
+    OutOfMemory,
+    IoError,
+    ConnectionClosed,
+    WouldBlock,
+    TimedOut,
+    AddressNotFound,
+    InvalidAddress,
+    UnsupportedAddress,
+    AuthFailed,
+    AuthRejected,
+    ProtocolError,
+    MalformedMessage,
+    Truncated,
+    MessageTooLarge,
+    ArrayTooLarge,
+    DepthExceeded,
+    InvalidUtf8,
+    InvalidNul,
+    InvalidBool,
+    InvalidObjectPath,
+    InvalidSignature,
+    InvalidBusName,
+    TypeMismatch,
+    UnexpectedReply,
+    RemoteError,
+    InvalidArgument,
+}
+
+pub struct ByteSpan {
+    pub start: usize;
+    pub len: usize;
+}
+
+pub struct ArrayMark {
+    pub len_pos: usize;
+    pub data_start: usize;
+}
+
+@inline
+pub fn bytes_eq(a: *[u8], b: *[u8]) -> bool @noalloc {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+@inline
+pub view fn span_slice(data: *[u8], sp: ByteSpan) -> *[u8] @noalloc {
+    if sp.start > data.len || sp.len > data.len - sp.start {
+        return data.sub(0_usize, 0_usize) catch {
+            return data;
+        };
+    }
+    return data.sub(sp.start, sp.start +% sp.len) catch {
+        return data;
+    };
+}
+
+@inline
+pub fn is_basic_type(c: u8) -> bool @noalloc {
+    return c == b'y' || c == b'b' || c == b'n' || c == b'q'
+        || c == b'i' || c == b'u' || c == b'x' || c == b't'
+        || c == b'd' || c == b's' || c == b'o' || c == b'g'
+        || c == b'h';
+}
+
+/// Canonical D-Bus wire alignment for a type signature's leading byte.
+/// Returns 0 for invalid type codes.
+@inline
+pub fn type_alignment(c: u8) -> usize @noalloc {
+    if c == b'y' || c == b'g' || c == b'v' {
+        return 1_usize;
+    }
+    if c == b'n' || c == b'q' {
+        return 2_usize;
+    }
+    if c == b'b' || c == b'i' || c == b'u' || c == b'h'
+        || c == b's' || c == b'o' || c == b'a'
+    {
+        return 4_usize;
+    }
+    if c == b'x' || c == b't' || c == b'd' || c == b'(' || c == b'{' {
+        return 8_usize;
+    }
+    return 0_usize;
+}
+
+/// Strict RFC 3629 UTF-8 validation that ALSO forbids interior NUL (`0x00`) bytes.
+pub fn validate_utf8_no_nul(bytes: *[u8]) -> !DbusError {
+    var i: usize = 0_usize;
+    while i < bytes.len {
+        let b0 = bytes[i];
+        if b0 == 0_u8 {
+            return .InvalidNul;
+        }
+        if b0 < 0x80_u8 {
+            i = i +% 1_usize;
+            continue;
+        }
+        if b0 >= 0xC2_u8 && b0 <= 0xDF_u8 {
+            let i1 = i +% 1_usize;
+            if i1 >= bytes.len {
+                return .InvalidUtf8;
+            }
+            let b1 = bytes[i1];
+            if (b1 & 0xC0_u8) != 0x80_u8 {
+                return .InvalidUtf8;
+            }
+            i = i1 +% 1_usize;
+            continue;
+        }
+        if b0 >= 0xE0_u8 && b0 <= 0xEF_u8 {
+            let i1 = i +% 1_usize;
+            let i2 = i +% 2_usize;
+            if i2 >= bytes.len {
+                return .InvalidUtf8;
+            }
+            let b1 = bytes[i1];
+            let b2 = bytes[i2];
+            if (b1 & 0xC0_u8) != 0x80_u8 || (b2 & 0xC0_u8) != 0x80_u8 {
+                return .InvalidUtf8;
+            }
+            if (b0 == 0xE0_u8 && b1 < 0xA0_u8) || (b0 == 0xED_u8 && b1 >= 0xA0_u8) {
+                return .InvalidUtf8;
+            }
+            i = i2 +% 1_usize;
+            continue;
+        }
+        if b0 >= 0xF0_u8 && b0 <= 0xF4_u8 {
+            let i1 = i +% 1_usize;
+            let i2 = i +% 2_usize;
+            let i3 = i +% 3_usize;
+            if i3 >= bytes.len {
+                return .InvalidUtf8;
+            }
+            let b1 = bytes[i1];
+            let b2 = bytes[i2];
+            let b3 = bytes[i3];
+            if (b1 & 0xC0_u8) != 0x80_u8 || (b2 & 0xC0_u8) != 0x80_u8 || (b3 & 0xC0_u8) != 0x80_u8 {
+                return .InvalidUtf8;
+            }
+            if (b0 == 0xF0_u8 && b1 < 0x90_u8) || (b0 == 0xF4_u8 && b1 >= 0x90_u8) {
+                return .InvalidUtf8;
+            }
+            i = i3 +% 1_usize;
+            continue;
+        }
+        return .InvalidUtf8;
+    }
+    return;
+}
+
+/// Validates a D-Bus object path (`/` or `/[A-Za-z0-9_]+(/[A-Za-z0-9_]+)*`).
+pub fn validate_object_path(path: *[u8]) -> !DbusError {
+    if path.len == 0_usize || path[0_usize] != b'/' {
+        return .InvalidObjectPath;
+    }
+    if path.len == 1_usize {
+        return;
+    }
+    var prev_slash = true;
+    var i: usize = 1_usize;
+    while i < path.len {
+        let b = path[i];
+        if b == b'/' {
+            if prev_slash {
+                return .InvalidObjectPath;
+            }
+            prev_slash = true;
+        } else {
+            let ok = (b >= b'A' && b <= b'Z')
+                || (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'_';
+            if !ok {
+                return .InvalidObjectPath;
+            }
+            prev_slash = false;
+        }
+        i = i +% 1_usize;
+    }
+    if prev_slash {
+        return .InvalidObjectPath;
+    }
+    return;
+}
+
+/// Parses one complete type starting at `start` inside `sig`, returning the byte offset
+/// immediately following that complete type. Enforces `depth <= MAX_CONTAINER_DEPTH`.
+@recursive
+pub fn complete_type_end(
+    sig: *[u8],
+    start: usize,
+    depth: u32,
+    allow_dict: bool,
+) -> usize ! DbusError {
+    if start >= sig.len {
+        return .InvalidSignature;
+    }
+    let c = sig[start];
+    if is_basic_type(c) || c == b'v' {
+        return start +% 1_usize;
+    }
+    if c == b'a' {
+        if depth >= MAX_CONTAINER_DEPTH {
+            return .DepthExceeded;
+        }
+        let next_pos = start +% 1_usize;
+        let end_pos = try complete_type_end(sig, next_pos, depth +% 1_u32, true);
+        return end_pos;
+    }
+    if c == b'(' {
+        if depth >= MAX_CONTAINER_DEPTH {
+            return .DepthExceeded;
+        }
+        var cur = start +% 1_usize;
+        var count: usize = 0_usize;
+        while cur < sig.len && sig[cur] != b')' {
+            let next_cur = try complete_type_end(sig, cur, depth +% 1_u32, false);
+            cur = next_cur;
+            count = count +% 1_usize;
+        }
+        if cur >= sig.len || sig[cur] != b')' || count == 0_usize {
+            return .InvalidSignature;
+        }
+        return cur +% 1_usize;
+    }
+    if c == b'{' {
+        if !allow_dict {
+            return .InvalidSignature;
+        }
+        if depth >= MAX_CONTAINER_DEPTH {
+            return .DepthExceeded;
+        }
+        let key_pos = start +% 1_usize;
+        if key_pos >= sig.len || !is_basic_type(sig[key_pos]) {
+            return .InvalidSignature;
+        }
+        let val_pos = key_pos +% 1_usize;
+        let close_pos = try complete_type_end(sig, val_pos, depth +% 1_u32, false);
+        if close_pos >= sig.len || sig[close_pos] != b'}' {
+            return .InvalidSignature;
+        }
+        return close_pos +% 1_usize;
+    }
+    return .InvalidSignature;
+}
+
+/// Validates a D-Bus signature (0 or more complete types, `<= 255` bytes, depth `<= 64`).
+pub fn validate_signature(sig: *[u8]) -> !DbusError {
+    if sig.len > MAX_SIGNATURE_LEN {
+        return .InvalidSignature;
+    }
+    var cur: usize = 0_usize;
+    while cur < sig.len {
+        let next_cur = try complete_type_end(sig, cur, 0_u32, false);
+        cur = next_cur;
+    }
+    return;
+}
+
+/// Validates that `sig` represents EXACTLY ONE complete D-Bus type (as required by Variant `'v'`).
+pub fn validate_single_complete_type(sig: *[u8]) -> !DbusError {
+    if sig.len == 0_usize || sig.len > MAX_SIGNATURE_LEN {
+        return .InvalidSignature;
+    }
+    let end_pos = try complete_type_end(sig, 0_usize, 0_u32, false);
+    if end_pos != sig.len {
+        return .InvalidSignature;
+    }
+    return;
+}
+
+/// Validates a D-Bus member name (`[A-Za-z_][A-Za-z0-9_]*`, `1..=255` bytes).
+pub fn validate_member_name(name: *[u8]) -> !DbusError {
+    if name.len == 0_usize || name.len > MAX_NAME_LEN {
+        return .InvalidArgument;
+    }
+    let b0 = name[0_usize];
+    let first_ok = (b0 >= b'A' && b0 <= b'Z') || (b0 >= b'a' && b0 <= b'z') || b0 == b'_';
+    if !first_ok {
+        return .InvalidArgument;
+    }
+    var i: usize = 1_usize;
+    while i < name.len {
+        let b = name[i];
+        let ok = (b >= b'A' && b <= b'Z')
+            || (b >= b'a' && b <= b'z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'_';
+        if !ok {
+            return .InvalidArgument;
+        }
+        i = i +% 1_usize;
+    }
+    return;
+}
+
+/// Validates a D-Bus interface or error name (at least 2 dot-separated elements, `<= 255` bytes).
+pub fn validate_interface_name(name: *[u8]) -> !DbusError {
+    if name.len == 0_usize || name.len > MAX_NAME_LEN {
+        return .InvalidArgument;
+    }
+    var dots: usize = 0_usize;
+    var elem_len: usize = 0_usize;
+    var i: usize = 0_usize;
+    while i < name.len {
+        let b = name[i];
+        if b == b'.' {
+            if elem_len == 0_usize {
+                return .InvalidArgument;
+            }
+            dots = dots +% 1_usize;
+            elem_len = 0_usize;
+        } else {
+            let alpha = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_';
+            let digit = b >= b'0' && b <= b'9';
+            if elem_len == 0_usize {
+                if !alpha {
+                    return .InvalidArgument;
+                }
+            } else if !alpha && !digit {
+                return .InvalidArgument;
+            }
+            elem_len = elem_len +% 1_usize;
+        }
+        i = i +% 1_usize;
+    }
+    if dots == 0_usize || elem_len == 0_usize {
+        return .InvalidArgument;
+    }
+    return;
+}
+
+/// Validates a D-Bus bus name (unique `:x.y` or well-known `a.b`, `1..=255` bytes).
+pub fn validate_bus_name(name: *[u8]) -> !DbusError {
+    if name.len == 0_usize || name.len > MAX_NAME_LEN {
+        return .InvalidBusName;
+    }
+    var is_unique = false;
+    var start: usize = 0_usize;
+    if name[0_usize] == b':' {
+        is_unique = true;
+        start = 1_usize;
+    }
+    var dots: usize = 0_usize;
+    var elem_len: usize = 0_usize;
+    var i = start;
+    while i < name.len {
+        let b = name[i];
+        if b == b'.' {
+            if elem_len == 0_usize {
+                return .InvalidBusName;
+            }
+            dots = dots +% 1_usize;
+            elem_len = 0_usize;
+        } else {
+            let alpha = (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_' || b == b'-';
+            let digit = b >= b'0' && b <= b'9';
+            if elem_len == 0_usize {
+                if is_unique {
+                    if !alpha && !digit {
+                        return .InvalidBusName;
+                    }
+                } else if !alpha {
+                    return .InvalidBusName;
+                }
+            } else if !alpha && !digit {
+                return .InvalidBusName;
+            }
+            elem_len = elem_len +% 1_usize;
+        }
+        i = i +% 1_usize;
+    }
+    if dots == 0_usize || elem_len == 0_usize {
+        return .InvalidBusName;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Endian-aware low-level byte pack/unpack helpers
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn read_u16_at(src: *[u8], off: usize, big_endian: bool) -> u16 @noalloc {
+    if src.len < 2_usize || off > src.len - 2_usize {
+        return 0_u16;
+    }
+    let b0 = src[off].widen.[u16]();
+    let b1 = src[off +% 1_usize].widen.[u16]();
+    if big_endian {
+        return (b0 <<% 8_u16) | b1;
+    }
+    return b0 | (b1 <<% 8_u16);
+}
+
+@inline
+pub fn read_u32_at(src: *[u8], off: usize, big_endian: bool) -> u32 @noalloc {
+    if src.len < 4_usize || off > src.len - 4_usize {
+        return 0_u32;
+    }
+    let b0 = src[off].widen.[u32]();
+    let b1 = src[off +% 1_usize].widen.[u32]();
+    let b2 = src[off +% 2_usize].widen.[u32]();
+    let b3 = src[off +% 3_usize].widen.[u32]();
+    if big_endian {
+        return (b0 <<% 24_u32) | (b1 <<% 16_u32) | (b2 <<% 8_u32) | b3;
+    }
+    return b0 | (b1 <<% 8_u32) | (b2 <<% 16_u32) | (b3 <<% 24_u32);
+}
+
+@inline
+pub fn read_u64_at(src: *[u8], off: usize, big_endian: bool) -> u64 @noalloc {
+    if src.len < 8_usize || off > src.len - 8_usize {
+        return 0_u64;
+    }
+    let lo = read_u32_at(src, off, big_endian).widen.[u64]();
+    let hi = read_u32_at(src, off +% 4_usize, big_endian).widen.[u64]();
+    if big_endian {
+        return (lo <<% 32_u64) | hi;
+    }
+    return lo | (hi <<% 32_u64);
+}
+
+@inline
+pub fn patch_u32_at(dst: *mut [u8], off: usize, v: u32, big_endian: bool) @noalloc {
+    if dst.len < 4_usize || off > dst.len - 4_usize {
+        return;
+    }
+    let b0 = (v & 0xFF_u32).trunc.[u8]();
+    let b1 = ((v >> 8_u32) & 0xFF_u32).trunc.[u8]();
+    let b2 = ((v >> 16_u32) & 0xFF_u32).trunc.[u8]();
+    let b3 = ((v >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    if big_endian {
+        dst[off] = b3;
+        dst[off +% 1_usize] = b2;
+        dst[off +% 2_usize] = b1;
+        dst[off +% 3_usize] = b0;
+    } else {
+        dst[off] = b0;
+        dst[off +% 1_usize] = b1;
+        dst[off +% 2_usize] = b2;
+        dst[off +% 3_usize] = b3;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical D-Bus Wire Encoder (`WireWriter`)
+// ---------------------------------------------------------------------------
+
+pub linear struct WireWriter {
+    pub buf: col.DynBuf[u8];
+    pub base: usize;
+    pub big_endian: bool;
+}
+
+impl WireWriter {
+    pub fn init(alloc: *mut AllocCap, initial_cap: usize) -> WireWriter ! DbusError {
+        return try WireWriter.init_with_endian(alloc, initial_cap, false);
+    }
+
+    pub fn init_with_endian(
+        alloc: *mut AllocCap,
+        initial_cap: usize,
+        big_endian: bool,
+    ) -> WireWriter ! DbusError {
+        let cap = if initial_cap < 32_usize { 32_usize } else { initial_cap };
+        let buf = col.DynBuf.[u8].init(alloc, cap) catch {
+            return .OutOfMemory;
+        };
+        return WireWriter.{
+            buf: buf,
+            base: 0_usize,
+            big_endian: big_endian,
+        };
+    }
+
+    pub fn len(self: *Self) -> usize @noalloc {
+        return self.buf.len();
+    }
+
+    pub view fn as_slice(self: *Self) -> *[u8] @noalloc {
+        return self.buf.as_slice();
+    }
+
+    pub fn clear(self: *mut Self) @noalloc {
+        self.buf.clear();
+        self.base = 0_usize;
+    }
+
+    pub fn into_buf(self: WireWriter) -> col.DynBuf[u8] @noalloc {
+        let WireWriter.{ buf, base, big_endian } = self;
+        _ = base;
+        _ = big_endian;
+        return buf;
+    }
+
+    pub fn destroy(self: WireWriter, alloc: *mut AllocCap) {
+        let WireWriter.{ buf, base, big_endian } = self;
+        _ = base;
+        _ = big_endian;
+        buf.destroy(alloc);
+    }
+
+    /// Zeroizes all written bytes via `core.hal.secure_zero` before freeing (for secret payloads).
+    pub fn wipe_and_destroy(self: WireWriter, alloc: *mut AllocCap) {
+        let WireWriter.{ buf, base, big_endian } = self;
+        _ = base;
+        _ = big_endian;
+        var owned = buf;
+        hal.secure_zero(owned.as_mut_slice());
+        owned.destroy(alloc);
+    }
+
+    pub fn align_to(self: *mut Self, alloc: *mut AllocCap, align: usize) -> !DbusError {
+        if align <= 1_usize {
+            return;
+        }
+        let cur = self.buf.len();
+        let rel = if cur >= self.base { cur - self.base } else { 0_usize };
+        let rem = rel % align;
+        if rem == 0_usize {
+            return;
+        }
+        let pad = align - rem;
+        var i: usize = 0_usize;
+        while i < pad {
+            self.buf.push(alloc, 0_u8) catch {
+                return .OutOfMemory;
+            };
+            i = i +% 1_usize;
+        }
+        return;
+    }
+
+    pub fn write_u8(self: *mut Self, alloc: *mut AllocCap, v: u8) -> !DbusError {
+        self.buf.push(alloc, v) catch {
+            return .OutOfMemory;
+        };
+        return;
+    }
+
+    pub fn write_bool(self: *mut Self, alloc: *mut AllocCap, v: bool) -> !DbusError {
+        let val: u32 = if v { 1_u32 } else { 0_u32 };
+        try self.write_u32(alloc, val);
+        return;
+    }
+
+    pub fn write_u16(self: *mut Self, alloc: *mut AllocCap, v: u16) -> !DbusError {
+        try self.align_to(alloc, 2_usize);
+        let b0 = (v & 0xFF_u16).trunc.[u8]();
+        let b1 = ((v >> 8_u16) & 0xFF_u16).trunc.[u8]();
+        if self.big_endian {
+            self.buf.push(alloc, b1) catch { return .OutOfMemory; };
+            self.buf.push(alloc, b0) catch { return .OutOfMemory; };
+        } else {
+            self.buf.push(alloc, b0) catch { return .OutOfMemory; };
+            self.buf.push(alloc, b1) catch { return .OutOfMemory; };
+        }
+        return;
+    }
+
+    pub fn write_i16(self: *mut Self, alloc: *mut AllocCap, v: i16) -> !DbusError {
+        try self.write_u16(alloc, v.bitcast.[u16]());
+        return;
+    }
+
+    pub fn write_u32(self: *mut Self, alloc: *mut AllocCap, v: u32) -> !DbusError {
+        try self.align_to(alloc, 4_usize);
+        let b0 = (v & 0xFF_u32).trunc.[u8]();
+        let b1 = ((v >> 8_u32) & 0xFF_u32).trunc.[u8]();
+        let b2 = ((v >> 16_u32) & 0xFF_u32).trunc.[u8]();
+        let b3 = ((v >> 24_u32) & 0xFF_u32).trunc.[u8]();
+        if self.big_endian {
+            self.buf.push(alloc, b3) catch { return .OutOfMemory; };
+            self.buf.push(alloc, b2) catch { return .OutOfMemory; };
+            self.buf.push(alloc, b1) catch { return .OutOfMemory; };
+            self.buf.push(alloc, b0) catch { return .OutOfMemory; };
+        } else {
+            self.buf.push(alloc, b0) catch { return .OutOfMemory; };
+            self.buf.push(alloc, b1) catch { return .OutOfMemory; };
+            self.buf.push(alloc, b2) catch { return .OutOfMemory; };
+            self.buf.push(alloc, b3) catch { return .OutOfMemory; };
+        }
+        return;
+    }
+
+    pub fn write_i32(self: *mut Self, alloc: *mut AllocCap, v: i32) -> !DbusError {
+        try self.write_u32(alloc, v.bitcast.[u32]());
+        return;
+    }
+
+    pub fn write_unix_fd(self: *mut Self, alloc: *mut AllocCap, idx: u32) -> !DbusError {
+        try self.write_u32(alloc, idx);
+        return;
+    }
+
+    pub fn write_u64(self: *mut Self, alloc: *mut AllocCap, v: u64) -> !DbusError {
+        try self.align_to(alloc, 8_usize);
+        let lo = (v & 0xFFFFFFFF_u64).trunc.[u32]();
+        let hi = ((v >> 32_u64) & 0xFFFFFFFF_u64).trunc.[u32]();
+        if self.big_endian {
+            try self.write_u32(alloc, hi);
+            try self.write_u32(alloc, lo);
+        } else {
+            try self.write_u32(alloc, lo);
+            try self.write_u32(alloc, hi);
+        }
+        return;
+    }
+
+    pub fn write_i64(self: *mut Self, alloc: *mut AllocCap, v: i64) -> !DbusError {
+        try self.write_u64(alloc, v.bitcast.[u64]());
+        return;
+    }
+
+    pub fn write_f64(self: *mut Self, alloc: *mut AllocCap, v: f64) -> !DbusError {
+        try self.write_u64(alloc, v.bitcast.[u64]());
+        return;
+    }
+
+    pub fn write_string(self: *mut Self, alloc: *mut AllocCap, s: *[u8]) -> !DbusError {
+        if s.len > MAX_MSG_BYTES {
+            return .MessageTooLarge;
+        }
+        try validate_utf8_no_nul(s);
+        try self.write_u32(alloc, s.len.trunc.[u32]());
+        self.buf.push_slice(alloc, s) catch {
+            return .OutOfMemory;
+        };
+        self.buf.push(alloc, 0_u8) catch {
+            return .OutOfMemory;
+        };
+        return;
+    }
+
+    pub fn write_object_path(self: *mut Self, alloc: *mut AllocCap, path: *[u8]) -> !DbusError {
+        try validate_object_path(path);
+        try self.write_u32(alloc, path.len.trunc.[u32]());
+        self.buf.push_slice(alloc, path) catch {
+            return .OutOfMemory;
+        };
+        self.buf.push(alloc, 0_u8) catch {
+            return .OutOfMemory;
+        };
+        return;
+    }
+
+    pub fn write_signature(self: *mut Self, alloc: *mut AllocCap, sig: *[u8]) -> !DbusError {
+        try validate_signature(sig);
+        self.buf.push(alloc, sig.len.trunc.[u8]()) catch {
+            return .OutOfMemory;
+        };
+        self.buf.push_slice(alloc, sig) catch {
+            return .OutOfMemory;
+        };
+        self.buf.push(alloc, 0_u8) catch {
+            return .OutOfMemory;
+        };
+        return;
+    }
+
+    /// Starts an array: aligns to 4, reserves 4B length, aligns to `elem_align` (even when empty!).
+    pub fn begin_array(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        elem_align: usize,
+    ) -> ArrayMark ! DbusError {
+        if elem_align != 1_usize && elem_align != 2_usize
+            && elem_align != 4_usize && elem_align != 8_usize
+        {
+            return .InvalidArgument;
+        }
+        try self.align_to(alloc, 4_usize);
+        let len_pos = self.buf.len();
+        try self.write_u32(alloc, 0_u32);
+        try self.align_to(alloc, elem_align);
+        let data_start = self.buf.len();
+        return ArrayMark.{ len_pos: len_pos, data_start: data_start };
+    }
+
+    pub fn end_array(self: *mut Self, mark: ArrayMark) -> !DbusError {
+        let cur = self.buf.len();
+        if cur < mark.data_start {
+            return .InvalidArgument;
+        }
+        let byte_len = cur - mark.data_start;
+        if byte_len > MAX_ARRAY_BYTES {
+            return .ArrayTooLarge;
+        }
+        patch_u32_at(self.buf.as_mut_slice(), mark.len_pos, byte_len.trunc.[u32](), self.big_endian);
+        return;
+    }
+
+    pub fn write_byte_array(self: *mut Self, alloc: *mut AllocCap, bytes: *[u8]) -> !DbusError {
+        if bytes.len > MAX_ARRAY_BYTES {
+            return .ArrayTooLarge;
+        }
+        try self.write_u32(alloc, bytes.len.trunc.[u32]());
+        self.buf.push_slice(alloc, bytes) catch {
+            return .OutOfMemory;
+        };
+        return;
+    }
+
+    pub fn begin_struct(self: *mut Self, alloc: *mut AllocCap) -> !DbusError {
+        try self.align_to(alloc, 8_usize);
+        return;
+    }
+
+    pub fn end_struct(self: *mut Self) @noalloc {
+        _ = self;
+    }
+
+    pub fn begin_dict_entry(self: *mut Self, alloc: *mut AllocCap) -> !DbusError {
+        try self.align_to(alloc, 8_usize);
+        return;
+    }
+
+    pub fn end_dict_entry(self: *mut Self) @noalloc {
+        _ = self;
+    }
+
+    /// Writes a variant's single-complete-type signature; caller then writes the marshaled value.
+    pub fn write_variant_header(self: *mut Self, alloc: *mut AllocCap, sig: *[u8]) -> !DbusError {
+        try validate_single_complete_type(sig);
+        self.buf.push(alloc, sig.len.trunc.[u8]()) catch {
+            return .OutOfMemory;
+        };
+        self.buf.push_slice(alloc, sig) catch {
+            return .OutOfMemory;
+        };
+        self.buf.push(alloc, 0_u8) catch {
+            return .OutOfMemory;
+        };
+        return;
+    }
+
+    pub fn write_variant_u8(self: *mut Self, alloc: *mut AllocCap, v: u8) -> !DbusError {
+        try self.write_variant_header(alloc, "y".as_bytes());
+        try self.write_u8(alloc, v);
+        return;
+    }
+
+    pub fn write_variant_bool(self: *mut Self, alloc: *mut AllocCap, v: bool) -> !DbusError {
+        try self.write_variant_header(alloc, "b".as_bytes());
+        try self.write_bool(alloc, v);
+        return;
+    }
+
+    pub fn write_variant_i32(self: *mut Self, alloc: *mut AllocCap, v: i32) -> !DbusError {
+        try self.write_variant_header(alloc, "i".as_bytes());
+        try self.write_i32(alloc, v);
+        return;
+    }
+
+    pub fn write_variant_u32(self: *mut Self, alloc: *mut AllocCap, v: u32) -> !DbusError {
+        try self.write_variant_header(alloc, "u".as_bytes());
+        try self.write_u32(alloc, v);
+        return;
+    }
+
+    pub fn write_variant_i64(self: *mut Self, alloc: *mut AllocCap, v: i64) -> !DbusError {
+        try self.write_variant_header(alloc, "x".as_bytes());
+        try self.write_i64(alloc, v);
+        return;
+    }
+
+    pub fn write_variant_u64(self: *mut Self, alloc: *mut AllocCap, v: u64) -> !DbusError {
+        try self.write_variant_header(alloc, "t".as_bytes());
+        try self.write_u64(alloc, v);
+        return;
+    }
+
+    pub fn write_variant_f64(self: *mut Self, alloc: *mut AllocCap, v: f64) -> !DbusError {
+        try self.write_variant_header(alloc, "d".as_bytes());
+        try self.write_f64(alloc, v);
+        return;
+    }
+
+    pub fn write_variant_string(self: *mut Self, alloc: *mut AllocCap, s: *[u8]) -> !DbusError {
+        try self.write_variant_header(alloc, "s".as_bytes());
+        try self.write_string(alloc, s);
+        return;
+    }
+
+    pub fn write_variant_object_path(self: *mut Self, alloc: *mut AllocCap, p: *[u8]) -> !DbusError {
+        try self.write_variant_header(alloc, "o".as_bytes());
+        try self.write_object_path(alloc, p);
+        return;
+    }
+
+    pub fn write_variant_signature(self: *mut Self, alloc: *mut AllocCap, sig: *[u8]) -> !DbusError {
+        try self.write_variant_header(alloc, "g".as_bytes());
+        try self.write_signature(alloc, sig);
+        return;
+    }
+
+    pub fn write_empty_vardict(self: *mut Self, alloc: *mut AllocCap) -> !DbusError {
+        let mark = try self.begin_array(alloc, 8_usize);
+        try self.end_array(mark);
+        return;
+    }
+
+    pub fn write_dict_entry_sv_str(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        key: *[u8],
+        val: *[u8],
+    ) -> !DbusError {
+        try self.begin_dict_entry(alloc);
+        try self.write_string(alloc, key);
+        try self.write_variant_string(alloc, val);
+        self.end_dict_entry();
+        return;
+    }
+
+    pub fn write_dict_entry_sv_bool(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        key: *[u8],
+        val: bool,
+    ) -> !DbusError {
+        try self.begin_dict_entry(alloc);
+        try self.write_string(alloc, key);
+        try self.write_variant_bool(alloc, val);
+        self.end_dict_entry();
+        return;
+    }
+
+    pub fn write_dict_entry_sv_u32(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        key: *[u8],
+        val: u32,
+    ) -> !DbusError {
+        try self.begin_dict_entry(alloc);
+        try self.write_string(alloc, key);
+        try self.write_variant_u32(alloc, val);
+        self.end_dict_entry();
+        return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-Checked LE/BE D-Bus Wire Decoder (`WireReader`)
+// ---------------------------------------------------------------------------
+
+pub view struct WireReader {
+    pub data: *[u8];
+    pub pos: usize;
+    pub base: usize;
+    pub limit: usize;
+    pub big_endian: bool;
+}
+
+impl WireReader {
+    pub view fn init(data: *[u8], big_endian: bool) -> WireReader @noalloc {
+        return WireReader.{
+            data: data,
+            pos: 0_usize,
+            base: 0_usize,
+            limit: data.len,
+            big_endian: big_endian,
+        };
+    }
+
+    pub view fn init_sub(
+        data: *[u8],
+        start: usize,
+        limit: usize,
+        base: usize,
+        big_endian: bool,
+    ) -> WireReader @noalloc {
+        let clamped_lim = if limit <= data.len { limit } else { data.len };
+        let clamped_pos = if start <= clamped_lim { start } else { clamped_lim };
+        let clamped_base = if base <= clamped_pos { base } else { 0_usize };
+        return WireReader.{
+            data: data,
+            pos: clamped_pos,
+            base: clamped_base,
+            limit: clamped_lim,
+            big_endian: big_endian,
+        };
+    }
+
+    @inline
+    pub fn remaining(self: *Self) -> usize @noalloc {
+        if self.limit >= self.pos {
+            return self.limit - self.pos;
+        }
+        return 0_usize;
+    }
+
+    @inline
+    pub fn is_eof(self: *Self) -> bool @noalloc {
+        return self.pos >= self.limit;
+    }
+
+    @inline
+    pub view fn span_bytes(self: *Self, sp: ByteSpan) -> *[u8] @noalloc {
+        return span_slice(self.data, sp);
+    }
+
+    /// Aligns `self.pos` upward relative to `self.base`, validating all skipped padding bytes are `0x00`.
+    pub fn align_to(self: *mut Self, align: usize) -> !DbusError {
+        if align <= 1_usize {
+            return;
+        }
+        let rel = if self.pos >= self.base { self.pos - self.base } else { 0_usize };
+        let rem = rel % align;
+        if rem == 0_usize {
+            return;
+        }
+        let pad = align - rem;
+        if pad > self.remaining() {
+            return .Truncated;
+        }
+        var i: usize = 0_usize;
+        while i < pad {
+            let idx = self.pos +% i;
+            if idx >= self.data.len || self.data[idx] != 0_u8 {
+                return .MalformedMessage;
+            }
+            i = i +% 1_usize;
+        }
+        self.pos = self.pos +% pad;
+        return;
+    }
+
+    pub fn read_u8(self: *mut Self) -> u8 ! DbusError {
+        if self.remaining() < 1_usize || self.pos >= self.data.len {
+            return .Truncated;
+        }
+        let v = self.data[self.pos];
+        self.pos = self.pos +% 1_usize;
+        return v;
+    }
+
+    pub fn read_u16(self: *mut Self) -> u16 ! DbusError {
+        try self.align_to(2_usize);
+        if self.remaining() < 2_usize {
+            return .Truncated;
+        }
+        let v = read_u16_at(self.data, self.pos, self.big_endian);
+        self.pos = self.pos +% 2_usize;
+        return v;
+    }
+
+    pub fn read_i16(self: *mut Self) -> i16 ! DbusError {
+        let v = try self.read_u16();
+        return v.bitcast.[i16]();
+    }
+
+    pub fn read_u32(self: *mut Self) -> u32 ! DbusError {
+        try self.align_to(4_usize);
+        if self.remaining() < 4_usize {
+            return .Truncated;
+        }
+        let v = read_u32_at(self.data, self.pos, self.big_endian);
+        self.pos = self.pos +% 4_usize;
+        return v;
+    }
+
+    pub fn read_i32(self: *mut Self) -> i32 ! DbusError {
+        let v = try self.read_u32();
+        return v.bitcast.[i32]();
+    }
+
+    pub fn read_unix_fd(self: *mut Self) -> u32 ! DbusError {
+        return try self.read_u32();
+    }
+
+    pub fn read_bool(self: *mut Self) -> bool ! DbusError {
+        let v = try self.read_u32();
+        if v == 0_u32 {
+            return false;
+        }
+        if v == 1_u32 {
+            return true;
+        }
+        return .InvalidBool;
+    }
+
+    pub fn read_u64(self: *mut Self) -> u64 ! DbusError {
+        try self.align_to(8_usize);
+        if self.remaining() < 8_usize {
+            return .Truncated;
+        }
+        let v = read_u64_at(self.data, self.pos, self.big_endian);
+        self.pos = self.pos +% 8_usize;
+        return v;
+    }
+
+    pub fn read_i64(self: *mut Self) -> i64 ! DbusError {
+        let v = try self.read_u64();
+        return v.bitcast.[i64]();
+    }
+
+    pub fn read_f64(self: *mut Self) -> f64 ! DbusError {
+        let v = try self.read_u64();
+        return v.bitcast.[f64]();
+    }
+
+    pub fn read_string_span(self: *mut Self) -> ByteSpan ! DbusError {
+        let slen_u32 = try self.read_u32();
+        let slen = slen_u32.widen.[usize]();
+        if slen > MAX_MSG_BYTES {
+            return .MessageTooLarge;
+        }
+        // Need `slen` bytes + 1 trailing NUL terminator
+        let rem = self.remaining();
+        if rem < 1_usize || slen > rem - 1_usize {
+            return .Truncated;
+        }
+        let start = self.pos;
+        let nul_pos = start +% slen;
+        if nul_pos >= self.data.len || self.data[nul_pos] != 0_u8 {
+            return .InvalidNul;
+        }
+        let sp = ByteSpan.{ start: start, len: slen };
+        let sl = span_slice(self.data, sp);
+        try validate_utf8_no_nul(sl);
+        self.pos = nul_pos +% 1_usize;
+        return sp;
+    }
+
+    pub fn read_object_path_span(self: *mut Self) -> ByteSpan ! DbusError {
+        let sp = try self.read_string_span();
+        let sl = span_slice(self.data, sp);
+        try validate_object_path(sl);
+        return sp;
+    }
+
+    pub fn read_signature_span(self: *mut Self) -> ByteSpan ! DbusError {
+        let slen_u8 = try self.read_u8();
+        let slen = slen_u8.widen.[usize]();
+        let rem = self.remaining();
+        if rem < 1_usize || slen > rem - 1_usize {
+            return .Truncated;
+        }
+        let start = self.pos;
+        let nul_pos = start +% slen;
+        if nul_pos >= self.data.len || self.data[nul_pos] != 0_u8 {
+            return .InvalidNul;
+        }
+        let sp = ByteSpan.{ start: start, len: slen };
+        let sl = span_slice(self.data, sp);
+        try validate_signature(sl);
+        self.pos = nul_pos +% 1_usize;
+        return sp;
+    }
+
+    pub fn read_byte_array_span(self: *mut Self) -> ByteSpan ! DbusError {
+        let blen_u32 = try self.read_u32();
+        let blen = blen_u32.widen.[usize]();
+        if blen > MAX_ARRAY_BYTES {
+            return .ArrayTooLarge;
+        }
+        if blen > self.remaining() {
+            return .Truncated;
+        }
+        let start = self.pos;
+        self.pos = self.pos +% blen;
+        return ByteSpan.{ start: start, len: blen };
+    }
+
+    pub view fn read_string(self: *mut Self) -> *[u8] ! DbusError {
+        let sp = try self.read_string_span();
+        return span_slice(self.data, sp);
+    }
+
+    pub view fn read_object_path(self: *mut Self) -> *[u8] ! DbusError {
+        let sp = try self.read_object_path_span();
+        return span_slice(self.data, sp);
+    }
+
+    pub view fn read_signature(self: *mut Self) -> *[u8] ! DbusError {
+        let sp = try self.read_signature_span();
+        return span_slice(self.data, sp);
+    }
+
+    pub view fn read_byte_array(self: *mut Self) -> *[u8] ! DbusError {
+        let sp = try self.read_byte_array_span();
+        return span_slice(self.data, sp);
+    }
+
+    pub fn read_string_copy(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        out: *mut col.DynBuf[u8],
+    ) -> !DbusError {
+        let sp = try self.read_string_span();
+        let sl = span_slice(self.data, sp);
+        out.clear();
+        out.push_slice(alloc, sl) catch {
+            return .OutOfMemory;
+        };
+        return;
+    }
+
+    /// Reads an array's 4B byte length, aligns to `elem_align` (even when length == 0!),
+    /// bounds-checks against `self.limit`, and returns the exact `end_pos` offset of the array.
+    pub fn read_array_end(self: *mut Self, elem_align: usize) -> usize ! DbusError {
+        if elem_align != 1_usize && elem_align != 2_usize
+            && elem_align != 4_usize && elem_align != 8_usize
+        {
+            return .InvalidArgument;
+        }
+        let byte_len_u32 = try self.read_u32();
+        let byte_len = byte_len_u32.widen.[usize]();
+        if byte_len > MAX_ARRAY_BYTES {
+            return .ArrayTooLarge;
+        }
+        try self.align_to(elem_align);
+        if byte_len > self.remaining() {
+            return .Truncated;
+        }
+        return self.pos +% byte_len;
+    }
+
+    pub fn begin_struct(self: *mut Self) -> !DbusError {
+        try self.align_to(8_usize);
+        return;
+    }
+
+    pub fn begin_dict_entry(self: *mut Self) -> !DbusError {
+        try self.align_to(8_usize);
+        return;
+    }
+
+    /// Reads a variant signature and verifies it is a single complete D-Bus type.
+    pub fn read_variant_sig_span(self: *mut Self) -> ByteSpan ! DbusError {
+        let sp = try self.read_signature_span();
+        let sl = span_slice(self.data, sp);
+        try validate_single_complete_type(sl);
+        return sp;
+    }
+
+    @recursive
+    fn skip_single_type_inner(
+        self: *mut Self,
+        sig: *[u8],
+        start: usize,
+        depth: u32,
+        allow_dict: bool,
+    ) -> usize ! DbusError {
+        if start >= sig.len {
+            return .InvalidSignature;
+        }
+        let c = sig[start];
+        if c == b'y' {
+            _ = try self.read_u8();
+            return start +% 1_usize;
+        }
+        if c == b'b' {
+            _ = try self.read_bool();
+            return start +% 1_usize;
+        }
+        if c == b'n' || c == b'q' {
+            _ = try self.read_u16();
+            return start +% 1_usize;
+        }
+        if c == b'i' || c == b'u' || c == b'h' {
+            _ = try self.read_u32();
+            return start +% 1_usize;
+        }
+        if c == b'x' || c == b't' || c == b'd' {
+            _ = try self.read_u64();
+            return start +% 1_usize;
+        }
+        if c == b's' {
+            _ = try self.read_string_span();
+            return start +% 1_usize;
+        }
+        if c == b'o' {
+            _ = try self.read_object_path_span();
+            return start +% 1_usize;
+        }
+        if c == b'g' {
+            _ = try self.read_signature_span();
+            return start +% 1_usize;
+        }
+        if c == b'v' {
+            if depth >= MAX_CONTAINER_DEPTH {
+                return .DepthExceeded;
+            }
+            let vsp = try self.read_variant_sig_span();
+            // Copy signature bytes onto a small stack buffer to avoid aliasing `self.data`
+            var vsig_buf: [256]u8 = [0_u8; 256];
+            let vsl = span_slice(self.data, vsp);
+            var vi: usize = 0_usize;
+            while vi < vsl.len && vi < 256_usize {
+                vsig_buf[vi] = vsl[vi];
+                vi = vi +% 1_usize;
+            }
+            let vsig = vsig_buf.sub(0_usize, vi) catch {
+                return .InvalidSignature;
+            };
+            let vend = try self.skip_single_type_inner(vsig, 0_usize, depth +% 1_u32, false);
+            if vend != vsig.len {
+                return .InvalidSignature;
+            }
+            return start +% 1_usize;
+        }
+        if c == b'a' {
+            if depth >= MAX_CONTAINER_DEPTH {
+                return .DepthExceeded;
+            }
+            let elem_start = start +% 1_usize;
+            if elem_start >= sig.len {
+                return .InvalidSignature;
+            }
+            let elem_end = try complete_type_end(sig, elem_start, depth +% 1_u32, true);
+            let elem_c = sig[elem_start];
+            let elem_align = type_alignment(elem_c);
+            if elem_align == 0_usize {
+                return .InvalidSignature;
+            }
+            let arr_end = try self.read_array_end(elem_align);
+            if elem_c == b'y' {
+                self.pos = arr_end;
+                return elem_end;
+            }
+            let old_limit = self.limit;
+            self.limit = arr_end;
+            defer {
+                self.limit = old_limit;
+            }
+            while self.pos < arr_end {
+                let before = self.pos;
+                let step = try self.skip_single_type_inner(sig, elem_start, depth +% 1_u32, true);
+                _ = step;
+                if self.pos <= before {
+                    return .MalformedMessage;
+                }
+            }
+            if self.pos != arr_end {
+                return .MalformedMessage;
+            }
+            return elem_end;
+        }
+        if c == b'(' {
+            if depth >= MAX_CONTAINER_DEPTH {
+                return .DepthExceeded;
+            }
+            try self.align_to(8_usize);
+            var cur = start +% 1_usize;
+            var fields: usize = 0_usize;
+            while cur < sig.len && sig[cur] != b')' {
+                let next_cur = try self.skip_single_type_inner(sig, cur, depth +% 1_u32, false);
+                cur = next_cur;
+                fields = fields +% 1_usize;
+            }
+            if cur >= sig.len || sig[cur] != b')' || fields == 0_usize {
+                return .InvalidSignature;
+            }
+            return cur +% 1_usize;
+        }
+        if c == b'{' {
+            if !allow_dict {
+                return .InvalidSignature;
+            }
+            if depth >= MAX_CONTAINER_DEPTH {
+                return .DepthExceeded;
+            }
+            try self.align_to(8_usize);
+            let key_pos = start +% 1_usize;
+            if key_pos >= sig.len || !is_basic_type(sig[key_pos]) {
+                return .InvalidSignature;
+            }
+            let val_pos = try self.skip_single_type_inner(sig, key_pos, depth +% 1_u32, false);
+            if val_pos >= sig.len || sig[val_pos] == b'}' {
+                return .InvalidSignature;
+            }
+            let close_pos = try self.skip_single_type_inner(sig, val_pos, depth +% 1_u32, false);
+            if close_pos >= sig.len || sig[close_pos] != b'}' {
+                return .InvalidSignature;
+            }
+            return close_pos +% 1_usize;
+        }
+        return .InvalidSignature;
+    }
+
+    /// Skips zero or more complete D-Bus values described by `sig` (e.g. `"a{oa{sa{sv}}}"` or `"sa{sv}as"`).
+    pub fn skip_value(self: *mut Self, sig: *[u8]) -> !DbusError {
+        if sig.len > MAX_SIGNATURE_LEN {
+            return .InvalidSignature;
+        }
+        var cur: usize = 0_usize;
+        while cur < sig.len {
+            let next_cur = try self.skip_single_type_inner(sig, cur, 0_u32, false);
+            cur = next_cur;
+        }
+        return;
+    }
+
+    /// Skips a single D-Bus variant (`v`) at the current reader offset.
+    pub fn skip_variant(self: *mut Self) -> !DbusError {
+        _ = try self.skip_single_type_inner("v".as_bytes(), 0_usize, 0_u32, false);
+        return;
+    }
+
+    /// Skips the value of a variant whose signature `vsig` was already read via `read_variant_sig_span`.
+    pub fn skip_variant_body(self: *mut Self, vsig: *[u8], initial_depth: u32) -> !DbusError {
+        if initial_depth >= MAX_CONTAINER_DEPTH {
+            return .DepthExceeded;
+        }
+        let end_pos = try self.skip_single_type_inner(vsig, 0_usize, initial_depth +% 1_u32, false);
+        if end_pos != vsig.len {
+            return .InvalidSignature;
+        }
+        return;
+    }
+}

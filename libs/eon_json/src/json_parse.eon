@@ -1,0 +1,325 @@
+module eon_json.json_parse;
+
+import core.col;
+import core.str;
+import eon_json.lib as dom;
+
+// ============================================================================
+// Strict RFC 8259 JSON Parser (`libs/eon_json/src/json_parse.eon`)
+// 100% freestanding `core/`-only, 0 per-node allocations, strict depth <= 64.
+// ============================================================================
+
+linear struct Parser {
+    pos: usize;
+    max_depth: u16;
+    doc: dom.Doc;
+    scratch_elems: col.DynBuf[u32];
+    scratch_members: col.DynBuf[dom.ObjMember];
+}
+
+@inline
+fn is_ws(b: u8) -> bool @noalloc {
+    return b == 0x20_u8 || b == 0x09_u8 || b == 0x0A_u8 || b == 0x0D_u8;
+}
+
+impl Parser {
+    fn init(alloc: *mut AllocCap, max_depth: u16, input_len: usize) -> Parser ! dom.ParseError {
+        var est_nodes: usize = if input_len >= 64_usize { input_len / 8_usize } else { 16_usize };
+        if est_nodes > 4096_usize { est_nodes = 4096_usize; }
+        var est_strs: usize = if input_len >= 64_usize { input_len / 2_usize } else { 32_usize };
+        if est_strs > 65536_usize { est_strs = 65536_usize; }
+        let doc = try dom.Doc.init_empty(alloc, est_nodes, est_nodes, est_nodes, est_strs);
+        errdefer doc.destroy(alloc);
+        let scratch_elems = col.DynBuf.[u32].init(alloc, 16_usize) catch { return .OutOfMemory; };
+        errdefer scratch_elems.destroy(alloc);
+        let scratch_members = col.DynBuf.[dom.ObjMember].init(alloc, 16_usize) catch { return .OutOfMemory; };
+        return Parser.{
+            pos: 0_usize,
+            max_depth: max_depth,
+            doc: doc,
+            scratch_elems: scratch_elems,
+            scratch_members: scratch_members,
+        };
+    }
+
+    fn skip_ws(self: *mut Self, input: *[u8]) @noalloc {
+        var p = self.pos;
+        while p < input.len && is_ws(input[p]) { p = p +% 1_usize; }
+        self.pos = p;
+    }
+
+    fn parse_hex4(self: *mut Self, input: *[u8]) -> u32 ! dom.ParseError {
+        let i0 = self.pos;
+        if input.len < 4_usize || i0 > input.len - 4_usize { return .UnexpectedEof; }
+        let i1 = i0 + 1_usize;
+        let i2 = i0 + 2_usize;
+        let i3 = i0 + 3_usize;
+        let h0 = dom.hex_val(input[i0]);
+        let h1 = dom.hex_val(input[i1]);
+        let h2 = dom.hex_val(input[i2]);
+        let h3 = dom.hex_val(input[i3]);
+        if h0 == 0xFF_u8 || h1 == 0xFF_u8 || h2 == 0xFF_u8 || h3 == 0xFF_u8 { return .InvalidEscape; }
+        self.pos = i0 + 4_usize;
+        return (h0.widen.[u32]() <<% 12_u32) | (h1.widen.[u32]() <<% 8_u32)
+            | (h2.widen.[u32]() <<% 4_u32) | h3.widen.[u32]();
+    }
+
+    fn parse_string_span(self: *mut Self, alloc: *mut AllocCap, input: *[u8]) -> dom.StrSpan ! dom.ParseError {
+        if self.pos >= input.len { return .UnexpectedEof; }
+        if input[self.pos] != b'"' { return .UnexpectedToken; }
+        self.pos = self.pos +% 1_usize;
+        let start_off = self.doc.str_buf.len();
+        if start_off >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+
+        var chunk_start = self.pos;
+        var enc: [4]u8 = [0_u8; 4];
+
+        while self.pos < input.len {
+            let b = input[self.pos];
+            if b == b'"' {
+                if self.pos > chunk_start {
+                    let run = input.sub(chunk_start, self.pos) catch { return .UnexpectedEof; };
+                    self.doc.str_buf.push_slice(alloc, run) catch { return .OutOfMemory; };
+                }
+                self.pos = self.pos +% 1_usize;
+                let slen = self.doc.str_buf.len() -% start_off;
+                if slen >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+                return dom.StrSpan.{ off: start_off.trunc.[u32](), len: slen.trunc.[u32]() };
+            }
+            if b < 0x20_u8 { return .InvalidEscape; }
+            if b == b'\\' {
+                if self.pos > chunk_start {
+                    let run = input.sub(chunk_start, self.pos) catch { return .UnexpectedEof; };
+                    self.doc.str_buf.push_slice(alloc, run) catch { return .OutOfMemory; };
+                }
+                self.pos = self.pos +% 1_usize;
+                if self.pos >= input.len { return .UnexpectedEof; }
+                let esc = input[self.pos];
+                self.pos = self.pos +% 1_usize;
+                if esc == b'"' { self.doc.str_buf.push(alloc, b'"') catch { return .OutOfMemory; }; }
+                else if esc == b'\\' { self.doc.str_buf.push(alloc, b'\\') catch { return .OutOfMemory; }; }
+                else if esc == b'/' { self.doc.str_buf.push(alloc, b'/') catch { return .OutOfMemory; }; }
+                else if esc == b'b' { self.doc.str_buf.push(alloc, 0x08_u8) catch { return .OutOfMemory; }; }
+                else if esc == b'f' { self.doc.str_buf.push(alloc, 0x0C_u8) catch { return .OutOfMemory; }; }
+                else if esc == b'n' { self.doc.str_buf.push(alloc, b'\n') catch { return .OutOfMemory; }; }
+                else if esc == b'r' { self.doc.str_buf.push(alloc, b'\r') catch { return .OutOfMemory; }; }
+                else if esc == b't' { self.doc.str_buf.push(alloc, b'\t') catch { return .OutOfMemory; }; }
+                else if esc == b'u' {
+                    let u1 = try self.parse_hex4(input);
+                    var cp = u1;
+                    if u1 >= 0xD800_u32 && u1 <= 0xDBFF_u32 {
+                        let p0 = self.pos;
+                        if input.len < 2_usize || p0 > input.len - 2_usize {
+                            return .InvalidUnicode;
+                        }
+                        if input[p0] != b'\\' || input[p0 + 1_usize] != b'u' {
+                            return .InvalidUnicode;
+                        }
+                        self.pos = p0 + 2_usize;
+                        let u2 = try self.parse_hex4(input);
+                        if u2 < 0xDC00_u32 || u2 > 0xDFFF_u32 { return .InvalidUnicode; }
+                        cp = 0x10000_u32 +% (((u1 -% 0xD800_u32) <<% 10_u32) | (u2 -% 0xDC00_u32));
+                    } else if u1 >= 0xDC00_u32 && u1 <= 0xDFFF_u32 {
+                        return .InvalidUnicode;
+                    }
+                    let n = str.encode_utf8_char(cp, &mut enc);
+                    if n == 0_usize || n > 4_usize { return .InvalidUnicode; }
+                    let sl = enc.sub(0_usize, n) catch { return .InvalidUnicode; };
+                    self.doc.str_buf.push_slice(alloc, sl) catch { return .OutOfMemory; };
+                } else {
+                    return .InvalidEscape;
+                }
+                chunk_start = self.pos;
+                continue;
+            }
+            self.pos = self.pos +% 1_usize;
+        }
+        return .UnexpectedEof;
+    }
+
+    fn parse_number(self: *mut Self, alloc: *mut AllocCap, input: *[u8]) -> u32 ! dom.ParseError {
+        let start = self.pos;
+        if self.pos < input.len && input[self.pos] == b'-' { self.pos = self.pos +% 1_usize; }
+        while self.pos < input.len && input[self.pos] >= b'0' && input[self.pos] <= b'9' {
+            self.pos = self.pos +% 1_usize;
+        }
+        if self.pos < input.len && input[self.pos] == b'.' {
+            self.pos = self.pos +% 1_usize;
+            while self.pos < input.len && input[self.pos] >= b'0' && input[self.pos] <= b'9' {
+                self.pos = self.pos +% 1_usize;
+            }
+        }
+        if self.pos < input.len && (input[self.pos] == b'e' || input[self.pos] == b'E') {
+            self.pos = self.pos +% 1_usize;
+            if self.pos < input.len && (input[self.pos] == b'+' || input[self.pos] == b'-') {
+                self.pos = self.pos +% 1_usize;
+            }
+            while self.pos < input.len && input[self.pos] >= b'0' && input[self.pos] <= b'9' {
+                self.pos = self.pos +% 1_usize;
+            }
+        }
+        let tok = input.sub(start, self.pos) catch { return .InvalidNumber; };
+        let num = try dom.parse_decimal_num(tok, false, false, true, true);
+        if num.is_float {
+            return try self.doc.make_f64(alloc, num.f64_val);
+        }
+        return try self.doc.make_i64(alloc, num.i64_val);
+    }
+
+    fn parse_literal(self: *mut Self, input: *[u8], lit: *[u8]) -> !dom.ParseError {
+        if self.pos +% lit.len > input.len { return .UnexpectedEof; }
+        var i: usize = 0_usize;
+        while i < lit.len {
+            let p = self.pos +% i;
+            if p >= input.len || input[p] != lit[i] { return .UnexpectedToken; }
+            i = i +% 1_usize;
+        }
+        self.pos = self.pos +% lit.len;
+        return;
+    }
+
+    @recursive
+    fn parse_array(self: *mut Self, alloc: *mut AllocCap, input: *[u8], depth: u16) -> u32 ! dom.ParseError {
+        if depth >= self.max_depth { return .DepthExceeded; }
+        self.pos = self.pos +% 1_usize;
+        self.skip_ws(input);
+        if self.pos >= input.len { return .UnexpectedEof; }
+        if input[self.pos] == b']' {
+            self.pos = self.pos +% 1_usize;
+            let start0 = self.doc.elems.len().trunc.[u32]();
+            return try self.doc.make_array(alloc, start0, 0_u32);
+        }
+
+        let mark = self.scratch_elems.len();
+        let next_depth = depth +% 1_u16;
+        loop {
+            let elem_id = try self.parse_value(alloc, input, next_depth);
+            self.scratch_elems.push(alloc, elem_id) catch { return .OutOfMemory; };
+            self.skip_ws(input);
+            if self.pos >= input.len { return .UnexpectedEof; }
+            let sep = input[self.pos];
+            if sep == b',' {
+                self.pos = self.pos +% 1_usize;
+                self.skip_ws(input);
+                if self.pos >= input.len { return .UnexpectedEof; }
+                if input[self.pos] == b']' { return .UnexpectedToken; }
+                continue;
+            }
+            if sep == b']' { self.pos = self.pos +% 1_usize; break; }
+            return .UnexpectedToken;
+        }
+
+        let total = self.scratch_elems.len();
+        let count = total -% mark;
+        let start = self.doc.elems.len();
+        if start >= 0x7FFFFFFE_usize || count >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+        if count > 0_usize {
+            let sl = self.scratch_elems.as_slice().sub(mark, total) catch { return .OutOfMemory; };
+            self.doc.elems.push_slice(alloc, sl) catch { return .OutOfMemory; };
+            while self.scratch_elems.len() > mark { _ = self.scratch_elems.pop(); }
+        }
+        return try self.doc.make_array(alloc, start.trunc.[u32](), count.trunc.[u32]());
+    }
+
+    @recursive
+    fn parse_object(self: *mut Self, alloc: *mut AllocCap, input: *[u8], depth: u16) -> u32 ! dom.ParseError {
+        if depth >= self.max_depth { return .DepthExceeded; }
+        self.pos = self.pos +% 1_usize;
+        self.skip_ws(input);
+        if self.pos >= input.len { return .UnexpectedEof; }
+        if input[self.pos] == b'}' {
+            self.pos = self.pos +% 1_usize;
+            let start0 = self.doc.members.len().trunc.[u32]();
+            return try self.doc.make_object(alloc, start0, 0_u32);
+        }
+
+        let mark = self.scratch_members.len();
+        let next_depth = depth +% 1_u16;
+        loop {
+            if input[self.pos] != b'"' { return .UnexpectedToken; }
+            let kspan = try self.parse_string_span(alloc, input);
+            self.skip_ws(input);
+            if self.pos >= input.len { return .UnexpectedEof; }
+            if input[self.pos] != b':' { return .UnexpectedToken; }
+            self.pos = self.pos +% 1_usize;
+            self.skip_ws(input);
+            let val_id = try self.parse_value(alloc, input, next_depth);
+            self.scratch_members.push(
+                alloc,
+                dom.ObjMember.{ key_off: kspan.off, key_len: kspan.len, val_id: val_id },
+            ) catch { return .OutOfMemory; };
+            self.skip_ws(input);
+            if self.pos >= input.len { return .UnexpectedEof; }
+            let sep = input[self.pos];
+            if sep == b',' {
+                self.pos = self.pos +% 1_usize;
+                self.skip_ws(input);
+                if self.pos >= input.len { return .UnexpectedEof; }
+                if input[self.pos] == b'}' { return .UnexpectedToken; }
+                continue;
+            }
+            if sep == b'}' { self.pos = self.pos +% 1_usize; break; }
+            return .UnexpectedToken;
+        }
+
+        let total = self.scratch_members.len();
+        let count = total -% mark;
+        let start = self.doc.members.len();
+        if start >= 0x7FFFFFFE_usize || count >= 0x7FFFFFFE_usize { return .OutOfMemory; }
+        if count > 0_usize {
+            let sl = self.scratch_members.as_slice().sub(mark, total) catch { return .OutOfMemory; };
+            self.doc.members.push_slice(alloc, sl) catch { return .OutOfMemory; };
+            while self.scratch_members.len() > mark { _ = self.scratch_members.pop(); }
+        }
+        return try self.doc.make_object(alloc, start.trunc.[u32](), count.trunc.[u32]());
+    }
+
+    @recursive
+    fn parse_value(self: *mut Self, alloc: *mut AllocCap, input: *[u8], depth: u16) -> u32 ! dom.ParseError {
+        self.skip_ws(input);
+        if self.pos >= input.len { return .UnexpectedEof; }
+        let b = input[self.pos];
+        if b == b'{' { return try self.parse_object(alloc, input, depth); }
+        if b == b'[' { return try self.parse_array(alloc, input, depth); }
+        if b == b'"' {
+            let sp = try self.parse_string_span(alloc, input);
+            return try self.doc.make_str_span(alloc, sp);
+        }
+        if b == b't' { try self.parse_literal(input, "true".as_bytes()); return try self.doc.make_bool(alloc, true); }
+        if b == b'f' { try self.parse_literal(input, "false".as_bytes()); return try self.doc.make_bool(alloc, false); }
+        if b == b'n' { try self.parse_literal(input, "null".as_bytes()); return try self.doc.make_null(alloc); }
+        if b == b'-' || (b >= b'0' && b <= b'9') { return try self.parse_number(alloc, input); }
+        return .UnexpectedToken;
+    }
+
+    fn destroy(self: Parser, alloc: *mut AllocCap) {
+        let Parser.{ pos: _, max_depth: _, doc, scratch_elems, scratch_members } = self;
+        doc.destroy(alloc);
+        scratch_elems.destroy(alloc);
+        scratch_members.destroy(alloc);
+    }
+}
+
+/// Strict RFC 8259 JSON parser returning a flat arena-indexed `dom.Doc`.
+pub fn parse_json(alloc: *mut AllocCap, input: *[u8], max_depth: u16) -> dom.Doc ! dom.ParseError {
+    str.validate_utf8(input) catch { return .InvalidUtf8; };
+    let eff_depth = dom.effective_max_depth(max_depth);
+    var p = try Parser.init(alloc, eff_depth, input.len);
+    errdefer p.destroy(alloc);
+
+    let root_id = try p.parse_value(alloc, input, 0_u16);
+    p.skip_ws(input);
+    if p.pos < input.len { return .TrailingGarbage; }
+    p.doc.root_id = root_id;
+
+    let Parser.{ pos: _, max_depth: _, doc: out_doc, scratch_elems: se, scratch_members: sm } = p;
+    se.destroy(alloc);
+    sm.destroy(alloc);
+    return out_doc;
+}
+
+impl dom.Doc {
+    pub fn parse_json(alloc: *mut AllocCap, input: *[u8], max_depth: u16) -> dom.Doc ! dom.ParseError {
+        return try parse_json(alloc, input, max_depth);
+    }
+}

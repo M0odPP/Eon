@@ -1,0 +1,492 @@
+module eon_archive.security;
+
+import core.col;
+
+// ============================================================================
+// Pure-Eon Archive Security Invariants, Limits, RatioMonitor & Path Validation
+// Matches RixFiles Spec Ch. 08 §2.2–§2.3 & Ch. 09 §8.3 verbatim.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// ============================================================================
+
+pub const MAX_ENTRIES: u32                 = 100_000_u32;
+pub const MAX_UNCOMPRESSED_BYTES: u64      = 34_359_738_368_u64; // 32 GiB
+pub const MAX_DECODER_DICT_BYTES: u64      = 134_217_728_u64;    // 128 MiB
+pub const MAX_XZ_MEMORY_KIB: u32           = 131_072_u32;        // 128 MiB in KiB
+pub const RATIO_WARN_THRESHOLD: u64        = 200_u64;
+pub const RATIO_MIN_OUTPUT_BYTES: u64      = 67_108_864_u64;     // 64 MiB
+pub const RATIO_HARD_ABORT: u64            = 1000_u64;
+pub const RATIO_HARD_MIN_OUTPUT_BYTES: u64 = 268_435_456_u64;    // 256 MiB
+pub const MAX_PATH_DEPTH: u16              = 64_u16;
+pub const MAX_PATH_BYTES: usize            = 4096_usize;
+pub const MAX_PREVIEW_MEMBER_BYTES: u64    = 134_217_728_u64;    // 128 MiB
+pub const ALLOWED_MODE_MASK: u32           = 0x1FF_u32;          // 0o777 (strips SUID/SGID/sticky!)
+
+pub error ArchiveError {
+    UnsupportedFormat,
+    NotRegularFile,
+    CorruptHeader,
+    CorruptData,
+    ChecksumMismatch,
+    Truncated,
+    InvalidMemberPath,
+    PathDepthExceeded,
+    EntryLimitExceeded,
+    SizeLimitExceeded,
+    MemoryLimitExceeded,
+    CompressionBombWarn,
+    CompressionBombAborted,
+    WrongPassword,
+    PasswordRequired,
+    SymlinkEscapeDetected,
+    EntryNotFound,
+    Cancelled,
+    WorkerFailed,
+    IoError,
+    OutOfMemory,
+}
+
+pub enum EntryKind : u8 {
+    File = 0,
+    Dir = 1,
+    Special = 2,
+}
+
+pub struct ArchiveEntry {
+    pub path_off: u32;
+    pub path_len: u16;
+    pub kind: EntryKind;
+    pub encrypted: bool;
+    pub method: u16;           // 0 = Store, 8 = Deflate
+    pub compressed_size: u64;
+    pub uncompressed_size: u64;
+    pub mtime_unix: i64;
+    pub unix_mode: u32;        // Masked with ALLOWED_MODE_MASK (0o777)
+    pub crc32: u32;
+    pub data_offset: u64;      // ZIP: LFH offset; TAR: payload offset; GZ: 0
+}
+
+pub struct ArchiveLimits {
+    pub max_entries: u32;
+    pub max_total_uncompressed: u64;
+    pub max_decoder_dict_bytes: u64;
+    pub ratio_warn_threshold: u64;
+    pub ratio_min_output_bytes: u64;
+    pub ratio_hard_abort: u64;
+    pub ratio_hard_min_output_bytes: u64;
+    pub max_path_bytes: usize;
+    pub max_path_depth: u16;
+    pub user_confirmed_ratio: bool;
+}
+
+impl ArchiveLimits {
+    @inline
+    pub fn default() -> ArchiveLimits @noalloc {
+        return ArchiveLimits.{
+            max_entries: MAX_ENTRIES,
+            max_total_uncompressed: MAX_UNCOMPRESSED_BYTES,
+            max_decoder_dict_bytes: MAX_DECODER_DICT_BYTES,
+            ratio_warn_threshold: RATIO_WARN_THRESHOLD,
+            ratio_min_output_bytes: RATIO_MIN_OUTPUT_BYTES,
+            ratio_hard_abort: RATIO_HARD_ABORT,
+            ratio_hard_min_output_bytes: RATIO_HARD_MIN_OUTPUT_BYTES,
+            max_path_bytes: MAX_PATH_BYTES,
+            max_path_depth: MAX_PATH_DEPTH,
+            user_confirmed_ratio: false,
+        };
+    }
+
+    @inline
+    pub fn for_preview() -> ArchiveLimits @noalloc {
+        return ArchiveLimits.{
+            max_entries: MAX_ENTRIES,
+            max_total_uncompressed: MAX_PREVIEW_MEMBER_BYTES,
+            max_decoder_dict_bytes: MAX_DECODER_DICT_BYTES,
+            ratio_warn_threshold: RATIO_WARN_THRESHOLD,
+            ratio_min_output_bytes: RATIO_MIN_OUTPUT_BYTES,
+            ratio_hard_abort: RATIO_HARD_ABORT,
+            ratio_hard_min_output_bytes: RATIO_HARD_MIN_OUTPUT_BYTES,
+            max_path_bytes: MAX_PATH_BYTES,
+            max_path_depth: MAX_PATH_DEPTH,
+            user_confirmed_ratio: false,
+        };
+    }
+
+    @inline
+    pub fn clone(self: *Self) -> ArchiveLimits @noalloc {
+        return ArchiveLimits.{
+            max_entries: self.max_entries,
+            max_total_uncompressed: self.max_total_uncompressed,
+            max_decoder_dict_bytes: self.max_decoder_dict_bytes,
+            ratio_warn_threshold: self.ratio_warn_threshold,
+            ratio_min_output_bytes: self.ratio_min_output_bytes,
+            ratio_hard_abort: self.ratio_hard_abort,
+            ratio_hard_min_output_bytes: self.ratio_hard_min_output_bytes,
+            max_path_bytes: self.max_path_bytes,
+            max_path_depth: self.max_path_depth,
+            user_confirmed_ratio: self.user_confirmed_ratio,
+        };
+    }
+}
+
+pub struct RatioMonitor {
+    pub compressed_in: u64;
+    pub uncompressed_out: u64;
+    pub user_confirmed_ratio: bool;
+}
+
+impl RatioMonitor {
+    @inline
+    pub fn new(user_confirmed_ratio: bool) -> RatioMonitor @noalloc {
+        return RatioMonitor.{
+            compressed_in: 0_u64,
+            uncompressed_out: 0_u64,
+            user_confirmed_ratio: user_confirmed_ratio,
+        };
+    }
+
+    /// Canonical Ch. 08 §2.2 ratio check:
+    /// Returns `0` = ok, `1` = warn (`> 200:1` after `64 MiB` unless `user_confirmed_ratio`),
+    /// `2` = hard non-overridable abort (`> 1000:1` after `256 MiB` or `> 32 GiB`).
+    @inline
+    pub fn check(self: *Self) -> u8 @noalloc {
+        if self.uncompressed_out > MAX_UNCOMPRESSED_BYTES {
+            return 2_u8;
+        }
+        if self.uncompressed_out < RATIO_MIN_OUTPUT_BYTES {
+            return 0_u8;
+        }
+        let denom = if self.compressed_in == 0_u64 { 1_u64 } else { self.compressed_in };
+        let ratio = self.uncompressed_out / denom;
+        if self.uncompressed_out >= RATIO_HARD_MIN_OUTPUT_BYTES && ratio > RATIO_HARD_ABORT {
+            return 2_u8;
+        }
+        if !self.user_confirmed_ratio && ratio > RATIO_WARN_THRESHOLD {
+            return 1_u8;
+        }
+        return 0_u8;
+    }
+
+    /// Parameterized ratio check using caller-configured `ArchiveLimits`.
+    @inline
+    pub fn check_with_limits(self: *Self, limits: *ArchiveLimits) -> u8 @noalloc {
+        if self.uncompressed_out > limits.max_total_uncompressed {
+            return 2_u8;
+        }
+        let denom = if self.compressed_in == 0_u64 { 1_u64 } else { self.compressed_in };
+        let ratio = self.uncompressed_out / denom;
+        if self.uncompressed_out >= limits.ratio_hard_min_output_bytes && ratio > limits.ratio_hard_abort {
+            return 2_u8;
+        }
+        if self.uncompressed_out >= limits.ratio_min_output_bytes
+            && !self.user_confirmed_ratio
+            && ratio > limits.ratio_warn_threshold
+        {
+            return 1_u8;
+        }
+        return 0_u8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Overflow-Safe Checked Arithmetic & Permission Stripping Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+pub fn checked_add_u64(a: u64, b: u64) -> ?u64 @noalloc {
+    if a > 0xFFFFFFFFFFFFFFFF_u64 - b {
+        return null;
+    }
+    return a +% b;
+}
+
+@inline
+pub fn checked_mul_u64(a: u64, b: u64) -> ?u64 @noalloc {
+    if a == 0_u64 || b == 0_u64 {
+        return 0_u64;
+    }
+    if a > 0xFFFFFFFFFFFFFFFF_u64 / b {
+        return null;
+    }
+    return a *% b;
+}
+
+@inline
+pub fn checked_add_usize(a: usize, b: usize) -> ?usize @noalloc {
+    let max_u: usize = 0_usize -% 1_usize;
+    let rem = max_u -% b;
+    if a > rem {
+        return null;
+    }
+    return a +% b;
+}
+
+@inline
+pub fn checked_add_u64_limit(a: u64, b: u64, lim: u64) -> u64 ! ArchiveError @noalloc {
+    if a > lim || b > lim - a {
+        return .SizeLimitExceeded;
+    }
+    return a +% b;
+}
+
+/// Strips SUID (04000), SGID (02000), sticky (01000) and file-type bits unconditionally.
+@inline
+pub fn strip_special_mode_bits(mode: u32) -> u32 @noalloc {
+    return mode & ALLOWED_MODE_MASK;
+}
+
+/// Strips privileged bits and fills sensible Unix defaults (`0o755` dir / `0o644` file) when `mode == 0`.
+@inline
+pub fn sanitize_unix_mode(raw_mode: u32, is_dir: bool) -> u32 @noalloc {
+    if raw_mode == 0_u32 {
+        return if is_dir { 0x1ED_u32 } else { 0x1A4_u32 };
+    }
+    return raw_mode & ALLOWED_MODE_MASK;
+}
+
+/// Classifies Unix `st_mode` file-type bits (`S_IFMT = 0xF000`).
+@inline
+pub fn classify_unix_mode(raw_mode: u32, trailing_slash: bool) -> EntryKind @noalloc {
+    let ft = raw_mode & 0xF000_u32;
+    if ft == 0xA000_u32 || ft == 0x1000_u32 || ft == 0x2000_u32
+        || ft == 0x6000_u32 || ft == 0xC000_u32
+    {
+        return .Special;
+    }
+    if ft == 0x4000_u32 || trailing_slash {
+        return .Dir;
+    }
+    return .File;
+}
+
+// ---------------------------------------------------------------------------
+// Member Path Sanitization (Zip-Slip / Traversal / Backslash / Drive Rejector)
+// ---------------------------------------------------------------------------
+
+@inline
+fn is_ascii_alpha(b: u8) -> bool @noalloc {
+    return (b >= 0x41_u8 && b <= 0x5A_u8) || (b >= 0x61_u8 && b <= 0x7A_u8);
+}
+
+/// Validates and normalizes an archive member path into clean relative POSIX segments.
+/// Hard-rejects: empty, >`max_bytes`, embedded NUL `0x00`, backslash `\` (NEVER normalized!),
+/// leading `/`, Windows drive prefix (`[A-Za-z]:` at first segment), `..`, depth > `max_depth`.
+/// Allows valid Linux filenames containing `:` (e.g. `2026-12-06T14:32:00.log`).
+pub fn validate_member_path_with_limits(
+    alloc: *mut AllocCap,
+    raw_bytes: *[u8],
+    max_bytes: usize,
+    max_depth: u16,
+    out_norm: *mut col.DynBuf[u8],
+) -> u16 ! ArchiveError {
+    out_norm.clear();
+    if raw_bytes.len == 0_usize || raw_bytes.len > max_bytes {
+        return .InvalidMemberPath;
+    }
+    if raw_bytes[0_usize] == 0x2F_u8 {
+        return .InvalidMemberPath;
+    }
+
+    var depth: u16 = 0_u16;
+    var seg_start: usize = 0_usize;
+    var i: usize = 0_usize;
+    while i <= raw_bytes.len {
+        var at_sep = false;
+        if i == raw_bytes.len {
+            at_sep = true;
+        } else if i < raw_bytes.len {
+            let b = raw_bytes[i];
+            if b == 0x00_u8 || b == 0x5C_u8 {
+                out_norm.clear();
+                return .InvalidMemberPath;
+            }
+            at_sep = b == 0x2F_u8;
+        }
+
+        if at_sep {
+            let seg_len = if i >= seg_start { i - seg_start } else { 0_usize };
+            if seg_len > 0_usize {
+                let seg = raw_bytes.sub(seg_start, i) catch {
+                    out_norm.clear();
+                    return .InvalidMemberPath;
+                };
+                if seg.len == 2_usize && seg[0_usize] == 0x2E_u8 && seg[1_usize] == 0x2E_u8 {
+                    out_norm.clear();
+                    return .InvalidMemberPath;
+                }
+                if !(seg.len == 1_usize && seg[0_usize] == 0x2E_u8) {
+                    if depth == 0_u16 && seg.len >= 2_usize
+                        && is_ascii_alpha(seg[0_usize]) && seg[1_usize] == 0x3A_u8
+                    {
+                        out_norm.clear();
+                        return .InvalidMemberPath;
+                    }
+                    if depth >= max_depth {
+                        out_norm.clear();
+                        return .PathDepthExceeded;
+                    }
+                    if out_norm.len() > 0_usize {
+                        out_norm.push(alloc, 0x2F_u8) catch {
+                            out_norm.clear();
+                            return .OutOfMemory;
+                        };
+                    }
+                    out_norm.push_slice(alloc, seg) catch {
+                        out_norm.clear();
+                        return .OutOfMemory;
+                    };
+                    depth = depth +% 1_u16;
+                }
+            }
+            seg_start = i +% 1_usize;
+        }
+        i = i +% 1_usize;
+    }
+
+    if depth == 0_u16 || out_norm.len() == 0_usize || out_norm.len() > max_bytes {
+        out_norm.clear();
+        return .InvalidMemberPath;
+    }
+    return depth;
+}
+
+/// Validates and normalizes a member path using canonical `MAX_PATH_BYTES` (4096) & `MAX_PATH_DEPTH` (64).
+pub fn validate_member_path(
+    alloc: *mut AllocCap,
+    raw_bytes: *[u8],
+    out_norm: *mut col.DynBuf[u8],
+) -> u16 ! ArchiveError {
+    return try validate_member_path_with_limits(alloc, raw_bytes, MAX_PATH_BYTES, MAX_PATH_DEPTH, out_norm);
+}
+
+// ---------------------------------------------------------------------------
+// Smart Tar-Bomb Root Analyzer (Ch. 08 §2.3)
+// ---------------------------------------------------------------------------
+
+pub enum SmartExtractKind : u8 {
+    Empty = 0,
+    SingleRootDir = 1,
+    SingleBareFile = 2,
+    MultiRootWrap = 3,
+}
+
+pub struct SmartExtractPlan {
+    pub kind: SmartExtractKind;
+    pub root_off: u32;
+    pub root_len: u16;
+    pub distinct_roots: u32;
+}
+
+@inline
+fn bytes_equal_noalloc(a: *[u8], b: *[u8]) -> bool @noalloc {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+/// Inspects validated archive entries and classifies extraction layout to prevent tar-bombs.
+pub fn plan_smart_extract(entries: *[ArchiveEntry], path_arena: *[u8]) -> SmartExtractPlan @noalloc {
+    var has_first = false;
+    var first_off: usize = 0_usize;
+    var first_len: usize = 0_usize;
+    var root_is_dir = false;
+    var bare_file_seen = false;
+    var extractable: u32 = 0_u32;
+
+    var i: usize = 0_usize;
+    while i < entries.len {
+        let e = entries[i];
+        if e.kind != .Special {
+            let p_off = e.path_off.widen.[usize]();
+            let p_len = e.path_len.widen.[usize]();
+            if p_len > 0_usize && p_off <= path_arena.len && p_len <= path_arena.len - p_off {
+                let p_end = p_off +% p_len;
+                var slash_pos = p_end;
+                var j = p_off;
+                while j < p_end {
+                    if path_arena[j] == 0x2F_u8 {
+                        slash_pos = j;
+                        break;
+                    }
+                    j = j +% 1_usize;
+                }
+                let seg_len = slash_pos - p_off;
+                let under_dir = (slash_pos < p_end) || (e.kind == .Dir);
+                extractable = extractable +% 1_u32;
+
+                if !has_first {
+                    has_first = true;
+                    first_off = p_off;
+                    first_len = seg_len;
+                    root_is_dir = under_dir;
+                    bare_file_seen = !under_dir;
+                } else {
+                    let s1 = path_arena.sub(first_off, first_off +% first_len) catch {
+                        return SmartExtractPlan.{ kind: .MultiRootWrap, root_off: 0_u32, root_len: 0_u16, distinct_roots: 2_u32 };
+                    };
+                    let s2 = path_arena.sub(p_off, p_off +% seg_len) catch {
+                        return SmartExtractPlan.{ kind: .MultiRootWrap, root_off: 0_u32, root_len: 0_u16, distinct_roots: 2_u32 };
+                    };
+                    if !bytes_equal_noalloc(s1, s2) {
+                        return SmartExtractPlan.{
+                            kind: .MultiRootWrap,
+                            root_off: 0_u32,
+                            root_len: 0_u16,
+                            distinct_roots: 2_u32,
+                        };
+                    }
+                    if under_dir {
+                        root_is_dir = true;
+                    } else {
+                        bare_file_seen = true;
+                    }
+                    // Same root name used as both bare file and directory -> wrap safely!
+                    if root_is_dir && bare_file_seen {
+                        return SmartExtractPlan.{
+                            kind: .MultiRootWrap,
+                            root_off: 0_u32,
+                            root_len: 0_u16,
+                            distinct_roots: 2_u32,
+                        };
+                    }
+                }
+            }
+        }
+        i = i +% 1_usize;
+    }
+
+    if !has_first || extractable == 0_u32 {
+        return SmartExtractPlan.{
+            kind: .Empty,
+            root_off: 0_u32,
+            root_len: 0_u16,
+            distinct_roots: 0_u32,
+        };
+    }
+
+    let kind = if root_is_dir {
+        SmartExtractKind.SingleRootDir
+    } else if extractable == 1_u32 {
+        SmartExtractKind.SingleBareFile
+    } else {
+        SmartExtractKind.MultiRootWrap
+    };
+    return SmartExtractPlan.{
+        kind: kind,
+        root_off: first_off.trunc.[u32](),
+        root_len: first_len.trunc.[u16](),
+        distinct_roots: 1_u32,
+    };
+}
+
+/// Classifies archive root layout: `SingleRootDir`, `SingleBareFile`, `MultiRootWrap`, or `Empty`.
+pub fn analyze_smart_extract(entries: *[ArchiveEntry], path_arena: *[u8]) -> SmartExtractKind @noalloc {
+    return plan_smart_extract(entries, path_arena).kind;
+}

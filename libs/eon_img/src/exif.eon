@@ -1,0 +1,467 @@
+module eon_img.exif;
+
+// ============================================================================
+// Pure-Eon Safe TIFF / EXIF / GPS Metadata Parser (`libs/eon_img/src/exif.eon`)
+// 0 `@hal`, 0 `raw`, 0 heap allocations (`@noalloc`), bounded IFD traversal
+// (`<= 128` entries/IFD) with visited-offset cycle protection.
+// ============================================================================
+
+const MAX_IFD_ENTRIES: usize = 128_usize;
+const MAX_VISITED_IFDS: usize = 16_usize;
+
+pub struct ExifData {
+    pub has_exif: bool;
+    pub orientation: u8;
+    pub make: [64]u8;
+    pub make_len: u8;
+    pub model: [64]u8;
+    pub model_len: u8;
+    pub lens_model: [64]u8;
+    pub lens_model_len: u8;
+    pub date_taken: [64]u8;
+    pub date_taken_len: u8;
+    pub focal_mm_x10: u32;
+    pub fnumber_x10: u16;
+    pub shutter_num: u32;
+    pub shutter_den: u32;
+    pub iso: u32;
+    pub has_gps: bool;
+    pub gps_lat_e6: i32;
+    pub gps_lon_e6: i32;
+}
+
+impl ExifData {
+    pub fn empty() -> ExifData @noalloc {
+        return ExifData.{
+            has_exif: false,
+            orientation: 1_u8,
+            make: [0_u8; 64],
+            make_len: 0_u8,
+            model: [0_u8; 64],
+            model_len: 0_u8,
+            lens_model: [0_u8; 64],
+            lens_model_len: 0_u8,
+            date_taken: [0_u8; 64],
+            date_taken_len: 0_u8,
+            focal_mm_x10: 0_u32,
+            fnumber_x10: 0_u16,
+            shutter_num: 0_u32,
+            shutter_den: 0_u32,
+            iso: 0_u32,
+            has_gps: false,
+            gps_lat_e6: 0_i32,
+            gps_lon_e6: 0_i32,
+        };
+    }
+
+    pub fn clear(self: *mut Self) @noalloc {
+        self.has_exif = false;
+        self.orientation = 1_u8;
+        self.make_len = 0_u8;
+        self.model_len = 0_u8;
+        self.lens_model_len = 0_u8;
+        self.date_taken_len = 0_u8;
+        self.focal_mm_x10 = 0_u32;
+        self.fnumber_x10 = 0_u16;
+        self.shutter_num = 0_u32;
+        self.shutter_den = 0_u32;
+        self.iso = 0_u32;
+        self.has_gps = false;
+        self.gps_lat_e6 = 0_i32;
+        self.gps_lon_e6 = 0_i32;
+    }
+
+    pub view fn make_slice(self: *Self) -> *[u8] @noalloc {
+        let n = self.make_len.widen.[usize]();
+        let cl = if n <= 64_usize { n } else { 64_usize };
+        return self.make[0_usize..cl];
+    }
+
+    pub view fn model_slice(self: *Self) -> *[u8] @noalloc {
+        let n = self.model_len.widen.[usize]();
+        let cl = if n <= 64_usize { n } else { 64_usize };
+        return self.model[0_usize..cl];
+    }
+
+    pub view fn lens_slice(self: *Self) -> *[u8] @noalloc {
+        let n = self.lens_model_len.widen.[usize]();
+        let cl = if n <= 64_usize { n } else { 64_usize };
+        return self.lens_model[0_usize..cl];
+    }
+
+    pub view fn date_slice(self: *Self) -> *[u8] @noalloc {
+        let n = self.date_taken_len.widen.[usize]();
+        let cl = if n <= 64_usize { n } else { 64_usize };
+        return self.date_taken[0_usize..cl];
+    }
+}
+
+@inline
+fn rd_u16(b: *[u8], off: usize, big_endian: bool) -> u16 @noalloc {
+    if b.len < 2_usize || off > b.len - 2_usize {
+        return 0_u16;
+    }
+    let b0 = b[off].widen.[u16]();
+    let b1 = b[off + 1_usize].widen.[u16]();
+    return if big_endian { (b0 <<% 8_u16) | b1 } else { b0 | (b1 <<% 8_u16) };
+}
+
+@inline
+fn rd_u32(b: *[u8], off: usize, big_endian: bool) -> u32 @noalloc {
+    if b.len < 4_usize || off > b.len - 4_usize {
+        return 0_u32;
+    }
+    let b0 = b[off].widen.[u32]();
+    let b1 = b[off + 1_usize].widen.[u32]();
+    let b2 = b[off + 2_usize].widen.[u32]();
+    let b3 = b[off + 3_usize].widen.[u32]();
+    if big_endian {
+        return (b0 <<% 24_u32) | (b1 <<% 16_u32) | (b2 <<% 8_u32) | b3;
+    }
+    return b0 | (b1 <<% 8_u32) | (b2 <<% 16_u32) | (b3 <<% 24_u32);
+}
+
+struct Rational {
+    num: u32;
+    den: u32;
+    ok: bool;
+}
+
+fn read_rational_at(b: *[u8], off: usize, be: bool) -> Rational @noalloc {
+    if b.len < 8_usize || off > b.len - 8_usize {
+        return Rational.{ num: 0_u32, den: 0_u32, ok: false };
+    }
+    let n = rd_u32(b, off, be);
+    let d = rd_u32(b, off +% 4_usize, be);
+    if d == 0_u32 {
+        return Rational.{ num: 0_u32, den: 0_u32, ok: false };
+    }
+    return Rational.{ num: n, den: d, ok: true };
+}
+
+fn read_entry_u32(b: *[u8], entry_off: usize, typ: u16, count: u32, be: bool) -> u32 @noalloc {
+    if count == 0_u32 {
+        return 0_u32;
+    }
+    if typ == 3_u16 {
+        // SHORT (2 bytes): inline in first 2 bytes of value/offset field when count <= 2
+        if count <= 2_u32 {
+            return rd_u16(b, entry_off +% 8_usize, be).widen.[u32]();
+        }
+        let val_off = rd_u32(b, entry_off +% 8_usize, be).widen.[usize]();
+        return rd_u16(b, val_off, be).widen.[u32]();
+    }
+    if typ == 4_u16 {
+        // LONG (4 bytes)
+        if count == 1_u32 {
+            return rd_u32(b, entry_off +% 8_usize, be);
+        }
+        let val_off = rd_u32(b, entry_off +% 8_usize, be).widen.[usize]();
+        return rd_u32(b, val_off, be);
+    }
+    return 0_u32;
+}
+
+fn copy_ascii_entry(b: *[u8], entry_off: usize, count: u32, be: bool, dst: *mut [64]u8) -> u8 @noalloc {
+    if count == 0_u32 {
+        return 0_u8;
+    }
+    let src_off: usize = if count <= 4_u32 {
+        entry_off +% 8_usize
+    } else {
+        rd_u32(b, entry_off +% 8_usize, be).widen.[usize]()
+    };
+    if src_off >= b.len {
+        return 0_u8;
+    }
+    let avail = b.len - src_off;
+    var n = count.widen.[usize]();
+    if n > avail { n = avail; }
+    if n > 64_usize { n = 64_usize; }
+
+    var len: usize = 0_usize;
+    var i: usize = 0_usize;
+    while i < n && len < 64_usize {
+        let si = src_off +% i;
+        let ch = b[si];
+        if ch == 0_u8 {
+            break;
+        }
+        dst[len] = ch;
+        len = len +% 1_usize;
+        i = i +% 1_usize;
+    }
+    // Trim trailing ASCII spaces
+    while len > 0_usize && len <= 64_usize && dst[len - 1_usize] == b' ' {
+        len = len - 1_usize;
+    }
+    return len.trunc.[u8]();
+}
+
+struct VisitedSet {
+    offsets: [16]u32;
+    len: usize;
+}
+
+impl VisitedSet {
+    fn init() -> VisitedSet @noalloc {
+        return VisitedSet.{ offsets: [0_u32; 16], len: 0_usize };
+    }
+
+    fn mark_if_new(self: *mut Self, off: u32) -> bool @noalloc {
+        var i: usize = 0_usize;
+        while i < self.len && i < MAX_VISITED_IFDS {
+            if self.offsets[i] == off {
+                return false;
+            }
+            i = i +% 1_usize;
+        }
+        if self.len >= MAX_VISITED_IFDS {
+            return false;
+        }
+        self.offsets[self.len] = off;
+        self.len = self.len +% 1_usize;
+        return true;
+    }
+}
+
+fn parse_gps_dms_e6(b: *[u8], entry_off: usize, count: u32, be: bool) -> i64 @noalloc {
+    if count < 3_u32 {
+        return -1_i64;
+    }
+    let off = rd_u32(b, entry_off +% 8_usize, be).widen.[usize]();
+    if b.len < 24_usize || off > b.len - 24_usize {
+        return -1_i64;
+    }
+    let deg = read_rational_at(b, off, be);
+    let min = read_rational_at(b, off +% 8_usize, be);
+    let sec = read_rational_at(b, off +% 16_usize, be);
+    if !deg.ok || !min.ok || !sec.ok || deg.den == 0_u32 {
+        return -1_i64;
+    }
+    // Compute scaled micro-degrees with 64-bit integer arithmetic
+    let d_den = deg.den.widen.[u64]();
+    let d_e6 = (deg.num.widen.[u64]() *% 1000000_u64 +% (d_den >> 1_u64)) / d_den;
+    let m_den = min.den.widen.[u64]() *% 60_u64;
+    let m_e6 = if m_den > 0_u64 {
+        (min.num.widen.[u64]() *% 1000000_u64 +% (m_den >> 1_u64)) / m_den
+    } else {
+        0_u64
+    };
+    let s_den = sec.den.widen.[u64]() *% 3600_u64;
+    let s_e6 = if s_den > 0_u64 {
+        (sec.num.widen.[u64]() *% 1000000_u64 +% (s_den >> 1_u64)) / s_den
+    } else {
+        0_u64
+    };
+    let total = d_e6 +% m_e6 +% s_e6;
+    if total > 180000000_u64 {
+        return -1_i64;
+    }
+    return total.bitcast.[i64]();
+}
+
+fn parse_gps_ifd(b: *[u8], ifd_off: u32, be: bool, visited: *mut VisitedSet, out: *mut ExifData) @noalloc {
+    if !visited.mark_if_new(ifd_off) {
+        return;
+    }
+    let off = ifd_off.widen.[usize]();
+    if b.len < 2_usize || off > b.len - 2_usize {
+        return;
+    }
+    var cnt = rd_u16(b, off, be).widen.[usize]();
+    if cnt > MAX_IFD_ENTRIES { cnt = MAX_IFD_ENTRIES; }
+
+    var lat_ref: u8 = b'N';
+    var lon_ref: u8 = b'E';
+    var lat_e6: i64 = -1_i64;
+    var lon_e6: i64 = -1_i64;
+
+    var i: usize = 0_usize;
+    while i < cnt {
+        let eoff = off +% 2_usize +% (i *% 12_usize);
+        if b.len < 12_usize || eoff > b.len - 12_usize {
+            break;
+        }
+        let tag = rd_u16(b, eoff, be);
+        let typ = rd_u16(b, eoff +% 2_usize, be);
+        let count = rd_u32(b, eoff +% 4_usize, be);
+        if tag == 0x0001_u16 && typ == 2_u16 && count >= 1_u32 {
+            lat_ref = b[eoff +% 8_usize];
+        } else if tag == 0x0002_u16 && typ == 5_u16 {
+            lat_e6 = parse_gps_dms_e6(b, eoff, count, be);
+        } else if tag == 0x0003_u16 && typ == 2_u16 && count >= 1_u32 {
+            lon_ref = b[eoff +% 8_usize];
+        } else if tag == 0x0004_u16 && typ == 5_u16 {
+            lon_e6 = parse_gps_dms_e6(b, eoff, count, be);
+        }
+        i = i +% 1_usize;
+    }
+
+    if lat_e6 >= 0_i64 && lon_e6 >= 0_i64 && lat_e6 <= 90000000_i64 && lon_e6 <= 180000000_i64 {
+        var lat = lat_e6.trunc.[i32]();
+        var lon = lon_e6.trunc.[i32]();
+        if lat_ref == b'S' || lat_ref == b's' { lat = 0_i32 -% lat; }
+        if lon_ref == b'W' || lon_ref == b'w' { lon = 0_i32 -% lon; }
+        out.has_gps = true;
+        out.gps_lat_e6 = lat;
+        out.gps_lon_e6 = lon;
+    }
+}
+
+fn parse_exif_sub_ifd(b: *[u8], ifd_off: u32, be: bool, visited: *mut VisitedSet, out: *mut ExifData) @noalloc {
+    if !visited.mark_if_new(ifd_off) {
+        return;
+    }
+    let off = ifd_off.widen.[usize]();
+    if b.len < 2_usize || off > b.len - 2_usize {
+        return;
+    }
+    var cnt = rd_u16(b, off, be).widen.[usize]();
+    if cnt > MAX_IFD_ENTRIES { cnt = MAX_IFD_ENTRIES; }
+
+    var i: usize = 0_usize;
+    while i < cnt {
+        let eoff = off +% 2_usize +% (i *% 12_usize);
+        if b.len < 12_usize || eoff > b.len - 12_usize {
+            break;
+        }
+        let tag = rd_u16(b, eoff, be);
+        let typ = rd_u16(b, eoff +% 2_usize, be);
+        let count = rd_u32(b, eoff +% 4_usize, be);
+        if tag == 0x829A_u16 && typ == 5_u16 && count >= 1_u32 {
+            // ExposureTime
+            let roff = rd_u32(b, eoff +% 8_usize, be).widen.[usize]();
+            let r = read_rational_at(b, roff, be);
+            if r.ok {
+                out.shutter_num = r.num;
+                out.shutter_den = r.den;
+            }
+        } else if tag == 0x829D_u16 && typ == 5_u16 && count >= 1_u32 {
+            // FNumber -> fnumber_x10
+            let roff = rd_u32(b, eoff +% 8_usize, be).widen.[usize]();
+            let r = read_rational_at(b, roff, be);
+            if r.ok && r.den > 0_u32 {
+                let d64 = r.den.widen.[u64]();
+                let v = (r.num.widen.[u64]() *% 10_u64 +% (d64 >> 1_u64)) / d64;
+                out.fnumber_x10 = if v <= 65535_u64 { v.trunc.[u16]() } else { 65535_u16 };
+            }
+        } else if tag == 0x8827_u16 && (typ == 3_u16 || typ == 4_u16) {
+            // ISOSpeedRatings
+            out.iso = read_entry_u32(b, eoff, typ, count, be);
+        } else if tag == 0x9003_u16 && typ == 2_u16 {
+            // DateTimeOriginal
+            out.date_taken_len = copy_ascii_entry(b, eoff, count, be, &mut out.date_taken);
+        } else if tag == 0x920A_u16 && typ == 5_u16 && count >= 1_u32 {
+            // FocalLength -> focal_mm_x10
+            let roff = rd_u32(b, eoff +% 8_usize, be).widen.[usize]();
+            let r = read_rational_at(b, roff, be);
+            if r.ok && r.den > 0_u32 {
+                let d64 = r.den.widen.[u64]();
+                let v = (r.num.widen.[u64]() *% 10_u64 +% (d64 >> 1_u64)) / d64;
+                out.focal_mm_x10 = if v <= 0xFFFFFFFF_u64 { v.trunc.[u32]() } else { 0xFFFFFFFF_u32 };
+            }
+        } else if tag == 0xA434_u16 && typ == 2_u16 {
+            // LensModel
+            out.lens_model_len = copy_ascii_entry(b, eoff, count, be, &mut out.lens_model);
+        }
+        i = i +% 1_usize;
+    }
+}
+
+/// Parses a raw TIFF block (`II\x2A\x00` or `MM\x00\x2A`) into `out` with cycle and bounds guards.
+pub fn parse_tiff_into(bytes: *[u8], out: *mut ExifData) @noalloc {
+    out.clear();
+    if bytes.len < 8_usize {
+        return;
+    }
+    let b0 = bytes[0_usize];
+    let b1 = bytes[1_usize];
+    var be = false;
+    if b0 == b'I' && b1 == b'I' {
+        be = false;
+    } else if b0 == b'M' && b1 == b'M' {
+        be = true;
+    } else {
+        return;
+    }
+    if rd_u16(bytes, 2_usize, be) != 42_u16 {
+        return;
+    }
+    let ifd0_off = rd_u32(bytes, 4_usize, be);
+    let off = ifd0_off.widen.[usize]();
+    if bytes.len < 2_usize || off > bytes.len - 2_usize {
+        return;
+    }
+
+    var visited = VisitedSet.init();
+    if !visited.mark_if_new(ifd0_off) {
+        return;
+    }
+    out.has_exif = true;
+
+    var cnt = rd_u16(bytes, off, be).widen.[usize]();
+    if cnt > MAX_IFD_ENTRIES { cnt = MAX_IFD_ENTRIES; }
+
+    var exif_ifd_off: u32 = 0_u32;
+    var gps_ifd_off: u32 = 0_u32;
+
+    var i: usize = 0_usize;
+    while i < cnt {
+        let eoff = off +% 2_usize +% (i *% 12_usize);
+        if bytes.len < 12_usize || eoff > bytes.len - 12_usize {
+            break;
+        }
+        let tag = rd_u16(bytes, eoff, be);
+        let typ = rd_u16(bytes, eoff +% 2_usize, be);
+        let count = rd_u32(bytes, eoff +% 4_usize, be);
+        if tag == 0x010F_u16 && typ == 2_u16 {
+            out.make_len = copy_ascii_entry(bytes, eoff, count, be, &mut out.make);
+        } else if tag == 0x0110_u16 && typ == 2_u16 {
+            out.model_len = copy_ascii_entry(bytes, eoff, count, be, &mut out.model);
+        } else if tag == 0x0112_u16 && (typ == 3_u16 || typ == 4_u16) {
+            let v = read_entry_u32(bytes, eoff, typ, count, be);
+            if v >= 1_u32 && v <= 8_u32 {
+                out.orientation = v.trunc.[u8]();
+            }
+        } else if tag == 0x0132_u16 && typ == 2_u16 && out.date_taken_len == 0_u8 {
+            out.date_taken_len = copy_ascii_entry(bytes, eoff, count, be, &mut out.date_taken);
+        } else if tag == 0x8769_u16 && (typ == 4_u16 || typ == 3_u16) {
+            exif_ifd_off = read_entry_u32(bytes, eoff, typ, count, be);
+        } else if tag == 0x8825_u16 && (typ == 4_u16 || typ == 3_u16) {
+            gps_ifd_off = read_entry_u32(bytes, eoff, typ, count, be);
+        }
+        i = i +% 1_usize;
+    }
+
+    if exif_ifd_off != 0_u32 {
+        parse_exif_sub_ifd(bytes, exif_ifd_off, be, &mut visited, out);
+    }
+    if gps_ifd_off != 0_u32 {
+        parse_gps_ifd(bytes, gps_ifd_off, be, &mut visited, out);
+    }
+}
+
+/// Parses a JPEG APP1 payload (`Exif\0\0` + TIFF header) into `out`.
+pub fn parse_app1_into(app1: *[u8], out: *mut ExifData) @noalloc {
+    out.clear();
+    if app1.len < 14_usize {
+        return;
+    }
+    if app1[0_usize] != b'E' || app1[1_usize] != b'x' || app1[2_usize] != b'i'
+        || app1[3_usize] != b'f' || app1[4_usize] != 0_u8 || app1[5_usize] != 0_u8
+    {
+        return;
+    }
+    let tiff = app1.sub(6_usize, app1.len) catch {
+        return;
+    };
+    parse_tiff_into(tiff, out);
+}
+
+/// Convenience value-returning wrapper over `parse_tiff_into`.
+pub fn parse_tiff(bytes: *[u8]) -> ExifData @noalloc {
+    var out = ExifData.empty();
+    parse_tiff_into(bytes, &mut out);
+    return out;
+}

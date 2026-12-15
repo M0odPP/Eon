@@ -1,0 +1,1174 @@
+module eon_gpu.atlas;
+
+import core.col;
+import eon_gpu.scene;
+
+// ============================================================================
+// Shelf-Packed Dynamic RGBA8 PolyAtlas (`libs/eon_gpu/src/atlas.eon`)
+// 100% safe, `core/`-only, ZERO `@hal`/`raw`.
+// Packs duotone SVG icons, thumbnails, and UI sprites into an RGBA8 texture
+// atlas with private 1px edge-extruded gutters (zero bilinear bleed across
+// tiles, exact 1:1 texel-center alignment, and uniform nearest-neighbor UVs),
+// coalesced dirty-rect tracking, and monotonic `generation: u64` bumps.
+// ============================================================================
+
+const ATLAS_GUTTER: u32 = 1_u32;
+const ATLAS_TILE_GAP: u32 = 2_u32; // 1px gutter on each side of every tile
+const MAX_ATLAS_DIM: u32 = 4096_u32;
+
+/// Coalesced dirty sub-rectangle (in atlas texels) pending GPU upload.
+pub struct DirtyRect {
+    pub x: u32;
+    pub y: u32;
+    pub w: u32;
+    pub h: u32;
+}
+
+impl DirtyRect {
+    @inline
+    pub fn empty() -> DirtyRect @noalloc {
+        return DirtyRect.{ x: 0_u32, y: 0_u32, w: 0_u32, h: 0_u32 };
+    }
+
+    @inline
+    pub fn is_empty(self: Self) -> bool @noalloc {
+        return self.w == 0_u32 || self.h == 0_u32;
+    }
+}
+
+/// Allocated RGBA8 tile descriptor returned by `PolyAtlas.allocate`.
+pub struct AtlasTile {
+    pub uv: f32x4;        // (u0, v0, u1, v1) exact tile bounds in normalized [0..1]
+    pub x: u32;           // atlas pixel origin X
+    pub y: u32;           // atlas pixel origin Y
+    pub w: u32;           // tile width in pixels
+    pub h: u32;           // tile height in pixels
+    pub generation: u64;  // atlas generation when uploaded
+}
+
+impl AtlasTile {
+    @inline
+    pub fn empty() -> AtlasTile @noalloc {
+        return AtlasTile.{
+            uv: .{ 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32 },
+            x: 0_u32,
+            y: 0_u32,
+            w: 0_u32,
+            h: 0_u32,
+            generation: 0_u64,
+        };
+    }
+
+    @inline
+    pub fn is_valid(self: Self) -> bool @noalloc {
+        return self.w > 0_u32 && self.h > 0_u32;
+    }
+}
+
+fn next_pow2_clamped(v: u32, min_v: u32, max_v: u32) -> u32 {
+    var p = min_v;
+    while p < v && p < max_v {
+        p = p *% 2_u32;
+    }
+    if p > max_v {
+        return max_v;
+    }
+    return p;
+}
+
+@inline
+fn write_rgba_px(dst: *mut [u8], aw: usize, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let off = (y.widen.[usize]() *% aw +% x.widen.[usize]()) *% 4_usize;
+    if dst.len >= 4_usize && off <= dst.len - 4_usize {
+        dst[off] = r;
+        dst[off + 1_usize] = g;
+        dst[off + 2_usize] = b;
+        dst[off + 3_usize] = a;
+    }
+}
+
+fn blit_tile_with_gutter(
+    dst: *mut [u8],
+    atlas_w: u32,
+    atlas_h: u32,
+    dst_x: u32,
+    dst_y: u32,
+    w: u32,
+    h: u32,
+    rgba_pixels: *[u8],
+) {
+    let aw = atlas_w.widen.[usize]();
+    let wu = w.widen.[usize]();
+    let hu = h.widen.[usize]();
+    if wu == 0_usize || hu == 0_usize {
+        return;
+    }
+
+    // 1. Copy interior RGBA8 pixels
+    var ry: usize = 0_usize;
+    while ry < hu {
+        let dy = dst_y +% ry.trunc.[u32]();
+        let src_row = ry *% wu *% 4_usize;
+        let dst_row = (dy.widen.[usize]() *% aw +% dst_x.widen.[usize]()) *% 4_usize;
+        var rx: usize = 0_usize;
+        while rx < wu {
+            let so = src_row +% rx *% 4_usize;
+            let doff = dst_row +% rx *% 4_usize;
+            if rgba_pixels.len >= 4_usize && so <= rgba_pixels.len - 4_usize
+                && dst.len >= 4_usize && doff <= dst.len - 4_usize
+            {
+                dst[doff] = rgba_pixels[so];
+                dst[doff + 1_usize] = rgba_pixels[so + 1_usize];
+                dst[doff + 2_usize] = rgba_pixels[so + 2_usize];
+                dst[doff + 3_usize] = rgba_pixels[so + 3_usize];
+            }
+            rx = rx +% 1_usize;
+        }
+        ry = ry +% 1_usize;
+    }
+
+    // 2. Extrude 1px top & bottom gutter edges (clamped-to-edge prevents bilinear bleed)
+    let has_top = dst_y >= 1_u32;
+    let has_bot = dst_y +% h < atlas_h;
+    let has_left = dst_x >= 1_u32;
+    let has_right = dst_x +% w < atlas_w;
+
+    var gx: usize = 0_usize;
+    while gx < wu {
+        let px = dst_x +% gx.trunc.[u32]();
+        if has_top {
+            let so = gx *% 4_usize;
+            if rgba_pixels.len >= 4_usize && so <= rgba_pixels.len - 4_usize {
+                write_rgba_px(dst, aw, px, dst_y - 1_u32, rgba_pixels[so], rgba_pixels[so + 1_usize], rgba_pixels[so + 2_usize], rgba_pixels[so + 3_usize]);
+            }
+        }
+        if has_bot {
+            let so = ((hu - 1_usize) *% wu +% gx) *% 4_usize;
+            if rgba_pixels.len >= 4_usize && so <= rgba_pixels.len - 4_usize {
+                write_rgba_px(dst, aw, px, dst_y +% h, rgba_pixels[so], rgba_pixels[so + 1_usize], rgba_pixels[so + 2_usize], rgba_pixels[so + 3_usize]);
+            }
+        }
+        gx = gx +% 1_usize;
+    }
+
+    // 3. Extrude 1px left & right gutter edges
+    var gy: usize = 0_usize;
+    while gy < hu {
+        let py = dst_y +% gy.trunc.[u32]();
+        if has_left {
+            let so = (gy *% wu) *% 4_usize;
+            if rgba_pixels.len >= 4_usize && so <= rgba_pixels.len - 4_usize {
+                write_rgba_px(dst, aw, dst_x - 1_u32, py, rgba_pixels[so], rgba_pixels[so + 1_usize], rgba_pixels[so + 2_usize], rgba_pixels[so + 3_usize]);
+            }
+        }
+        if has_right {
+            let so = (gy *% wu +% (wu - 1_usize)) *% 4_usize;
+            if rgba_pixels.len >= 4_usize && so <= rgba_pixels.len - 4_usize {
+                write_rgba_px(dst, aw, dst_x +% w, py, rgba_pixels[so], rgba_pixels[so + 1_usize], rgba_pixels[so + 2_usize], rgba_pixels[so + 3_usize]);
+            }
+        }
+        gy = gy +% 1_usize;
+    }
+
+    // 4. Extrude 4 corner gutter texels
+    if has_top && has_left && rgba_pixels.len >= 4_usize {
+        write_rgba_px(dst, aw, dst_x - 1_u32, dst_y - 1_u32, rgba_pixels[0_usize], rgba_pixels[1_usize], rgba_pixels[2_usize], rgba_pixels[3_usize]);
+    }
+    if has_top && has_right {
+        let so = (wu - 1_usize) *% 4_usize;
+        if rgba_pixels.len >= 4_usize && so <= rgba_pixels.len - 4_usize {
+            write_rgba_px(dst, aw, dst_x +% w, dst_y - 1_u32, rgba_pixels[so], rgba_pixels[so + 1_usize], rgba_pixels[so + 2_usize], rgba_pixels[so + 3_usize]);
+        }
+    }
+    if has_bot && has_left {
+        let so = ((hu - 1_usize) *% wu) *% 4_usize;
+        if rgba_pixels.len >= 4_usize && so <= rgba_pixels.len - 4_usize {
+            write_rgba_px(dst, aw, dst_x - 1_u32, dst_y +% h, rgba_pixels[so], rgba_pixels[so + 1_usize], rgba_pixels[so + 2_usize], rgba_pixels[so + 3_usize]);
+        }
+    }
+    if has_bot && has_right {
+        let so = ((hu - 1_usize) *% wu +% (wu - 1_usize)) *% 4_usize;
+        if rgba_pixels.len >= 4_usize && so <= rgba_pixels.len - 4_usize {
+            write_rgba_px(dst, aw, dst_x +% w, dst_y +% h, rgba_pixels[so], rgba_pixels[so + 1_usize], rgba_pixels[so + 2_usize], rgba_pixels[so + 3_usize]);
+        }
+    }
+}
+
+/// Owned shelf-packed RGBA8 texture atlas for `PolySprite` duotone icons & thumbnails.
+/// Zero `@hal`, zero `raw` — works identically with `eon_gpu.backends.soft` and Vulkan.
+pub linear struct PolyAtlas {
+    pub width: u32;
+    pub height: u32;
+    pub pixels: col.DynBuf[u8];
+    pub generation: u64;
+    pub reset_epoch: u64;
+    pub cursor_x: u32;
+    pub cursor_y: u32;
+    pub shelf_h: u32;
+    pub tile_count: usize;
+    pub dirty: bool;
+    pub dirty_x0: u32;
+    pub dirty_y0: u32;
+    pub dirty_x1: u32;
+    pub dirty_y1: u32;
+}
+
+impl PolyAtlas {
+    /// Create a lazy zero-size `PolyAtlas` (allocates minimal backing until `resize_clear` or first `allocate`).
+    pub fn empty(alloc: *mut AllocCap) -> PolyAtlas ! OutOfMemory {
+        let pixels = try col.DynBuf.[u8].init(alloc, 4_usize);
+        return PolyAtlas.{
+            width: 0_u32,
+            height: 0_u32,
+            pixels: pixels,
+            generation: 0_u64,
+            reset_epoch: 0_u64,
+            cursor_x: ATLAS_GUTTER,
+            cursor_y: ATLAS_GUTTER,
+            shelf_h: 0_u32,
+            tile_count: 0_usize,
+            dirty: false,
+            dirty_x0: 0_u32,
+            dirty_y0: 0_u32,
+            dirty_x1: 0_u32,
+            dirty_y1: 0_u32,
+        };
+    }
+
+    /// Allocate a fresh zeroed `width x height` RGBA8 shelf-packed `PolyAtlas`.
+    pub fn init(alloc: *mut AllocCap, width: u32, height: u32) -> PolyAtlas ! OutOfMemory {
+        let w = if width == 0_u32 { 64_u32 } else if width > MAX_ATLAS_DIM { MAX_ATLAS_DIM } else { width };
+        let h = if height == 0_u32 { 64_u32 } else if height > MAX_ATLAS_DIM { MAX_ATLAS_DIM } else { height };
+        let total = w.widen.[usize]() *% h.widen.[usize]() *% 4_usize;
+        var pixels = try col.DynBuf.[u8].init(alloc, total);
+        errdefer pixels.destroy(alloc);
+        var i: usize = 0_usize;
+        while i < total {
+            try pixels.push(alloc, 0_u8);
+            i = i +% 1_usize;
+        }
+        return PolyAtlas.{
+            width: w,
+            height: h,
+            pixels: pixels,
+            generation: 1_u64,
+            reset_epoch: 1_u64,
+            cursor_x: ATLAS_GUTTER,
+            cursor_y: ATLAS_GUTTER,
+            shelf_h: 0_u32,
+            tile_count: 0_usize,
+            dirty: true,
+            dirty_x0: 0_u32,
+            dirty_y0: 0_u32,
+            dirty_x1: w,
+            dirty_y1: h,
+        };
+    }
+
+    pub fn destroy(self: PolyAtlas, alloc: *mut AllocCap) {
+        let PolyAtlas.{
+            width: _,
+            height: _,
+            pixels,
+            generation: _,
+            reset_epoch: _,
+            cursor_x: _,
+            cursor_y: _,
+            shelf_h: _,
+            tile_count: _,
+            dirty: _,
+            dirty_x0: _,
+            dirty_y0: _,
+            dirty_x1: _,
+            dirty_y1: _,
+        } = self;
+        pixels.destroy(alloc);
+    }
+
+    /// Resize and clear the atlas backing buffer to `width x height` RGBA8.
+    /// Reserves memory BEFORE clearing existing pixels so OOM preserves previous atlas contents.
+    pub fn resize_clear(self: *mut Self, alloc: *mut AllocCap, width: u32, height: u32) -> !OutOfMemory {
+        let w = if width == 0_u32 { 64_u32 } else if width > MAX_ATLAS_DIM { MAX_ATLAS_DIM } else { width };
+        let h = if height == 0_u32 { 64_u32 } else if height > MAX_ATLAS_DIM { MAX_ATLAS_DIM } else { height };
+        let total = w.widen.[usize]() *% h.widen.[usize]() *% 4_usize;
+        try self.pixels.reserve_exact(alloc, total);
+        self.pixels.clear();
+        var i: usize = 0_usize;
+        while i < total {
+            try self.pixels.push(alloc, 0_u8);
+            i = i +% 1_usize;
+        }
+        self.width = w;
+        self.height = h;
+        self.cursor_x = ATLAS_GUTTER;
+        self.cursor_y = ATLAS_GUTTER;
+        self.shelf_h = 0_u32;
+        self.tile_count = 0_usize;
+        self.generation = self.generation +% 1_u64;
+        if self.generation == 0_u64 {
+            self.generation = 1_u64;
+        }
+        self.reset_epoch = self.reset_epoch +% 1_u64;
+        if self.reset_epoch == 0_u64 {
+            self.reset_epoch = 1_u64;
+        }
+        self.dirty = true;
+        self.dirty_x0 = 0_u32;
+        self.dirty_y0 = 0_u32;
+        self.dirty_x1 = w;
+        self.dirty_y1 = h;
+        return;
+    }
+
+    /// Clear all packed tiles in place without reallocating, bumping `generation` and `reset_epoch`.
+    pub fn reset(self: *mut Self) {
+        let ps = self.pixels.as_mut_slice();
+        var i: usize = 0_usize;
+        while i < ps.len {
+            ps[i] = 0_u8;
+            i = i +% 1_usize;
+        }
+        self.cursor_x = ATLAS_GUTTER;
+        self.cursor_y = ATLAS_GUTTER;
+        self.shelf_h = 0_u32;
+        self.tile_count = 0_usize;
+        self.generation = self.generation +% 1_u64;
+        if self.generation == 0_u64 {
+            self.generation = 1_u64;
+        }
+        self.reset_epoch = self.reset_epoch +% 1_u64;
+        if self.reset_epoch == 0_u64 {
+            self.reset_epoch = 1_u64;
+        }
+        self.dirty = true;
+        self.dirty_x0 = 0_u32;
+        self.dirty_y0 = 0_u32;
+        self.dirty_x1 = self.width;
+        self.dirty_y1 = self.height;
+    }
+
+    fn mark_dirty_rect(self: *mut Self, x0: u32, y0: u32, x1: u32, y1: u32) {
+        let cx1 = if x1 <= self.width { x1 } else { self.width };
+        let cy1 = if y1 <= self.height { y1 } else { self.height };
+        if !self.dirty {
+            self.dirty = true;
+            self.dirty_x0 = x0;
+            self.dirty_y0 = y0;
+            self.dirty_x1 = cx1;
+            self.dirty_y1 = cy1;
+            return;
+        }
+        if x0 < self.dirty_x0 { self.dirty_x0 = x0; }
+        if y0 < self.dirty_y0 { self.dirty_y0 = y0; }
+        if cx1 > self.dirty_x1 { self.dirty_x1 = cx1; }
+        if cy1 > self.dirty_y1 { self.dirty_y1 = cy1; }
+    }
+
+    /// Shelf-pack an RGBA8 tile (`w x h`, `rgba_pixels.len >= w * h * 4`) with 1px extruded
+    /// gutter borders, bump `generation`, and return `AtlasTile` (or `null` if full/invalid).
+    /// If the atlas is currently empty (`0x0`), auto-initializes a page using `alloc`.
+    pub fn allocate(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        w: u32,
+        h: u32,
+        rgba_pixels: *[u8],
+    ) -> ?AtlasTile {
+        if w == 0_u32 || h == 0_u32 || w > MAX_ATLAS_DIM - 2_u32 || h > MAX_ATLAS_DIM - 2_u32 {
+            return null;
+        }
+        let need_bytes = w.widen.[usize]() *% h.widen.[usize]() *% 4_usize;
+        if rgba_pixels.len < need_bytes {
+            return null;
+        }
+        if self.width == 0_u32 || self.height == 0_u32 {
+            let init_w = next_pow2_clamped(w +% 4_u32, 512_u32, MAX_ATLAS_DIM);
+            let init_h = next_pow2_clamped(h +% 4_u32, 512_u32, MAX_ATLAS_DIM);
+            self.resize_clear(alloc, init_w, init_h) catch {
+                return null;
+            };
+        }
+        // Compute candidate shelf position into locals BEFORE mutating cursor state so
+        // an oversized/failed allocation never corrupts or prematurely advances the shelf.
+        var cand_x = self.cursor_x;
+        var cand_y = self.cursor_y;
+        var cand_shelf_h = self.shelf_h;
+        let need_w = w +% ATLAS_GUTTER;
+        let need_h = h +% ATLAS_GUTTER;
+        if cand_x > self.width || need_w > self.width - cand_x {
+            cand_x = ATLAS_GUTTER;
+            let row_adv = cand_shelf_h +% ATLAS_TILE_GAP;
+            if cand_y > self.height || row_adv > self.height - cand_y {
+                return null;
+            }
+            cand_y = cand_y +% row_adv;
+            cand_shelf_h = 0_u32;
+        }
+        if cand_x > self.width || need_w > self.width - cand_x
+            || cand_y > self.height || need_h > self.height - cand_y
+        {
+            return null;
+        }
+
+        let dst_x = cand_x;
+        let dst_y = cand_y;
+        self.cursor_x = cand_x +% w +% ATLAS_TILE_GAP;
+        self.cursor_y = cand_y;
+        self.shelf_h = if h > cand_shelf_h { h } else { cand_shelf_h };
+
+        blit_tile_with_gutter(
+            self.pixels.as_mut_slice(),
+            self.width,
+            self.height,
+            dst_x,
+            dst_y,
+            w,
+            h,
+            rgba_pixels,
+        );
+
+        let gx0 = if dst_x >= ATLAS_GUTTER { dst_x - ATLAS_GUTTER } else { 0_u32 };
+        let gy0 = if dst_y >= ATLAS_GUTTER { dst_y - ATLAS_GUTTER } else { 0_u32 };
+        self.mark_dirty_rect(gx0, gy0, dst_x +% w +% ATLAS_GUTTER, dst_y +% h +% ATLAS_GUTTER);
+        self.generation = self.generation +% 1_u64;
+        if self.generation == 0_u64 {
+            self.generation = 1_u64;
+        }
+        self.tile_count = self.tile_count +% 1_usize;
+
+        let inv_w = 1.0_f32 / self.width.to_float.[f32]();
+        let inv_h = 1.0_f32 / self.height.to_float.[f32]();
+        let u0 = dst_x.to_float.[f32]() * inv_w;
+        let v0 = dst_y.to_float.[f32]() * inv_h;
+        let u1 = (dst_x +% w).to_float.[f32]() * inv_w;
+        let v1 = (dst_y +% h).to_float.[f32]() * inv_h;
+        return AtlasTile.{
+            uv: .{ u0, v0, u1, v1 },
+            x: dst_x,
+            y: dst_y,
+            w: w,
+            h: h,
+            generation: self.generation,
+        };
+    }
+
+    /// Overwrite an existing tile's pixels + 1px gutter in-place, bumping `generation` & dirty rect.
+    pub fn update_tile(self: *mut Self, tile: *AtlasTile, rgba_pixels: *[u8]) -> bool {
+        if !tile.*.is_valid() || self.width == 0_u32 || self.height == 0_u32 {
+            return false;
+        }
+        if tile.x > self.width || tile.w > self.width - tile.x
+            || tile.y > self.height || tile.h > self.height - tile.y
+        {
+            return false;
+        }
+        let need_bytes = tile.w.widen.[usize]() *% tile.h.widen.[usize]() *% 4_usize;
+        if rgba_pixels.len < need_bytes {
+            return false;
+        }
+        blit_tile_with_gutter(
+            self.pixels.as_mut_slice(),
+            self.width,
+            self.height,
+            tile.x,
+            tile.y,
+            tile.w,
+            tile.h,
+            rgba_pixels,
+        );
+        let gx0 = if tile.x >= ATLAS_GUTTER { tile.x - ATLAS_GUTTER } else { 0_u32 };
+        let gy0 = if tile.y >= ATLAS_GUTTER { tile.y - ATLAS_GUTTER } else { 0_u32 };
+        self.mark_dirty_rect(gx0, gy0, tile.x +% tile.w +% ATLAS_GUTTER, tile.y +% tile.h +% ATLAS_GUTTER);
+        self.generation = self.generation +% 1_u64;
+        if self.generation == 0_u64 {
+            self.generation = 1_u64;
+        }
+        return true;
+    }
+
+    pub fn clear_dirty(self: *mut Self) @noalloc {
+        self.dirty = false;
+        self.dirty_x0 = self.width;
+        self.dirty_y0 = self.height;
+        self.dirty_x1 = 0_u32;
+        self.dirty_y1 = 0_u32;
+    }
+
+    pub fn dirty_rect(self: *Self) -> DirtyRect @noalloc {
+        if !self.dirty || self.dirty_x1 <= self.dirty_x0 || self.dirty_y1 <= self.dirty_y0 {
+            return DirtyRect.empty();
+        }
+        return DirtyRect.{
+            x: self.dirty_x0,
+            y: self.dirty_y0,
+            w: self.dirty_x1 - self.dirty_x0,
+            h: self.dirty_y1 - self.dirty_y0,
+        };
+    }
+
+    pub fn is_allocated(self: *Self) -> bool @noalloc {
+        return self.width > 0_u32 && self.height > 0_u32 && self.pixels.len() > 0_usize;
+    }
+
+    pub fn as_atlas_slice(self: *Self) -> scene.AtlasSlice @noalloc {
+        return scene.AtlasSlice.{
+            width: self.width,
+            height: self.height,
+            channels: 4_u8,
+            generation: self.generation,
+        };
+    }
+
+    pub view fn as_pixels(self: *Self) -> *[u8] @noalloc {
+        return self.pixels.as_slice();
+    }
+
+    pub view fn as_pixels_mut(self: *mut Self) -> *mut [u8] @noalloc {
+        return self.pixels.as_mut_slice();
+    }
+}
+
+// ============================================================================
+// Multi-Page Shelf Atlas + Dedicated Full-Res Slot Pool (`PolyAtlasPool`)
+// Up to 4 lazy shelf pages (<= 2048x2048 RGBA8 each = 64 MiB ceiling, atlas_id
+// 0..3) + 8 dedicated full-res RGBA8 slots (<= 48 MiB budget, atlas_id 16..23).
+// 100% safe, `core/`-only, ZERO `@hal`/`raw`.
+// ============================================================================
+
+pub const MAX_POLY_ATLAS_PAGES: usize = 4_usize;
+pub const MAX_POOL_PAGE_DIM: u32 = 2048_u32;
+pub const FULLRES_ATLAS_BASE: u32 = 16_u32;
+pub const MAX_FULLRES_SLOTS: usize = 8_usize;
+pub const MAX_FULLRES_BUDGET_BYTES: usize = 50331648_usize; // 48 MiB
+pub const TOTAL_POLY_SLOTS: usize = 12_usize;
+
+/// Map `PolySprite.atlas_id` (`0..3` shelf pages, `16..23` full-res slots) to dense slot `[0..11]`.
+@inline
+pub fn atlas_id_to_slot(atlas_id: u32) -> usize @noalloc {
+    if atlas_id < 4_u32 {
+        return atlas_id.widen.[usize]();
+    }
+    if atlas_id >= FULLRES_ATLAS_BASE && atlas_id < FULLRES_ATLAS_BASE +% 8_u32 {
+        return MAX_POLY_ATLAS_PAGES +% (atlas_id - FULLRES_ATLAS_BASE).widen.[usize]();
+    }
+    return 0_usize;
+}
+
+/// Map dense slot `[0..11]` back to `PolySprite.atlas_id` (`0..3` or `16..23`).
+@inline
+pub fn slot_to_atlas_id(slot: usize) -> u32 @noalloc {
+    if slot < MAX_POLY_ATLAS_PAGES {
+        return slot.trunc.[u32]();
+    }
+    if slot < TOTAL_POLY_SLOTS {
+        return FULLRES_ATLAS_BASE +% (slot - MAX_POLY_ATLAS_PAGES).trunc.[u32]();
+    }
+    return 0_u32;
+}
+
+/// Half-texel inset UV clamping: `((x + 0.5)/aw, (y + 0.5)/ah, (x + w - 0.5)/aw, (y + h - 0.5)/ah)`.
+@inline
+fn half_texel_uv(x: u32, y: u32, w: u32, h: u32, aw: u32, ah: u32) -> f32x4 @noalloc {
+    if aw == 0_u32 || ah == 0_u32 || w == 0_u32 || h == 0_u32 {
+        return .{ 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32 };
+    }
+    let inv_w = 1.0_f32 / aw.to_float.[f32]();
+    let inv_h = 1.0_f32 / ah.to_float.[f32]();
+    let u0 = (x.to_float.[f32]() + 0.5_f32) * inv_w;
+    let v0 = (y.to_float.[f32]() + 0.5_f32) * inv_h;
+    let u1_raw = ((x +% w).to_float.[f32]() - 0.5_f32) * inv_w;
+    let v1_raw = ((y +% h).to_float.[f32]() - 0.5_f32) * inv_h;
+    let u1 = if u1_raw >= u0 { u1_raw } else { u0 };
+    let v1 = if v1_raw >= v0 { v1_raw } else { v0 };
+    return .{ u0, v0, u1, v1 };
+}
+
+/// Generational tile handle returned by `PolyAtlasPool.alloc_and_upload_tile` and `set_fullres_slot`.
+pub struct PoolTileHandle {
+    pub atlas_id: u32;
+    pub slot_idx: u16;
+    pub gen: u32;
+    pub uv_bounds: f32x4;
+    pub x: u32;
+    pub y: u32;
+    pub w: u32;
+    pub h: u32;
+}
+
+impl PoolTileHandle {
+    @inline
+    pub fn empty() -> PoolTileHandle @noalloc {
+        return PoolTileHandle.{
+            atlas_id: 0_u32,
+            slot_idx: 0_u16,
+            gen: 0_u32,
+            uv_bounds: .{ 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32 },
+            x: 0_u32,
+            y: 0_u32,
+            w: 0_u32,
+            h: 0_u32,
+        };
+    }
+
+    @inline
+    pub fn is_valid(self: *Self) -> bool @noalloc {
+        return self.w > 0_u32 && self.h > 0_u32 && self.gen != 0_u32;
+    }
+}
+
+linear struct FullresSlot {
+    pixels: col.DynBuf[u8];
+    width: u32;
+    height: u32;
+    generation: u64;
+    dirty: DirtyRect;
+    occupied: bool;
+    gen: u32;
+}
+
+impl FullresSlot {
+    fn init(alloc: *mut AllocCap) -> FullresSlot ! OutOfMemory {
+        let pixels = try col.DynBuf.[u8].init(alloc, 4_usize);
+        return FullresSlot.{
+            pixels: pixels,
+            width: 0_u32,
+            height: 0_u32,
+            generation: 0_u64,
+            dirty: DirtyRect.empty(),
+            occupied: false,
+            gen: 1_u32,
+        };
+    }
+
+    fn destroy(self: FullresSlot, alloc: *mut AllocCap) {
+        let FullresSlot.{
+            pixels,
+            width: _,
+            height: _,
+            generation: _,
+            dirty: _,
+            occupied: _,
+            gen: _,
+        } = self;
+        pixels.destroy(alloc);
+    }
+}
+
+/// Multi-page RGBA8 shelf atlas pool (pages `0..3`) + dedicated full-res slots (`16..23`).
+pub linear struct PolyAtlasPool {
+    page0: PolyAtlas;
+    page1: PolyAtlas;
+    page2: PolyAtlas;
+    page3: PolyAtlas;
+    fullres0: FullresSlot;
+    fullres1: FullresSlot;
+    fullres2: FullresSlot;
+    fullres3: FullresSlot;
+    fullres4: FullresSlot;
+    fullres5: FullresSlot;
+    fullres6: FullresSlot;
+    fullres7: FullresSlot;
+    page_gens: [4]u32;
+    default_page_w: u32;
+    default_page_h: u32;
+}
+
+impl PolyAtlasPool {
+    /// Initialize a lazy `PolyAtlasPool` with zero pixel memory allocated until first demand.
+    pub fn init(alloc: *mut AllocCap) -> PolyAtlasPool ! OutOfMemory {
+        let page0 = try PolyAtlas.empty(alloc);
+        errdefer page0.destroy(alloc);
+        let page1 = try PolyAtlas.empty(alloc);
+        errdefer page1.destroy(alloc);
+        let page2 = try PolyAtlas.empty(alloc);
+        errdefer page2.destroy(alloc);
+        let page3 = try PolyAtlas.empty(alloc);
+        errdefer page3.destroy(alloc);
+        let fullres0 = try FullresSlot.init(alloc);
+        errdefer fullres0.destroy(alloc);
+        let fullres1 = try FullresSlot.init(alloc);
+        errdefer fullres1.destroy(alloc);
+        let fullres2 = try FullresSlot.init(alloc);
+        errdefer fullres2.destroy(alloc);
+        let fullres3 = try FullresSlot.init(alloc);
+        errdefer fullres3.destroy(alloc);
+        let fullres4 = try FullresSlot.init(alloc);
+        errdefer fullres4.destroy(alloc);
+        let fullres5 = try FullresSlot.init(alloc);
+        errdefer fullres5.destroy(alloc);
+        let fullres6 = try FullresSlot.init(alloc);
+        errdefer fullres6.destroy(alloc);
+        let fullres7 = try FullresSlot.init(alloc);
+        errdefer fullres7.destroy(alloc);
+        return PolyAtlasPool.{
+            page0: page0,
+            page1: page1,
+            page2: page2,
+            page3: page3,
+            fullres0: fullres0,
+            fullres1: fullres1,
+            fullres2: fullres2,
+            fullres3: fullres3,
+            fullres4: fullres4,
+            fullres5: fullres5,
+            fullres6: fullres6,
+            fullres7: fullres7,
+            page_gens: [1_u32; 4],
+            default_page_w: 0_u32,
+            default_page_h: 0_u32,
+        };
+    }
+
+    /// Initialize a `PolyAtlasPool` with page 0 pre-allocated to `(w, h)` (clamped `<= 2048`).
+    /// Pages `1..3` remain lazy until page 0 fills up and then grow using `(w, h)` as baseline.
+    pub fn init_with_page0(alloc: *mut AllocCap, w: u32, h: u32) -> PolyAtlasPool ! OutOfMemory {
+        let pw = if w == 0_u32 { 64_u32 } else if w > MAX_POOL_PAGE_DIM { MAX_POOL_PAGE_DIM } else { w };
+        let ph = if h == 0_u32 { 64_u32 } else if h > MAX_POOL_PAGE_DIM { MAX_POOL_PAGE_DIM } else { h };
+        let page0 = try PolyAtlas.init(alloc, pw, ph);
+        errdefer page0.destroy(alloc);
+        let page1 = try PolyAtlas.empty(alloc);
+        errdefer page1.destroy(alloc);
+        let page2 = try PolyAtlas.empty(alloc);
+        errdefer page2.destroy(alloc);
+        let page3 = try PolyAtlas.empty(alloc);
+        errdefer page3.destroy(alloc);
+        let fullres0 = try FullresSlot.init(alloc);
+        errdefer fullres0.destroy(alloc);
+        let fullres1 = try FullresSlot.init(alloc);
+        errdefer fullres1.destroy(alloc);
+        let fullres2 = try FullresSlot.init(alloc);
+        errdefer fullres2.destroy(alloc);
+        let fullres3 = try FullresSlot.init(alloc);
+        errdefer fullres3.destroy(alloc);
+        let fullres4 = try FullresSlot.init(alloc);
+        errdefer fullres4.destroy(alloc);
+        let fullres5 = try FullresSlot.init(alloc);
+        errdefer fullres5.destroy(alloc);
+        let fullres6 = try FullresSlot.init(alloc);
+        errdefer fullres6.destroy(alloc);
+        let fullres7 = try FullresSlot.init(alloc);
+        errdefer fullres7.destroy(alloc);
+        return PolyAtlasPool.{
+            page0: page0,
+            page1: page1,
+            page2: page2,
+            page3: page3,
+            fullres0: fullres0,
+            fullres1: fullres1,
+            fullres2: fullres2,
+            fullres3: fullres3,
+            fullres4: fullres4,
+            fullres5: fullres5,
+            fullres6: fullres6,
+            fullres7: fullres7,
+            page_gens: [1_u32; 4],
+            default_page_w: pw,
+            default_page_h: ph,
+        };
+    }
+
+    pub fn destroy(self: PolyAtlasPool, alloc: *mut AllocCap) {
+        let PolyAtlasPool.{
+            page0,
+            page1,
+            page2,
+            page3,
+            fullres0,
+            fullres1,
+            fullres2,
+            fullres3,
+            fullres4,
+            fullres5,
+            fullres6,
+            fullres7,
+            page_gens: _,
+            default_page_w: _,
+            default_page_h: _,
+        } = self;
+        page0.destroy(alloc);
+        page1.destroy(alloc);
+        page2.destroy(alloc);
+        page3.destroy(alloc);
+        fullres0.destroy(alloc);
+        fullres1.destroy(alloc);
+        fullres2.destroy(alloc);
+        fullres3.destroy(alloc);
+        fullres4.destroy(alloc);
+        fullres5.destroy(alloc);
+        fullres6.destroy(alloc);
+        fullres7.destroy(alloc);
+    }
+
+    @inline
+    pub view fn page_ref(self: *Self, p: usize) -> *PolyAtlas @noalloc {
+        if p == 0_usize { return &self.page0; }
+        if p == 1_usize { return &self.page1; }
+        if p == 2_usize { return &self.page2; }
+        return &self.page3;
+    }
+
+    @inline
+    pub view fn page_mut(self: *mut Self, p: usize) -> *mut PolyAtlas @noalloc {
+        if p == 0_usize { return &mut self.page0; }
+        if p == 1_usize { return &mut self.page1; }
+        if p == 2_usize { return &mut self.page2; }
+        return &mut self.page3;
+    }
+
+    @inline
+    view fn fullres_ref(self: *Self, f: usize) -> *FullresSlot @noalloc {
+        if f == 0_usize { return &self.fullres0; }
+        if f == 1_usize { return &self.fullres1; }
+        if f == 2_usize { return &self.fullres2; }
+        if f == 3_usize { return &self.fullres3; }
+        if f == 4_usize { return &self.fullres4; }
+        if f == 5_usize { return &self.fullres5; }
+        if f == 6_usize { return &self.fullres6; }
+        return &self.fullres7;
+    }
+
+    @inline
+    view fn fullres_mut(self: *mut Self, f: usize) -> *mut FullresSlot @noalloc {
+        if f == 0_usize { return &mut self.fullres0; }
+        if f == 1_usize { return &mut self.fullres1; }
+        if f == 2_usize { return &mut self.fullres2; }
+        if f == 3_usize { return &mut self.fullres3; }
+        if f == 4_usize { return &mut self.fullres4; }
+        if f == 5_usize { return &mut self.fullres5; }
+        if f == 6_usize { return &mut self.fullres6; }
+        return &mut self.fullres7;
+    }
+
+    /// Shelf-pack an RGBA8 tile into an existing page or lazily allocate the next page (up to 4 x 2048x2048).
+    /// Writes with 1px edge-extruded gutter, half-texel inset UVs, and coalesced dirty-rect tracking.
+    pub fn alloc_and_upload_tile(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        w: u32,
+        h: u32,
+        rgba: *[u8],
+    ) -> PoolTileHandle ! OutOfMemory {
+        return try self.alloc_and_upload_tile_from_page(alloc, 0_usize, w, h, rgba);
+    }
+
+    /// Shelf-pack an RGBA8 tile strictly in pages `min_page..MAX_POLY_ATLAS_PAGES`
+    /// (pass `min_page = 1` to keep page 0 exclusively reserved for UI icons).
+    pub fn alloc_and_upload_tile_from_page(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        min_page: usize,
+        w: u32,
+        h: u32,
+        rgba: *[u8],
+    ) -> PoolTileHandle ! OutOfMemory {
+        if min_page >= MAX_POLY_ATLAS_PAGES || w == 0_u32 || h == 0_u32 || w > MAX_POOL_PAGE_DIM - 2_u32 || h > MAX_POOL_PAGE_DIM - 2_u32 {
+            return .OutOfMemory;
+        }
+        let need_bytes = w.widen.[usize]() *% h.widen.[usize]() *% 4_usize;
+        if need_bytes == 0_usize || rgba.len < need_bytes {
+            return .OutOfMemory;
+        }
+
+        // Pass 1: try already-allocated shelf pages in order `min_page..3`
+        var p: usize = min_page;
+        while p < MAX_POLY_ATLAS_PAGES {
+            if self.page_ref(p).is_allocated() {
+                let maybe_tile = self.page_mut(p).allocate(alloc, w, h, rgba);
+                if maybe_tile != null {
+                    let t = maybe_tile orelse AtlasTile.empty();
+                    let pg = self.page_ref(p);
+                    let sidx: u16 = if pg.tile_count > 0_usize { (pg.tile_count - 1_usize).trunc.[u16]() } else { 0_u16 };
+                    return PoolTileHandle.{
+                        atlas_id: p.trunc.[u32](),
+                        slot_idx: sidx,
+                        gen: self.page_gens[p],
+                        uv_bounds: half_texel_uv(t.x, t.y, t.w, t.h, pg.width, pg.height),
+                        x: t.x,
+                        y: t.y,
+                        w: t.w,
+                        h: t.h,
+                    };
+                }
+            }
+            p = p +% 1_usize;
+        }
+
+        // Pass 2: lazily allocate the first unallocated page in `min_page..3` (<= 2048x2048 RGBA8)
+        p = min_page;
+        while p < MAX_POLY_ATLAS_PAGES {
+            if !self.page_ref(p).is_allocated() {
+                var pw: u32 = MAX_POOL_PAGE_DIM;
+                var ph: u32 = MAX_POOL_PAGE_DIM;
+                if self.default_page_w > 0_u32 && self.default_page_h > 0_u32 {
+                    pw = if w +% 2_u32 <= self.default_page_w {
+                        self.default_page_w
+                    } else {
+                        next_pow2_clamped(w +% 4_u32, self.default_page_w, MAX_POOL_PAGE_DIM)
+                    };
+                    ph = if h +% 2_u32 <= self.default_page_h {
+                        self.default_page_h
+                    } else {
+                        next_pow2_clamped(h +% 4_u32, self.default_page_h, MAX_POOL_PAGE_DIM)
+                    };
+                } else {
+                    let base_dim: u32 = if p == 0_usize {
+                        512_u32
+                    } else if p == 1_usize {
+                        1024_u32
+                    } else {
+                        MAX_POOL_PAGE_DIM
+                    };
+                    pw = next_pow2_clamped(w +% 4_u32, base_dim, MAX_POOL_PAGE_DIM);
+                    ph = next_pow2_clamped(h +% 4_u32, base_dim, MAX_POOL_PAGE_DIM);
+                }
+                try self.page_mut(p).resize_clear(alloc, pw, ph);
+                self.page_gens[p] = self.page_gens[p] +% 1_u32;
+                if self.page_gens[p] == 0_u32 {
+                    self.page_gens[p] = 1_u32;
+                }
+                let maybe_tile = self.page_mut(p).allocate(alloc, w, h, rgba);
+                if maybe_tile != null {
+                    let t = maybe_tile orelse AtlasTile.empty();
+                    let pg = self.page_ref(p);
+                    let sidx: u16 = if pg.tile_count > 0_usize { (pg.tile_count - 1_usize).trunc.[u16]() } else { 0_u16 };
+                    return PoolTileHandle.{
+                        atlas_id: p.trunc.[u32](),
+                        slot_idx: sidx,
+                        gen: self.page_gens[p],
+                        uv_bounds: half_texel_uv(t.x, t.y, t.w, t.h, pg.width, pg.height),
+                        x: t.x,
+                        y: t.y,
+                        w: t.w,
+                        h: t.h,
+                    };
+                }
+                return .OutOfMemory;
+            }
+            p = p +% 1_usize;
+        }
+        return .OutOfMemory;
+    }
+
+    /// Upload a full-resolution RGBA8 image into dedicated slot `0..7` (`atlas_id = 16 + slot`).
+    /// Enforces the 48 MiB full-res pool budget, bumps generation, marks full dirty rect,
+    /// and returns a `PoolTileHandle` with half-texel inset UVs.
+    pub fn set_fullres_slot(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        slot: usize,
+        w: u32,
+        h: u32,
+        rgba: *[u8],
+    ) -> PoolTileHandle ! OutOfMemory {
+        if slot >= MAX_FULLRES_SLOTS || w == 0_u32 || h == 0_u32 || w > 8192_u32 || h > 8192_u32 {
+            return .OutOfMemory;
+        }
+        let need_bytes = w.widen.[usize]() *% h.widen.[usize]() *% 4_usize;
+        if need_bytes == 0_usize || rgba.len < need_bytes {
+            return .OutOfMemory;
+        }
+        var other_bytes: usize = 0_usize;
+        var fi: usize = 0_usize;
+        while fi < MAX_FULLRES_SLOTS {
+            if fi != slot {
+                other_bytes = other_bytes +% self.fullres_ref(fi).pixels.len();
+            }
+            fi = fi +% 1_usize;
+        }
+        if other_bytes > MAX_FULLRES_BUDGET_BYTES || need_bytes > MAX_FULLRES_BUDGET_BYTES - other_bytes {
+            return .OutOfMemory;
+        }
+
+        let fs = self.fullres_mut(slot);
+        try fs.pixels.reserve_exact(alloc, need_bytes);
+        fs.pixels.clear();
+        try fs.pixels.push_slice(alloc, rgba[0_usize..need_bytes]);
+        fs.width = w;
+        fs.height = h;
+        fs.occupied = true;
+        fs.generation = fs.generation +% 1_u64;
+        if fs.generation == 0_u64 {
+            fs.generation = 1_u64;
+        }
+        fs.gen = fs.gen +% 1_u32;
+        if fs.gen == 0_u32 {
+            fs.gen = 1_u32;
+        }
+        fs.dirty = DirtyRect.{ x: 0_u32, y: 0_u32, w: w, h: h };
+        return PoolTileHandle.{
+            atlas_id: FULLRES_ATLAS_BASE +% slot.trunc.[u32](),
+            slot_idx: slot.trunc.[u16](),
+            gen: fs.gen,
+            uv_bounds: half_texel_uv(0_u32, 0_u32, w, h, w, h),
+            x: 0_u32,
+            y: 0_u32,
+            w: w,
+            h: h,
+        };
+    }
+
+    /// Release full-res slot `0..7` backing pixels and bump its generational guard.
+    pub fn clear_fullres_slot(self: *mut Self, alloc: *mut AllocCap, slot: usize) {
+        if slot >= MAX_FULLRES_SLOTS {
+            return;
+        }
+        let fs = self.fullres_mut(slot);
+        fs.pixels.reset_free(alloc, 4_usize) catch {
+            fs.pixels.clear();
+        };
+        fs.width = 0_u32;
+        fs.height = 0_u32;
+        fs.occupied = false;
+        fs.dirty = DirtyRect.empty();
+        fs.generation = fs.generation +% 1_u64;
+        if fs.generation == 0_u64 {
+            fs.generation = 1_u64;
+        }
+        fs.gen = fs.gen +% 1_u32;
+        if fs.gen == 0_u32 {
+            fs.gen = 1_u32;
+        }
+    }
+
+    /// Clear all packed tiles on shelf page `0..3` for bulk eviction, bumping generation & handle gen.
+    pub fn reset_page(self: *mut Self, page: usize) {
+        if page >= MAX_POLY_ATLAS_PAGES {
+            return;
+        }
+        let pg = self.page_mut(page);
+        if pg.is_allocated() {
+            pg.reset();
+        }
+        self.page_gens[page] = self.page_gens[page] +% 1_u32;
+        if self.page_gens[page] == 0_u32 {
+            self.page_gens[page] = 1_u32;
+        }
+    }
+
+    pub fn page_gen(self: *Self, page: usize) -> u32 @noalloc {
+        if page >= MAX_POLY_ATLAS_PAGES {
+            return 0_u32;
+        }
+        return self.page_gens[page];
+    }
+
+    pub fn fullres_gen(self: *Self, slot: usize) -> u32 @noalloc {
+        if slot >= MAX_FULLRES_SLOTS {
+            return 0_u32;
+        }
+        return self.fullres_ref(slot).gen;
+    }
+
+    /// Verify whether a previously allocated `PoolTileHandle` is still live (not evicted/cleared).
+    pub fn is_handle_valid(self: *Self, h: *PoolTileHandle) -> bool @noalloc {
+        if !h.is_valid() {
+            return false;
+        }
+        if h.atlas_id < 4_u32 {
+            let p = h.atlas_id.widen.[usize]();
+            return self.page_ref(p).is_allocated() && h.gen == self.page_gens[p];
+        }
+        if h.atlas_id >= FULLRES_ATLAS_BASE && h.atlas_id < FULLRES_ATLAS_BASE +% 8_u32 {
+            let f = (h.atlas_id - FULLRES_ATLAS_BASE).widen.[usize]();
+            let fs = self.fullres_ref(f);
+            return fs.occupied && h.gen == fs.gen;
+        }
+        return false;
+    }
+
+    /// Borrow RGBA8 pixel bytes for dense slot `0..11` (`0..3` = shelf pages, `4..11` = full-res slots).
+    pub view fn slot_pixels(self: *Self, slot: usize) -> *[u8] @noalloc {
+        if slot < MAX_POLY_ATLAS_PAGES {
+            return self.page_ref(slot).as_pixels();
+        }
+        if slot < TOTAL_POLY_SLOTS {
+            return self.fullres_ref(slot - MAX_POLY_ATLAS_PAGES).pixels.as_slice();
+        }
+        return self.page0.as_pixels()[0_usize..0_usize];
+    }
+
+    /// Return `(width, height)` in texels for dense slot `0..11`.
+    pub fn slot_dims(self: *Self, slot: usize) -> (u32, u32) @noalloc {
+        if slot < MAX_POLY_ATLAS_PAGES {
+            let pg = self.page_ref(slot);
+            return (pg.width, pg.height);
+        }
+        if slot < TOTAL_POLY_SLOTS {
+            let fs = self.fullres_ref(slot - MAX_POLY_ATLAS_PAGES);
+            return (fs.width, fs.height);
+        }
+        return (0_u32, 0_u32);
+    }
+
+    /// Return monotonic upload `generation: u64` for dense slot `0..11`.
+    pub fn slot_generation(self: *Self, slot: usize) -> u64 @noalloc {
+        if slot < MAX_POLY_ATLAS_PAGES {
+            return self.page_ref(slot).generation;
+        }
+        if slot < TOTAL_POLY_SLOTS {
+            return self.fullres_ref(slot - MAX_POLY_ATLAS_PAGES).generation;
+        }
+        return 0_u64;
+    }
+
+    /// Return coalesced pending `DirtyRect` for dense slot `0..11`.
+    pub fn slot_dirty(self: *Self, slot: usize) -> DirtyRect @noalloc {
+        if slot < MAX_POLY_ATLAS_PAGES {
+            return self.page_ref(slot).dirty_rect();
+        }
+        if slot < TOTAL_POLY_SLOTS {
+            return self.fullres_ref(slot - MAX_POLY_ATLAS_PAGES).dirty;
+        }
+        return DirtyRect.empty();
+    }
+
+    /// Return slice-free `scene.PolyAtlasView` metadata for dense slot `0..11`.
+    pub fn slot_view(self: *Self, slot: usize) -> scene.PolyAtlasView @noalloc {
+        let aid = slot_to_atlas_id(slot);
+        let (w, h) = self.slot_dims(slot);
+        let dr = self.slot_dirty(slot);
+        return scene.PolyAtlasView.{
+            atlas_id: aid,
+            width: w,
+            height: h,
+            generation: self.slot_generation(slot),
+            dirty_x: dr.x,
+            dirty_y: dr.y,
+            dirty_w: dr.w,
+            dirty_h: dr.h,
+            pixels_off: 0_usize,
+        };
+    }
+
+    /// Clear pending dirty rectangles across all 4 shelf pages and 8 full-res slots.
+    pub fn clear_all_dirty(self: *mut Self) @noalloc {
+        self.page0.clear_dirty();
+        self.page1.clear_dirty();
+        self.page2.clear_dirty();
+        self.page3.clear_dirty();
+        self.fullres0.dirty = DirtyRect.empty();
+        self.fullres1.dirty = DirtyRect.empty();
+        self.fullres2.dirty = DirtyRect.empty();
+        self.fullres3.dirty = DirtyRect.empty();
+        self.fullres4.dirty = DirtyRect.empty();
+        self.fullres5.dirty = DirtyRect.empty();
+        self.fullres6.dirty = DirtyRect.empty();
+        self.fullres7.dirty = DirtyRect.empty();
+    }
+
+    /// Total live RGBA8 pixel bytes allocated across all active shelf pages + full-res slots.
+    pub fn total_used_bytes(self: *Self) -> usize @noalloc {
+        var total: usize = 0_usize;
+        var p: usize = 0_usize;
+        while p < MAX_POLY_ATLAS_PAGES {
+            total = total +% self.page_ref(p).pixels.len();
+            p = p +% 1_usize;
+        }
+        var f: usize = 0_usize;
+        while f < MAX_FULLRES_SLOTS {
+            total = total +% self.fullres_ref(f).pixels.len();
+            f = f +% 1_usize;
+        }
+        return total;
+    }
+}

@@ -1,0 +1,668 @@
+module eon_img.gif;
+
+import core.col;
+
+// ============================================================================
+// Pure-Eon GIF87a / GIF89a LZW Decoder & Animation Engine (`src/gif.eon`)
+// Supports variable-width LZW (3..12 bit), GCT & LCT, transparency, interlacing,
+// disposal modes (None / Background / Previous), delay clamping (<20ms -> 100ms),
+// and strict `max_gif_frames` & `max_rgba_bytes` bounds before allocation.
+// ============================================================================
+
+pub error GifError {
+    InvalidMagic,
+    Truncated,
+    CorruptData,
+    InvalidDimensions,
+    LimitExceeded,
+    OutOfMemory,
+}
+
+pub struct GifHeader {
+    pub width: u32;
+    pub height: u32;
+    pub has_alpha: bool;
+    pub is_animated: bool;
+    pub frame_count: u32;
+}
+
+pub linear struct GifDecoded {
+    pub width: u32;
+    pub height: u32;
+    pub has_alpha: bool;
+    pub is_animated: bool;
+    pub frame_count: u32;
+    pub delay_ms: u32;
+    pub rgba: col.DynBuf[u8];
+}
+
+impl GifDecoded {
+    pub fn destroy(self: GifDecoded, alloc: *mut AllocCap) {
+        let GifDecoded.{ width: _, height: _, has_alpha: _, is_animated: _, frame_count: _, delay_ms: _, rgba } = self;
+        rgba.destroy(alloc);
+    }
+}
+
+/// Multi-frame decoded GIF animation with flat RGBA8 frame storage (`0` per-frame heap allocs).
+pub linear struct GifAnimation {
+    pub width: u32;
+    pub height: u32;
+    pub has_alpha: bool;
+    pub frame_count: u32;
+    pub frames_rgba: col.DynBuf[u8];
+    pub delays_ms: col.DynBuf[u32];
+}
+
+impl GifAnimation {
+    pub fn frame_bytes(self: *Self) -> usize @noalloc {
+        return self.width.widen.[usize]() *% self.height.widen.[usize]() *% 4_usize;
+    }
+
+    pub view fn frame_slice(self: *Self, idx: u32) -> *[u8] @noalloc {
+        let fb = self.frame_bytes();
+        let start = idx.widen.[usize]() *% fb;
+        let all = self.frames_rgba.as_slice();
+        if start <= all.len && fb <= all.len - start {
+            return all.sub(start, start +% fb) catch { return all[0_usize..0_usize]; };
+        }
+        return all[0_usize..0_usize];
+    }
+
+    pub fn delay_at(self: *Self, idx: u32) -> u32 @noalloc {
+        let ds = self.delays_ms.as_slice();
+        let i = idx.widen.[usize]();
+        return if i < ds.len { ds[i] } else { 100_u32 };
+    }
+
+    pub fn destroy(self: GifAnimation, alloc: *mut AllocCap) {
+        let GifAnimation.{ width: _, height: _, has_alpha: _, frame_count: _, frames_rgba, delays_ms } = self;
+        frames_rgba.destroy(alloc);
+        delays_ms.destroy(alloc);
+    }
+}
+
+@inline
+fn rd_le_u16(b: *[u8], off: usize) -> u16 @noalloc {
+    if b.len < 2_usize || off > b.len - 2_usize { return 0_u16; }
+    return b[off].widen.[u16]() | (b[off + 1_usize].widen.[u16]() <<% 8_u16);
+}
+
+@inline
+fn is_gif_magic(bytes: *[u8]) -> bool @noalloc {
+    if bytes.len < 13_usize { return false; }
+    if bytes[0_usize] != b'G' || bytes[1_usize] != b'I' || bytes[2_usize] != b'F' || bytes[3_usize] != b'8' {
+        return false;
+    }
+    if bytes[5_usize] != b'a' { return false; }
+    return bytes[4_usize] == b'7' || bytes[4_usize] == b'9';
+}
+
+fn skip_sub_blocks(bytes: *[u8], start: usize) -> usize @noalloc {
+    var pos = start;
+    while pos < bytes.len {
+        let sz = bytes[pos].widen.[usize]();
+        pos = pos +% 1_usize;
+        if sz == 0_usize {
+            return pos;
+        }
+        if sz > bytes.len - pos {
+            return bytes.len;
+        }
+        pos = pos +% sz;
+    }
+    return bytes.len;
+}
+
+/// Fast `@noalloc` GIF header probe scanning frame count, dimensions, and transparency flag.
+pub fn probe_gif(bytes: *[u8]) -> GifHeader ! GifError @noalloc {
+    if bytes.len < 13_usize || !is_gif_magic(bytes) {
+        return .InvalidMagic;
+    }
+    let w = rd_le_u16(bytes, 6_usize).widen.[u32]();
+    let h = rd_le_u16(bytes, 8_usize).widen.[u32]();
+    if w == 0_u32 || h == 0_u32 {
+        return .InvalidDimensions;
+    }
+    let packed = bytes[10_usize];
+    var pos: usize = 13_usize;
+    if (packed & 0x80_u8) != 0_u8 {
+        let gct_entries: usize = 1_usize <<% ((packed & 7_u8).widen.[usize]() +% 1_usize);
+        let gct_bytes = gct_entries *% 3_usize;
+        if pos > bytes.len || gct_bytes > bytes.len - pos {
+            return .Truncated;
+        }
+        pos = pos +% gct_bytes;
+    }
+
+    var has_alpha = false;
+    var frames: u32 = 0_u32;
+    var steps: usize = 0_usize;
+    while pos < bytes.len && steps < 4096_usize {
+        steps = steps +% 1_usize;
+        let intro = bytes[pos];
+        pos = pos +% 1_usize;
+        if intro == 0x3B_u8 {
+            break;
+        }
+        if intro == 0x21_u8 {
+            if pos >= bytes.len { break; }
+            let label = bytes[pos];
+            pos = pos +% 1_usize;
+            if label == 0xF9_u8 && pos +% 5_usize <= bytes.len && bytes[pos] == 4_u8 {
+                if (bytes[pos + 1_usize] & 1_u8) != 0_u8 {
+                    has_alpha = true;
+                }
+            }
+            pos = skip_sub_blocks(bytes, pos);
+        } else if intro == 0x2C_u8 {
+            if bytes.len - pos < 10_usize { break; }
+            let left = rd_le_u16(bytes, pos).widen.[u32]();
+            let top = rd_le_u16(bytes, pos +% 2_usize).widen.[u32]();
+            let fw = rd_le_u16(bytes, pos +% 4_usize).widen.[u32]();
+            let fh = rd_le_u16(bytes, pos +% 6_usize).widen.[u32]();
+            let ipacked = bytes[pos +% 8_usize];
+            if frames == 0_u32 && (left > 0_u32 || top > 0_u32 || fw < w || fh < h) {
+                has_alpha = true;
+            }
+            pos = pos +% 9_usize;
+            if (ipacked & 0x80_u8) != 0_u8 {
+                let lct_entries: usize = 1_usize <<% ((ipacked & 7_u8).widen.[usize]() +% 1_usize);
+                let lct_bytes = lct_entries *% 3_usize;
+                if lct_bytes > bytes.len - pos { break; }
+                pos = pos +% lct_bytes;
+            }
+            if pos >= bytes.len { break; }
+            pos = pos +% 1_usize; // LZW min code size
+            pos = skip_sub_blocks(bytes, pos);
+            frames = frames +% 1_u32;
+            if frames >= 256_u32 {
+                break;
+            }
+        } else if intro == 0x00_u8 {
+            continue;
+        } else {
+            break;
+        }
+    }
+
+    return GifHeader.{
+        width: w,
+        height: h,
+        has_alpha: has_alpha,
+        is_animated: frames > 1_u32,
+        frame_count: if frames == 0_u32 { 1_u32 } else { frames },
+    };
+}
+
+struct SubBlockBits {
+    pos: usize;
+    blk_rem: usize;
+    done: bool;
+    bit_buf: u32;
+    bit_cnt: u32;
+}
+
+impl SubBlockBits {
+    fn init(pos: usize) -> SubBlockBits @noalloc {
+        return SubBlockBits.{ pos: pos, blk_rem: 0_usize, done: false, bit_buf: 0_u32, bit_cnt: 0_u32 };
+    }
+
+    fn read_byte(self: *mut Self, src: *[u8]) -> i32 @noalloc {
+        if self.done { return -1_i32; }
+        while self.blk_rem == 0_usize {
+            if self.pos >= src.len {
+                self.done = true;
+                return -1_i32;
+            }
+            let sz = src[self.pos].widen.[usize]();
+            self.pos = self.pos +% 1_usize;
+            if sz == 0_usize {
+                self.done = true;
+                return -1_i32;
+            }
+            if sz > src.len - self.pos {
+                self.blk_rem = src.len - self.pos;
+            } else {
+                self.blk_rem = sz;
+            }
+        }
+        let b = if self.pos < src.len { src[self.pos].widen.[i32]() } else { return -1_i32; };
+        self.pos = self.pos +% 1_usize;
+        self.blk_rem = self.blk_rem -% 1_usize;
+        return b;
+    }
+
+    fn read_code(self: *mut Self, src: *[u8], code_size: u32) -> i32 @noalloc {
+        if code_size == 0_u32 || code_size > 12_u32 { return -1_i32; }
+        while self.bit_cnt < code_size {
+            let b = self.read_byte(src);
+            if b < 0_i32 {
+                return -1_i32;
+            }
+            self.bit_buf = self.bit_buf | (b.bitcast.[u32]() <<% self.bit_cnt);
+            self.bit_cnt = self.bit_cnt +% 8_u32;
+        }
+        let mask = (1_u32 <<% code_size) -% 1_u32;
+        let code = (self.bit_buf & mask).bitcast.[i32]();
+        self.bit_buf = self.bit_buf >> code_size;
+        self.bit_cnt = self.bit_cnt -% code_size;
+        return code;
+    }
+
+    fn finish_sub_blocks(self: *mut Self, src: *[u8]) -> usize @noalloc {
+        if self.done {
+            return self.pos;
+        }
+        if self.blk_rem > 0_usize {
+            if self.pos <= src.len && self.blk_rem <= src.len - self.pos {
+                self.pos = self.pos +% self.blk_rem;
+            } else {
+                self.pos = src.len;
+            }
+            self.blk_rem = 0_usize;
+        }
+        return skip_sub_blocks(src, self.pos);
+    }
+}
+
+struct LzwTable {
+    prefix: [4096]u16;
+    suffix: [4096]u8;
+    stack: [4096]u8;
+}
+
+struct Palette256 {
+    r: [256]u8;
+    g: [256]u8;
+    b: [256]u8;
+    count: usize;
+}
+
+fn load_palette(bytes: *[u8], off: usize, count: usize, pal: *mut Palette256) @noalloc {
+    let cl = if count <= 256_usize { count } else { 256_usize };
+    pal.count = cl;
+    var i: usize = 0_usize;
+    while i < cl {
+        let p = off +% (i *% 3_usize);
+        if bytes.len >= 3_usize && p <= bytes.len - 3_usize {
+            pal.r[i] = bytes[p];
+            pal.g[i] = bytes[p + 1_usize];
+            pal.b[i] = bytes[p + 2_usize];
+        } else {
+            pal.r[i] = 0_u8;
+            pal.g[i] = 0_u8;
+            pal.b[i] = 0_u8;
+        }
+        i = i +% 1_usize;
+    }
+}
+
+fn interlace_row(ly: usize, fh: usize) -> usize @noalloc {
+    let p0 = (fh +% 7_usize) / 8_usize;
+    if ly < p0 { return ly *% 8_usize; }
+    let ly1 = ly - p0;
+    let p1 = if fh > 4_usize { (fh +% 3_usize) / 8_usize } else { 0_usize };
+    if ly1 < p1 { return 4_usize +% (ly1 *% 8_usize); }
+    let ly2 = ly1 - p1;
+    let p2 = if fh > 2_usize { (fh +% 1_usize) / 4_usize } else { 0_usize };
+    if ly2 < p2 { return 2_usize +% (ly2 *% 4_usize); }
+    let ly3 = ly2 - p2;
+    return 1_usize +% (ly3 *% 2_usize);
+}
+
+fn decode_lzw_into_canvas(
+    bytes: *[u8],
+    lzw_pos: usize,
+    canvas: *mut [u8],
+    cw: usize,
+    ch: usize,
+    left: usize,
+    top: usize,
+    fw: usize,
+    fh: usize,
+    interlaced: bool,
+    pal: *Palette256,
+    has_trans: bool,
+    trans_idx: u8,
+    tbl: *mut LzwTable,
+) -> usize ! GifError @noalloc {
+    if lzw_pos >= bytes.len {
+        return .Truncated;
+    }
+    let min_cs = bytes[lzw_pos].widen.[u32]();
+    if min_cs < 2_u32 || min_cs > 8_u32 {
+        return .CorruptData;
+    }
+    let clear_code: u32 = 1_u32 <<% min_cs;
+    let eoi_code: u32 = clear_code +% 1_u32;
+    var code_size: u32 = min_cs +% 1_u32;
+    var next_code: u32 = clear_code +% 2_u32;
+    var prev_code: u32 = 0xFFFF_u32;
+    var first_char: u8 = 0_u8;
+
+    var init_i: usize = 0_usize;
+    let cc_u = clear_code.widen.[usize]();
+    while init_i < cc_u && init_i < 4096_usize {
+        tbl.prefix[init_i] = 0_u16;
+        tbl.suffix[init_i] = init_i.trunc.[u8]();
+        init_i = init_i +% 1_usize;
+    }
+
+    var sb = SubBlockBits.init(lzw_pos +% 1_usize);
+    let total_px = fw *% fh;
+    var px_written: usize = 0_usize;
+
+    while px_written < total_px {
+        let raw_code = sb.read_code(bytes, code_size);
+        if raw_code < 0_i32 {
+            break;
+        }
+        let code = raw_code.bitcast.[u32]();
+        if code == clear_code {
+            code_size = min_cs +% 1_u32;
+            next_code = clear_code +% 2_u32;
+            prev_code = 0xFFFF_u32;
+            continue;
+        }
+        if code == eoi_code {
+            break;
+        }
+
+        var sp: usize = 0_usize;
+        if prev_code == 0xFFFF_u32 {
+            if code >= clear_code {
+                return .CorruptData;
+            }
+            first_char = code.trunc.[u8]();
+            tbl.stack[0_usize] = first_char;
+            sp = 1_usize;
+            prev_code = code;
+        } else {
+            if code > next_code || code >= 4096_u32 {
+                return .CorruptData;
+            }
+            var cur = code;
+            if cur == next_code {
+                tbl.stack[sp] = first_char;
+                sp = sp +% 1_usize;
+                cur = prev_code;
+            }
+            var guard: usize = 0_usize;
+            while cur >= clear_code {
+                if sp >= 4096_usize || guard >= 4096_usize || cur >= 4096_u32 {
+                    return .CorruptData;
+                }
+                let ci = cur.widen.[usize]();
+                tbl.stack[sp] = tbl.suffix[ci];
+                sp = sp +% 1_usize;
+                cur = tbl.prefix[ci].widen.[u32]();
+                guard = guard +% 1_usize;
+            }
+            if sp >= 4096_usize {
+                return .CorruptData;
+            }
+            first_char = (cur & 0xFF_u32).trunc.[u8]();
+            tbl.stack[sp] = first_char;
+            sp = sp +% 1_usize;
+
+            if next_code < 4096_u32 {
+                let ni = next_code.widen.[usize]();
+                tbl.prefix[ni] = prev_code.trunc.[u16]();
+                tbl.suffix[ni] = first_char;
+                next_code = next_code +% 1_u32;
+                if next_code == (1_u32 <<% code_size) && code_size < 12_u32 {
+                    code_size = code_size +% 1_u32;
+                }
+            }
+            prev_code = code;
+        }
+
+        while sp > 0_usize && sp <= 4096_usize && px_written < total_px && fw > 0_usize {
+            sp = sp - 1_usize;
+            let cidx = tbl.stack[sp];
+            let lx = px_written % fw;
+            let ly = px_written / fw;
+            let py = if interlaced { interlace_row(ly, fh) } else { ly };
+            let cx = left +% lx;
+            let cy = top +% py;
+            if cx < cw && cy < ch {
+                if !has_trans || cidx != trans_idx {
+                    let ci = cidx.widen.[usize]();
+                    if ci < pal.count && ci < 256_usize {
+                        let ooff = (cy *% cw +% cx) *% 4_usize;
+                        if canvas.len >= 4_usize && ooff <= canvas.len - 4_usize {
+                            canvas[ooff] = pal.r[ci];
+                            canvas[ooff + 1_usize] = pal.g[ci];
+                            canvas[ooff + 2_usize] = pal.b[ci];
+                            canvas[ooff + 3_usize] = 255_u8;
+                        }
+                    }
+                }
+            }
+            px_written = px_written +% 1_usize;
+        }
+    }
+
+    return sb.finish_sub_blocks(bytes);
+}
+
+/// Decodes all frames of a GIF87a/89a stream honoring disposal modes, delays, and limits.
+pub fn decode_gif_frames(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    max_w: u32,
+    max_h: u32,
+    max_rgba_bytes: usize,
+    max_frames: u32,
+) -> GifAnimation ! GifError {
+    if bytes.len < 13_usize || !is_gif_magic(bytes) {
+        return .InvalidMagic;
+    }
+    let w = rd_le_u16(bytes, 6_usize).widen.[u32]();
+    let h = rd_le_u16(bytes, 8_usize).widen.[u32]();
+    if w == 0_u32 || h == 0_u32 {
+        return .InvalidDimensions;
+    }
+    if w > max_w || h > max_h || max_frames == 0_u32 {
+        return .LimitExceeded;
+    }
+    let frame_u64 = w.widen.[u64]() *% h.widen.[u64]() *% 4_u64;
+    if frame_u64 == 0_u64 || frame_u64 > max_rgba_bytes.widen.[u64]() {
+        return .LimitExceeded;
+    }
+    let frame_bytes = frame_u64.trunc.[usize]();
+    let cw = w.widen.[usize]();
+    let ch = h.widen.[usize]();
+
+    var gct = Palette256.{ r: [0_u8; 256], g: [0_u8; 256], b: [0_u8; 256], count: 0_usize };
+    var lct = Palette256.{ r: [0_u8; 256], g: [0_u8; 256], b: [0_u8; 256], count: 0_usize };
+
+    let packed = bytes[10_usize];
+    var pos: usize = 13_usize;
+    if (packed & 0x80_u8) != 0_u8 {
+        let gct_cnt: usize = 1_usize <<% ((packed & 7_u8).widen.[usize]() +% 1_usize);
+        let gct_bytes = gct_cnt *% 3_usize;
+        if pos > bytes.len || gct_bytes > bytes.len - pos { return .Truncated; }
+        load_palette(bytes, pos, gct_cnt, &mut gct);
+        pos = pos +% gct_bytes;
+    }
+
+    var canvas = col.DynBuf.[u8].init(alloc, frame_bytes) catch { return .OutOfMemory; };
+    errdefer canvas.destroy(alloc);
+    var prev_canvas = col.DynBuf.[u8].init(alloc, frame_bytes) catch { return .OutOfMemory; };
+    errdefer prev_canvas.destroy(alloc);
+    var zi: usize = 0_usize;
+    while zi < frame_bytes {
+        canvas.push(alloc, 0_u8) catch { return .OutOfMemory; };
+        prev_canvas.push(alloc, 0_u8) catch { return .OutOfMemory; };
+        zi = zi +% 1_usize;
+    }
+
+    var frames_rgba = col.DynBuf.[u8].init(alloc, frame_bytes) catch { return .OutOfMemory; };
+    errdefer frames_rgba.destroy(alloc);
+    var delays = col.DynBuf.[u32].init(alloc, 8_usize) catch { return .OutOfMemory; };
+    errdefer delays.destroy(alloc);
+
+    var tbl = LzwTable.{ prefix: [0_u16; 4096], suffix: [0_u8; 4096], stack: [0_u8; 4096] };
+
+    var disposal: u8 = 0_u8;
+    var has_trans = false;
+    var trans_idx: u8 = 0_u8;
+    var delay_ms: u32 = 100_u32;
+    var any_alpha = false;
+    var frame_count: u32 = 0_u32;
+
+    while pos < bytes.len && frame_count < max_frames {
+        let intro = bytes[pos];
+        pos = pos +% 1_usize;
+        if intro == 0x3B_u8 {
+            break;
+        }
+        if intro == 0x21_u8 {
+            if pos >= bytes.len { break; }
+            let label = bytes[pos];
+            pos = pos +% 1_usize;
+            if label == 0xF9_u8 && pos +% 5_usize <= bytes.len && bytes[pos] == 4_u8 {
+                let gce_p = bytes[pos + 1_usize];
+                disposal = (gce_p >> 2_u8) & 7_u8;
+                has_trans = (gce_p & 1_u8) != 0_u8;
+                let delay_cs = rd_le_u16(bytes, pos +% 2_usize).widen.[u32]();
+                let raw_ms = delay_cs *% 10_u32;
+                delay_ms = if raw_ms < 20_u32 { 100_u32 } else { raw_ms };
+                trans_idx = bytes[pos + 4_usize];
+                if has_trans { any_alpha = true; }
+            }
+            pos = skip_sub_blocks(bytes, pos);
+        } else if intro == 0x2C_u8 {
+            if bytes.len - pos < 10_usize { return .Truncated; }
+            let left = rd_le_u16(bytes, pos).widen.[usize]();
+            let top = rd_le_u16(bytes, pos +% 2_usize).widen.[usize]();
+            let fw = rd_le_u16(bytes, pos +% 4_usize).widen.[usize]();
+            let fh = rd_le_u16(bytes, pos +% 6_usize).widen.[usize]();
+            let ipacked = bytes[pos +% 8_usize];
+            let has_lct = (ipacked & 0x80_u8) != 0_u8;
+            let interlaced = (ipacked & 0x40_u8) != 0_u8;
+            pos = pos +% 9_usize;
+
+            if has_lct {
+                let lct_cnt: usize = 1_usize <<% ((ipacked & 7_u8).widen.[usize]() +% 1_usize);
+                let lct_bytes = lct_cnt *% 3_usize;
+                if lct_bytes > bytes.len - pos { return .Truncated; }
+                load_palette(bytes, pos, lct_cnt, &mut lct);
+                pos = pos +% lct_bytes;
+            }
+
+            if frame_count == 0_u32 && (left > 0_usize || top > 0_usize || fw < cw || fh < ch) {
+                any_alpha = true;
+            }
+            // Enforce cumulative frame memory cap
+            if frames_rgba.len() +% frame_bytes > max_rgba_bytes {
+                if frame_count == 0_u32 { return .LimitExceeded; }
+                break;
+            }
+
+            if disposal == 3_u8 {
+                let cs = canvas.as_slice();
+                let ps = prev_canvas.as_mut_slice();
+                var ci: usize = 0_usize;
+                while ci < frame_bytes && ci < cs.len && ci < ps.len { ps[ci] = cs[ci]; ci = ci +% 1_usize; }
+            }
+
+            if fw > 0_usize && fh > 0_usize {
+                if has_lct {
+                    pos = try decode_lzw_into_canvas(
+                        bytes, pos, canvas.as_mut_slice(), cw, ch,
+                        left, top, fw, fh, interlaced, &lct, has_trans, trans_idx, &mut tbl,
+                    );
+                } else {
+                    pos = try decode_lzw_into_canvas(
+                        bytes, pos, canvas.as_mut_slice(), cw, ch,
+                        left, top, fw, fh, interlaced, &gct, has_trans, trans_idx, &mut tbl,
+                    );
+                }
+            } else {
+                if pos < bytes.len {
+                    pos = skip_sub_blocks(bytes, pos +% 1_usize);
+                }
+            }
+
+            frames_rgba.push_slice(alloc, canvas.as_slice()) catch { return .OutOfMemory; };
+            delays.push(alloc, delay_ms) catch { return .OutOfMemory; };
+            frame_count = frame_count +% 1_u32;
+
+            // Apply post-frame disposal
+            if disposal == 2_u8 {
+                any_alpha = true;
+                let cs = canvas.as_mut_slice();
+                let y_end = if top +% fh < ch { top +% fh } else { ch };
+                let x_end = if left +% fw < cw { left +% fw } else { cw };
+                var ry = top;
+                while ry < y_end {
+                    var rx = left;
+                    while rx < x_end {
+                        let o = (ry *% cw +% rx) *% 4_usize;
+                        if cs.len >= 4_usize && o <= cs.len - 4_usize {
+                            cs[o] = 0_u8; cs[o + 1_usize] = 0_u8; cs[o + 2_usize] = 0_u8; cs[o + 3_usize] = 0_u8;
+                        }
+                        rx = rx +% 1_usize;
+                    }
+                    ry = ry +% 1_usize;
+                }
+            } else if disposal == 3_u8 {
+                let cs = canvas.as_mut_slice();
+                let ps = prev_canvas.as_slice();
+                var ci: usize = 0_usize;
+                while ci < frame_bytes && ci < cs.len && ci < ps.len { cs[ci] = ps[ci]; ci = ci +% 1_usize; }
+            }
+
+            disposal = 0_u8;
+            has_trans = false;
+            trans_idx = 0_u8;
+            delay_ms = 100_u32;
+        } else if intro == 0x00_u8 {
+            continue;
+        } else {
+            break;
+        }
+    }
+
+    if frame_count == 0_u32 {
+        return .Truncated;
+    }
+
+    prev_canvas.destroy(alloc);
+    canvas.destroy(alloc);
+
+    return GifAnimation.{
+        width: w,
+        height: h,
+        has_alpha: any_alpha,
+        frame_count: frame_count,
+        frames_rgba: frames_rgba,
+        delays_ms: delays,
+    };
+}
+
+/// Decodes frame 0 of a GIF stream for static `decode_rgba8` while reporting animation metadata.
+pub fn decode_gif_rgba8(
+    alloc: *mut AllocCap,
+    bytes: *[u8],
+    max_w: u32,
+    max_h: u32,
+    max_rgba_bytes: usize,
+) -> GifDecoded ! GifError {
+    let probe = try probe_gif(bytes);
+    let anim = try decode_gif_frames(alloc, bytes, max_w, max_h, max_rgba_bytes, 1_u32);
+    let delay0 = anim.delay_at(0_u32);
+    let GifAnimation.{ width, height, has_alpha, frame_count: _, frames_rgba, delays_ms } = anim;
+    delays_ms.destroy(alloc);
+    return GifDecoded.{
+        width: width,
+        height: height,
+        has_alpha: has_alpha || probe.has_alpha,
+        is_animated: probe.is_animated,
+        frame_count: probe.frame_count,
+        delay_ms: delay0,
+        rgba: frames_rgba,
+    };
+}

@@ -33,6 +33,10 @@ const WM_PAINT: u32 = 0x000F_u32;
 const WM_CLOSE: u32 = 0x0010_u32;
 const WM_QUIT: u32 = 0x0012_u32;
 const WM_NCCREATE: u32 = 0x0081_u32;
+const WM_INPUT: u32 = 0x00FF_u32;
+const RID_INPUT: u32 = 0x10000003_u32;
+const RIM_TYPEMOUSE: u32 = 0_u32;
+const RIDEV_REMOVE: u32 = 0x00000001_u32;
 const WM_KEYDOWN: u32 = 0x0100_u32;
 const WM_KEYUP: u32 = 0x0101_u32;
 const WM_CHAR: u32 = 0x0102_u32;
@@ -54,6 +58,8 @@ const VK_MENU: i32 = 0x12_i32;
 
 const IDC_ARROW: u64 = 32512_u64;
 const IDC_IBEAM: u64 = 32513_u64;
+const IDC_SIZENWSE: u64 = 32642_u64;
+const IDC_SIZENESW: u64 = 32643_u64;
 const IDC_SIZEWE: u64 = 32644_u64;
 const IDC_SIZENS: u64 = 32645_u64;
 const IDC_NO: u64 = 32648_u64;
@@ -125,6 +131,45 @@ struct BitmapInfoHeader {
     bi_clr_used: u32;
     bi_clr_important: u32;
 }
+
+@layout(c)
+struct RawInputDevice {
+    us_usage_page: u16;
+    us_usage: u16;
+    dw_flags: u32;
+    hwnd_target: u64;
+}
+
+@layout(c)
+struct RawInputHeader {
+    dw_type: u32;
+    dw_size: u32;
+    h_device: u64;
+    w_param: u64;
+}
+
+@layout(c)
+struct RawMouse {
+    us_flags: u16;
+    _pad0: u16;
+    ul_buttons: u32;
+    ul_raw_buttons: u32;
+    l_last_x: i32;
+    l_last_y: i32;
+    ul_extra_info: u32;
+}
+
+@layout(c)
+struct RawInputMousePacket {
+    header: RawInputHeader;
+    mouse: RawMouse;
+}
+
+extern "C" fn RegisterRawInputDevices(devs: *RawInputDevice, count: u32, cb_size: u32) -> i32;
+extern "C" fn GetRawInputData(hraw: u64, cmd: u32, data: *mut RawInputMousePacket, pcb_size: *mut u32, cb_size_hdr: u32) -> u32;
+extern "C" fn ClipCursor(rect: u64) -> i32;
+extern "C" fn ShowCursor(b_show: i32) -> i32;
+extern "C" fn ClientToScreen(hwnd: u64, pt: *mut WinPoint) -> i32;
 
 extern "C" fn GetModuleHandleW(name: u64) -> u64;
 extern "C" fn RegisterClassExW(wc: *WndClassExW) -> u16;
@@ -269,6 +314,16 @@ pub fn utf8_to_utf16_z(src: *[u8], dst: *mut [u16]) -> usize {
     return di;
 }
 
+@naked
+pub fn win_rect_addr(_p: *WinRect) -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
 pub struct Win32State {
     pub hwnd: u64;
     pub hinstance: u64;
@@ -276,6 +331,9 @@ pub struct Win32State {
     pub height: u32;
     pub scale_factor: f32;
     pub should_close: bool;
+    pub cursor_locked: bool;
+    pub rel_dx: f32;
+    pub rel_dy: f32;
     pub queue_ptr: u64;
 }
 
@@ -394,38 +452,59 @@ pub fn eon_win32_wndproc(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 {
                     push_ev(st.*.queue_ptr, .FocusChanged(false));
                     return 0_i64;
                 }
+                if msg == WM_INPUT {
+                    if st.*.cursor_locked {
+                        var pkt = RawInputMousePacket.{
+                            header: RawInputHeader.{ dw_type: 0_u32, dw_size: 0_u32, h_device: 0_u64, w_param: 0_u64 },
+                            mouse: RawMouse.{ us_flags: 0_u16, _pad0: 0_u16, ul_buttons: 0_u32, ul_raw_buttons: 0_u32, l_last_x: 0_i32, l_last_y: 0_i32, ul_extra_info: 0_u32 },
+                        };
+                        var sz: u32 = 48_u32;
+                        let got = GetRawInputData(lp.bitcast.[u64](), RID_INPUT, &mut pkt, &mut sz, 24_u32);
+                        if got != 0xFFFFFFFF_u32 && pkt.header.dw_type == RIM_TYPEMOUSE && (pkt.mouse.us_flags & 1_u16) == 0_u16 {
+                            st.*.rel_dx = st.*.rel_dx + pkt.mouse.l_last_x.to_float.[f32]();
+                            st.*.rel_dy = st.*.rel_dy + pkt.mouse.l_last_y.to_float.[f32]();
+                        }
+                    }
+                    return 0_i64;
+                }
                 if msg == WM_MOUSEMOVE {
-                    let mods = query_win32_mods();
-                    push_ev(st.*.queue_ptr, .MouseMove(events.MouseMoveEvent.{ x: lo_i16(lp), y: hi_i16(lp), mods: mods }));
+                    if !st.*.cursor_locked {
+                        let mods = query_win32_mods();
+                        push_ev(st.*.queue_ptr, .MouseMove(events.MouseMoveEvent.{ x: lo_i16(lp), y: hi_i16(lp), mods: mods }));
+                    }
                     return 0_i64;
                 }
                 if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
                     let btn: events.MouseButton = if msg == WM_LBUTTONDOWN { .Left } else if msg == WM_RBUTTONDOWN { .Right } else { .Middle };
-                    push_ev(st.*.queue_ptr, .MouseDown(events.MouseButtonEvent.{ button: btn, x: lo_i16(lp), y: hi_i16(lp), click_count: 1_u8, mods: query_win32_mods() }));
+                    push_ev(st.*.queue_ptr, .MouseDown(events.MouseButtonEvent.make(btn, lo_i16(lp), hi_i16(lp), 1_u8, query_win32_mods(), 0_u32)));
                     return 0_i64;
                 }
                 if msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_MBUTTONUP {
                     let btn: events.MouseButton = if msg == WM_LBUTTONUP { .Left } else if msg == WM_RBUTTONUP { .Right } else { .Middle };
-                    push_ev(st.*.queue_ptr, .MouseUp(events.MouseButtonEvent.{ button: btn, x: lo_i16(lp), y: hi_i16(lp), click_count: 0_u8, mods: query_win32_mods() }));
+                    push_ev(st.*.queue_ptr, .MouseUp(events.MouseButtonEvent.make(btn, lo_i16(lp), hi_i16(lp), 0_u8, query_win32_mods(), 0_u32)));
                     return 0_i64;
                 }
                 if msg == WM_MOUSEWHEEL {
                     let delta_i = ((wp >> 16_u64) & 0xFFFF_u64).trunc.[u16]().bitcast.[i16]();
                     let dy = delta_i.widen.[i32]().to_float.[f32]() / 120.0_f32 * 36.0_f32;
-                    push_ev(st.*.queue_ptr, .MouseWheel(events.MouseWheelEvent.{ dx: 0.0_f32, dy: dy, x: lo_i16(lp), y: hi_i16(lp), mods: query_win32_mods() }));
+                    push_ev(st.*.queue_ptr, .MouseWheel(events.MouseWheelEvent.make(0.0_f32, dy, lo_i16(lp), hi_i16(lp), query_win32_mods(), false)));
                     return 0_i64;
                 }
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                     let key = events.key_from_vk((wp & 0xFFFF_u64).trunc.[u32]());
                     let sc = ((lp >> 16_i64) & 0xFF_i64).bitcast.[u64]().trunc.[u32]();
                     let rep = ((lp >> 30_i64) & 1_i64) != 0_i64;
-                    push_ev(st.*.queue_ptr, .KeyDown(events.KeyEvent.{ key: key, scancode: sc, repeat: rep, mods: query_win32_mods() }));
+                    let phys = events.key_from_evdev(sc);
+                    let eff_phys = if phys != .Unknown { phys } else { key };
+                    push_ev(st.*.queue_ptr, .KeyDown(events.KeyEvent.make(key, eff_phys, sc, rep, query_win32_mods(), 0_u32, false)));
                     return 0_i64;
                 }
                 if msg == WM_KEYUP || msg == WM_SYSKEYUP {
                     let key = events.key_from_vk((wp & 0xFFFF_u64).trunc.[u32]());
                     let sc = ((lp >> 16_i64) & 0xFF_i64).bitcast.[u64]().trunc.[u32]();
-                    push_ev(st.*.queue_ptr, .KeyUp(events.KeyEvent.{ key: key, scancode: sc, repeat: false, mods: query_win32_mods() }));
+                    let phys = events.key_from_evdev(sc);
+                    let eff_phys = if phys != .Unknown { phys } else { key };
+                    push_ev(st.*.queue_ptr, .KeyUp(events.KeyEvent.make(key, eff_phys, sc, false, query_win32_mods(), 0_u32, false)));
                     return 0_i64;
                 }
                 if msg == WM_CHAR {
@@ -465,6 +544,9 @@ impl Win32Window {
                 height: 0_u32,
                 scale_factor: 1.0_f32,
                 should_close: false,
+                cursor_locked: false,
+                rel_dx: 0.0_f32,
+                rel_dy: 0.0_f32,
                 queue_ptr: 0_u64,
             },
             hicon: 0_u64,
@@ -572,6 +654,7 @@ impl Win32Window {
             fb_base_addr: 0_u64,
             fb_pitch_bytes: 0_u32,
             fb_is_bgr: true,
+            drm_device_id: 0_u64,
         };
     }
 
@@ -633,6 +716,10 @@ impl Win32Window {
     pub fn set_cursor(self: *mut Self, shape: events.CursorShape) {
         comptime if @target_os() == .Windows {
             if self.state.hwnd == 0_u64 { return; }
+            if shape == .Hidden {
+                raw { _ = SetCursor(0_u64); }
+                return;
+            }
             let id: u64 = match shape {
                 .Default => IDC_ARROW,
                 .Pointer => IDC_HAND,
@@ -642,6 +729,9 @@ impl Win32Window {
                 .NotAllowed => IDC_NO,
                 .ResizeEW => IDC_SIZEWE,
                 .ResizeNS => IDC_SIZENS,
+                .ResizeNWSE => IDC_SIZENWSE,
+                .ResizeNESW => IDC_SIZENESW,
+                _ => IDC_ARROW,
             };
             raw {
                 let hc = LoadCursorW(0_u64, id);
@@ -650,6 +740,47 @@ impl Win32Window {
         } else {
             _ = self;
             _ = shape;
+        }
+    }
+
+    /// Enable/disable Win32 Raw Input (`WM_INPUT`) relative mouse capture + `ClipCursor` + `ShowCursor`.
+    pub fn set_cursor_locked(self: *mut Self, locked: bool) {
+        self.state.cursor_locked = locked;
+        self.state.rel_dx = 0.0_f32;
+        self.state.rel_dy = 0.0_f32;
+        comptime if @target_os() == .Windows {
+            if self.state.hwnd == 0_u64 { return; }
+            raw {
+                if locked {
+                    let rid = RawInputDevice.{
+                        us_usage_page: 0x01_u16,
+                        us_usage: 0x02_u16,
+                        dw_flags: 0_u32,
+                        hwnd_target: self.state.hwnd,
+                    };
+                    _ = RegisterRawInputDevices(&rid, 1_u32, 16_u32);
+                    var rc = WinRect.{ left: 0_i32, top: 0_i32, right: 0_i32, bottom: 0_i32 };
+                    if GetClientRect(self.state.hwnd, &mut rc) != 0_i32 {
+                        var tl = WinPoint.{ x: rc.left, y: rc.top };
+                        var br = WinPoint.{ x: rc.right, y: rc.bottom };
+                        _ = ClientToScreen(self.state.hwnd, &mut tl);
+                        _ = ClientToScreen(self.state.hwnd, &mut br);
+                        let scr_rc = WinRect.{ left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+                        _ = ClipCursor(win_rect_addr(&scr_rc));
+                    }
+                    _ = ShowCursor(0_i32);
+                } else {
+                    let rid = RawInputDevice.{
+                        us_usage_page: 0x01_u16,
+                        us_usage: 0x02_u16,
+                        dw_flags: RIDEV_REMOVE,
+                        hwnd_target: 0_u64,
+                    };
+                    _ = RegisterRawInputDevices(&rid, 1_u32, 16_u32);
+                    _ = ClipCursor(0_u64);
+                    _ = ShowCursor(1_i32);
+                }
+            }
         }
     }
 
@@ -735,16 +866,15 @@ impl Win32Window {
         }
     }
 
-    /// Blit RGBA8 software buffer to the Win32 window client area via GDI `StretchDIBits` (row-wise BGRA swap).
+    /// Blit RGBA8 software buffer to the Win32 window client area via GDI `StretchDIBits` (tiled `<= 1024px` chunks).
     pub fn present_rgba8(self: *mut Self, rgba: *[u8], w: u32, h: u32) {
         comptime if @target_os() == .Windows {
             if !self.opened || self.state.hwnd == 0_u64 || w == 0_u32 || h == 0_u32 {
                 return;
             }
-            let row_w: u32 = if w <= 1024_u32 { w } else { 1024_u32 };
-            let bmi = BitmapInfoHeader.{
+            var bmi = BitmapInfoHeader.{
                 bi_size: 40_u32,
-                bi_width: row_w.bitcast.[i32](),
+                bi_width: 0_i32,
                 bi_height: -1_i32,
                 bi_planes: 1_u16,
                 bi_bit_count: 32_u16,
@@ -762,33 +892,40 @@ impl Win32Window {
                     var y: u32 = 0_u32;
                     while y < h {
                         let base = (y *% w).widen.[usize]() *% 4_usize;
-                        var x: u32 = 0_u32;
-                        while x < row_w {
-                            let si = base +% x.widen.[usize]() *% 4_usize;
-                            let di = x.widen.[usize]() *% 4_usize;
-                            if rgba.len >= 4_usize && si <= rgba.len - 4_usize && di <= 4092_usize {
-                                bgra_row[di] = rgba[si + 2_usize];
-                                bgra_row[di + 1_usize] = rgba[si + 1_usize];
-                                bgra_row[di + 2_usize] = rgba[si];
-                                bgra_row[di + 3_usize] = rgba[si + 3_usize];
+                        var x_off: u32 = 0_u32;
+                        while x_off < w {
+                            let rem = w - x_off;
+                            let chunk_w: u32 = if rem <= 1024_u32 { rem } else { 1024_u32 };
+                            bmi.bi_width = chunk_w.bitcast.[i32]();
+                            var cx: u32 = 0_u32;
+                            while cx < chunk_w {
+                                let si = base +% (x_off +% cx).widen.[usize]() *% 4_usize;
+                                let di = cx.widen.[usize]() *% 4_usize;
+                                if rgba.len >= 4_usize && si <= rgba.len - 4_usize && di <= 4092_usize {
+                                    bgra_row[di] = rgba[si + 2_usize];
+                                    bgra_row[di + 1_usize] = rgba[si + 1_usize];
+                                    bgra_row[di + 2_usize] = rgba[si];
+                                    bgra_row[di + 3_usize] = rgba[si + 3_usize];
+                                }
+                                cx = cx +% 1_u32;
                             }
-                            x = x +% 1_u32;
+                            _ = StretchDIBits(
+                                hdc,
+                                x_off.bitcast.[i32](),
+                                y.bitcast.[i32](),
+                                chunk_w.bitcast.[i32](),
+                                1_i32,
+                                0_i32,
+                                0_i32,
+                                chunk_w.bitcast.[i32](),
+                                1_i32,
+                                u8_slice_addr(&bgra_row),
+                                &bmi,
+                                DIB_RGB_COLORS,
+                                SRCCOPY,
+                            );
+                            x_off = x_off +% chunk_w;
                         }
-                        _ = StretchDIBits(
-                            hdc,
-                            0_i32,
-                            y.bitcast.[i32](),
-                            row_w.bitcast.[i32](),
-                            1_i32,
-                            0_i32,
-                            0_i32,
-                            row_w.bitcast.[i32](),
-                            1_i32,
-                            u8_slice_addr(&bgra_row),
-                            &bmi,
-                            DIB_RGB_COLORS,
-                            SRCCOPY,
-                        );
                         y = y +% 1_u32;
                     }
                     _ = ReleaseDC(self.state.hwnd, hdc);

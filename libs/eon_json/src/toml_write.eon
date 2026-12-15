@@ -1,0 +1,286 @@
+module eon_json.toml_write;
+
+import core.col;
+import eon_json.lib as dom;
+
+// ============================================================================
+// Canonical Deterministic TOML v1.0 Serializer (`libs/eon_json/src/toml_write.eon`)
+// Emits sorted keys, clean [section] / [[array_of_tables]] headers, and valid
+// inline tables/arrays for human-edited `theme.toml` & `preferences.toml`.
+// ============================================================================
+
+@inline
+fn is_bare_key_char(b: u8) -> bool @noalloc {
+    return (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-';
+}
+
+fn is_bare_key(k: *[u8]) -> bool @noalloc {
+    if k.len == 0_usize { return false; }
+    var i: usize = 0_usize;
+    while i < k.len {
+        if !is_bare_key_char(k[i]) { return false; }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn cmp_bytes(a: *[u8], b: *[u8]) -> i32 @noalloc {
+    let n = if a.len < b.len { a.len } else { b.len };
+    var i: usize = 0_usize;
+    while i < n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1_i32 } else { 1_i32 }; }
+        i = i +% 1_usize;
+    }
+    if a.len < b.len { return -1_i32; }
+    if a.len > b.len { return 1_i32; }
+    return 0_i32;
+}
+
+@inline
+pub fn write_toml_str(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], s: *[u8]) -> !OutOfMemory {
+    try dom.write_quoted_str(alloc, out, s, true);
+    return;
+}
+
+pub fn write_toml_key(alloc: *mut AllocCap, out: *mut col.DynBuf[u8], k: *[u8]) -> !OutOfMemory {
+    if is_bare_key(k) {
+        try out.push_slice(alloc, k);
+    } else {
+        try write_toml_str(alloc, out, k);
+    }
+    return;
+}
+
+fn build_sorted_indices(alloc: *mut AllocCap, doc: *dom.Doc, obj_id: u32) -> col.DynBuf[usize] ! OutOfMemory {
+    let n = doc.obj_len(obj_id);
+    var idxs = try col.DynBuf.[usize].init(alloc, n +% 1_usize);
+    errdefer idxs.destroy(alloc);
+    var i: usize = 0_usize;
+    while i < n { try idxs.push(alloc, i); i = i +% 1_usize; }
+    if n <= 1_usize { return idxs; }
+
+    let sl = idxs.as_mut_slice();
+    var gap: usize = 1_usize;
+    while gap < n / 3_usize { gap = gap *% 3_usize +% 1_usize; }
+    while gap >= 1_usize {
+        var cur = gap;
+        while cur < n {
+            if cur < sl.len {
+                let key_idx = sl[cur];
+                let key_bytes = doc.obj_key(obj_id, key_idx) orelse "".as_bytes();
+                var j = cur;
+                while j >= gap {
+                    let prev = j -% gap;
+                    if prev >= sl.len || j >= sl.len { break; }
+                    let prev_idx = sl[prev];
+                    let prev_bytes = doc.obj_key(obj_id, prev_idx) orelse "".as_bytes();
+                    let cmp = cmp_bytes(prev_bytes, key_bytes);
+                    if cmp > 0_i32 || (cmp == 0_i32 && prev_idx > key_idx) {
+                        sl[j] = prev_idx;
+                        j = prev;
+                    } else {
+                        break;
+                    }
+                }
+                sl[j] = key_idx;
+            }
+            cur = cur +% 1_usize;
+        }
+        gap = gap / 3_usize;
+    }
+
+    // Deduplicate equal keys (e.g. from JSON DOMs), keeping only the last-wins member index.
+    var out_len: usize = 0_usize;
+    var k: usize = 0_usize;
+    while k < sl.len {
+        let cur_idx = sl[k];
+        let cur_bytes = doc.obj_key(obj_id, cur_idx) orelse "".as_bytes();
+        let nxt = k + 1_usize;
+        if nxt < sl.len {
+            let nxt_bytes = doc.obj_key(obj_id, sl[nxt]) orelse "".as_bytes();
+            if cmp_bytes(cur_bytes, nxt_bytes) == 0_i32 {
+                k = nxt;
+                continue;
+            }
+        }
+        if out_len < sl.len { sl[out_len] = cur_idx; }
+        out_len = out_len +% 1_usize;
+        k = nxt;
+    }
+    while idxs.len() > out_len { _ = idxs.pop(); }
+    return idxs;
+}
+
+fn is_aot_array(doc: *dom.Doc, id: u32) -> bool @noalloc {
+    if doc.kind(id) != .Array { return false; }
+    let n = doc.arr_len(id);
+    if n == 0_usize { return false; }
+    var i: usize = 0_usize;
+    while i < n {
+        let eid = doc.arr_get(id, i) orelse { return false; };
+        if doc.kind(eid) != .Object { return false; }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+@recursive
+fn write_inline_val(
+    alloc: *mut AllocCap,
+    doc: *dom.Doc,
+    node_id: u32,
+    out: *mut col.DynBuf[u8],
+    depth: u16,
+) -> !OutOfMemory {
+    if depth > dom.MAX_ALLOWED_DEPTH { try out.push_slice(alloc, "\"\"".as_bytes()); return; }
+    match doc.kind(node_id) {
+        .Null => { try out.push_slice(alloc, "\"\"".as_bytes()); }
+        .Bool => {
+            let v = doc.as_bool(node_id) orelse false;
+            try out.push_slice(alloc, if v { "true".as_bytes() } else { "false".as_bytes() });
+        }
+        .Int => { try dom.append_i64(alloc, out, doc.as_i64(node_id) orelse 0_i64); }
+        .Float => { try dom.append_f64(alloc, out, doc.as_number(node_id) orelse 0.0_f64, true); }
+        .Str => { try write_toml_str(alloc, out, doc.as_str(node_id) orelse "".as_bytes()); }
+        .Array => {
+            try out.push(alloc, b'[');
+            let n = doc.arr_len(node_id);
+            var emitted: usize = 0_usize;
+            var i: usize = 0_usize;
+            while i < n {
+                if let eid = doc.arr_get(node_id, i) {
+                    if doc.kind(eid) != .Null {
+                        if emitted > 0_usize { try out.push_slice(alloc, ", ".as_bytes()); }
+                        try write_inline_val(alloc, doc, eid, out, depth +% 1_u16);
+                        emitted = emitted +% 1_usize;
+                    }
+                }
+                i = i +% 1_usize;
+            }
+            try out.push(alloc, b']');
+        }
+        .Object => {
+            let idxs = try build_sorted_indices(alloc, doc, node_id);
+            errdefer idxs.destroy(alloc);
+            let islice = idxs.as_slice();
+            try out.push(alloc, b'{');
+            var emitted: usize = 0_usize;
+            var i: usize = 0_usize;
+            while i < islice.len {
+                let midx = islice[i];
+                if let mk = doc.obj_key(node_id, midx) {
+                    if let mv = doc.obj_val(node_id, midx) {
+                        if doc.kind(mv) != .Null {
+                            try out.push_slice(alloc, if emitted == 0_usize { " ".as_bytes() } else { ", ".as_bytes() });
+                            try write_toml_key(alloc, out, mk);
+                            try out.push_slice(alloc, " = ".as_bytes());
+                            try write_inline_val(alloc, doc, mv, out, depth +% 1_u16);
+                            emitted = emitted +% 1_usize;
+                        }
+                    }
+                }
+                i = i +% 1_usize;
+            }
+            if emitted > 0_usize { try out.push(alloc, b' '); }
+            try out.push(alloc, b'}');
+            idxs.destroy(alloc);
+        }
+    }
+    return;
+}
+
+@recursive
+fn write_table_body(
+    alloc: *mut AllocCap,
+    doc: *dom.Doc,
+    obj_id: u32,
+    prefix: *mut col.DynBuf[u8],
+    out: *mut col.DynBuf[u8],
+    depth: u16,
+) -> !OutOfMemory {
+    if depth > dom.MAX_ALLOWED_DEPTH { return; }
+    let idxs = try build_sorted_indices(alloc, doc, obj_id);
+    errdefer idxs.destroy(alloc);
+    let islice = idxs.as_slice();
+
+    // Pass 1: scalar keys & inline (non-AOT) arrays.
+    var i: usize = 0_usize;
+    while i < islice.len {
+        let midx = islice[i];
+        if let mk = doc.obj_key(obj_id, midx) {
+            if let mv = doc.obj_val(obj_id, midx) {
+                let vk = doc.kind(mv);
+                if vk != .Null && vk != .Object && !is_aot_array(doc, mv) {
+                    try write_toml_key(alloc, out, mk);
+                    try out.push_slice(alloc, " = ".as_bytes());
+                    try write_inline_val(alloc, doc, mv, out, depth +% 1_u16);
+                    try out.push(alloc, b'\n');
+                }
+            }
+        }
+        i = i +% 1_usize;
+    }
+
+    // Pass 2: [subtables] & [[arrays_of_tables]] in canonical sorted order.
+    i = 0_usize;
+    while i < islice.len {
+        let midx = islice[i];
+        if let mk = doc.obj_key(obj_id, midx) {
+            if let mv = doc.obj_val(obj_id, midx) {
+                let vk = doc.kind(mv);
+                if vk == .Object {
+                    let prev_len = prefix.len();
+                    if prev_len > 0_usize { try prefix.push(alloc, b'.'); }
+                    try write_toml_key(alloc, prefix, mk);
+                    if out.len() > 0_usize { try out.push(alloc, b'\n'); }
+                    try out.push(alloc, b'[');
+                    try out.push_slice(alloc, prefix.as_slice());
+                    try out.push_slice(alloc, "]\n".as_bytes());
+                    try write_table_body(alloc, doc, mv, prefix, out, depth +% 1_u16);
+                    while prefix.len() > prev_len { _ = prefix.pop(); }
+                } else if is_aot_array(doc, mv) {
+                    let prev_len = prefix.len();
+                    if prev_len > 0_usize { try prefix.push(alloc, b'.'); }
+                    try write_toml_key(alloc, prefix, mk);
+                    let arr_n = doc.arr_len(mv);
+                    var ai: usize = 0_usize;
+                    while ai < arr_n {
+                        if let elem_id = doc.arr_get(mv, ai) {
+                            if out.len() > 0_usize { try out.push(alloc, b'\n'); }
+                            try out.push_slice(alloc, "[[".as_bytes());
+                            try out.push_slice(alloc, prefix.as_slice());
+                            try out.push_slice(alloc, "]]\n".as_bytes());
+                            try write_table_body(alloc, doc, elem_id, prefix, out, depth +% 2_u16);
+                        }
+                        ai = ai +% 1_usize;
+                    }
+                    while prefix.len() > prev_len { _ = prefix.pop(); }
+                }
+            }
+        }
+        i = i +% 1_usize;
+    }
+
+    idxs.destroy(alloc);
+    return;
+}
+
+/// Canonical deterministic TOML v1.0 serializer emitting root scalars, `[section]` headers,
+/// `[[array_of_tables]]` blocks, and inline tables/arrays into `out`.
+pub fn write_toml(alloc: *mut AllocCap, doc: *dom.Doc, out: *mut col.DynBuf[u8]) -> !OutOfMemory {
+    let root_id = doc.root();
+    if doc.kind(root_id) != .Object { return; }
+    var prefix = try col.DynBuf.[u8].init(alloc, 64_usize);
+    errdefer prefix.destroy(alloc);
+    try write_table_body(alloc, doc, root_id, &mut prefix, out, 0_u16);
+    prefix.destroy(alloc);
+    return;
+}
+
+impl dom.Doc {
+    pub fn write_toml(self: *Self, alloc: *mut AllocCap, out: *mut col.DynBuf[u8]) -> !OutOfMemory {
+        try write_toml(alloc, self, out);
+        return;
+    }
+}

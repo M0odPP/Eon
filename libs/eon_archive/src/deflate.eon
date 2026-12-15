@@ -1,0 +1,1053 @@
+module eon_archive.deflate;
+
+import core.col;
+import eon_archive.security as sec;
+
+// ============================================================================
+// Pure-Eon RFC 1951 Deflate Encoder
+// Levels: 0 = Store, 1..3 = Fast, 4..6 = Balanced, 7..9 = Max
+// Hash-chain LZ77 + optimal Stored / Fixed / Dynamic Huffman block selection.
+// 0 `@hal`, 0 `raw`, 0 `asm`, 0 `extern "C"`, `core/`-only.
+// ============================================================================
+
+const HASH_BITS: u32 = 15_u32;
+const HASH_SIZE: usize = 32768_usize;
+const HASH_MASK: usize = 32767_usize;
+const WIN_SIZE: usize = 32768_usize;
+const WIN_MASK: usize = 32767_usize;
+const MAX_MATCH: usize = 258_usize;
+const MIN_MATCH: usize = 3_usize;
+const BLOCK_MAX_TOKENS: usize = 32768_usize;
+
+const LEN_BASE: [29]u16 = [
+    3_u16, 4_u16, 5_u16, 6_u16, 7_u16, 8_u16, 9_u16, 10_u16,
+    11_u16, 13_u16, 15_u16, 17_u16, 19_u16, 23_u16, 27_u16, 31_u16,
+    35_u16, 43_u16, 51_u16, 59_u16, 67_u16, 83_u16, 99_u16, 115_u16,
+    131_u16, 163_u16, 195_u16, 227_u16, 258_u16,
+];
+
+const LEN_EXTRA: [29]u8 = [
+    0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
+    1_u8, 1_u8, 1_u8, 1_u8, 2_u8, 2_u8, 2_u8, 2_u8,
+    3_u8, 3_u8, 3_u8, 3_u8, 4_u8, 4_u8, 4_u8, 4_u8,
+    5_u8, 5_u8, 5_u8, 5_u8, 0_u8,
+];
+
+const DIST_BASE: [30]u16 = [
+    1_u16, 2_u16, 3_u16, 4_u16, 5_u16, 7_u16, 9_u16, 13_u16,
+    17_u16, 25_u16, 33_u16, 49_u16, 65_u16, 97_u16, 129_u16, 193_u16,
+    257_u16, 385_u16, 513_u16, 769_u16, 1025_u16, 1537_u16, 2049_u16, 3073_u16,
+    4097_u16, 6145_u16, 8193_u16, 12289_u16, 16385_u16, 24577_u16,
+];
+
+const DIST_EXTRA: [30]u8 = [
+    0_u8, 0_u8, 0_u8, 0_u8, 1_u8, 1_u8, 2_u8, 2_u8,
+    3_u8, 3_u8, 4_u8, 4_u8, 5_u8, 5_u8, 6_u8, 6_u8,
+    7_u8, 7_u8, 8_u8, 8_u8, 9_u8, 9_u8, 10_u8, 10_u8,
+    11_u8, 11_u8, 12_u8, 12_u8, 13_u8, 13_u8,
+];
+
+const CL_ORDER: [19]usize = [
+    16_usize, 17_usize, 18_usize, 0_usize, 8_usize, 7_usize, 9_usize, 6_usize,
+    10_usize, 5_usize, 11_usize, 4_usize, 12_usize, 3_usize, 13_usize, 2_usize,
+    14_usize, 1_usize, 15_usize,
+];
+
+struct BitWriter {
+    bit_buf: u64;
+    bit_cnt: u32;
+}
+
+impl BitWriter {
+    @inline
+    fn init() -> BitWriter @noalloc {
+        return BitWriter.{ bit_buf: 0_u64, bit_cnt: 0_u32 };
+    }
+
+    @inline
+    fn write_bits(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        out: *mut col.DynBuf[u8],
+        bits: u32,
+        n: u32,
+    ) -> !sec.ArchiveError {
+        if n == 0_u32 {
+            return;
+        }
+        let mask = (1_u64 <<% n.widen.[u64]()) -% 1_u64;
+        self.bit_buf = self.bit_buf | ((bits.widen.[u64]() & mask) <<% self.bit_cnt.widen.[u64]());
+        self.bit_cnt = self.bit_cnt +% n;
+        while self.bit_cnt >= 8_u32 {
+            out.push(alloc, (self.bit_buf & 0xFF_u64).trunc.[u8]()) catch {
+                return .OutOfMemory;
+            };
+            self.bit_buf = self.bit_buf >> 8_u64;
+            self.bit_cnt = self.bit_cnt -% 8_u32;
+        }
+        return;
+    }
+
+    @inline
+    fn flush_byte(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        out: *mut col.DynBuf[u8],
+    ) -> !sec.ArchiveError {
+        if self.bit_cnt > 0_u32 {
+            out.push(alloc, (self.bit_buf & 0xFF_u64).trunc.[u8]()) catch {
+                return .OutOfMemory;
+            };
+            self.bit_buf = 0_u64;
+            self.bit_cnt = 0_u32;
+        }
+        return;
+    }
+}
+
+@inline
+fn bit_reverse(code: u32, len: u32) -> u32 @noalloc {
+    var c = code;
+    var r: u32 = 0_u32;
+    var i: u32 = 0_u32;
+    while i < len {
+        r = (r <<% 1_u32) | (c & 1_u32);
+        c = c >> 1_u32;
+        i = i +% 1_u32;
+    }
+    return r;
+}
+
+@inline
+fn len_to_slot(match_len: usize) -> usize @noalloc {
+    if match_len >= 258_usize {
+        return 28_usize;
+    }
+    let m16 = match_len.trunc.[u16]();
+    var lo: usize = 0_usize;
+    var hi: usize = 27_usize;
+    while lo < hi {
+        let mid = (lo +% hi +% 1_usize) >> 1_usize;
+        if LEN_BASE[mid] <= m16 {
+            lo = mid;
+        } else {
+            hi = mid - 1_usize;
+        }
+    }
+    return lo;
+}
+
+@inline
+fn dist_to_slot(dist: usize) -> usize @noalloc {
+    let d16 = dist.trunc.[u16]();
+    var lo: usize = 0_usize;
+    var hi: usize = 29_usize;
+    while lo < hi {
+        let mid = (lo +% hi +% 1_usize) >> 1_usize;
+        if DIST_BASE[mid] <= d16 {
+            lo = mid;
+        } else {
+            hi = mid - 1_usize;
+        }
+    }
+    return lo;
+}
+
+@inline
+fn hash3(src: *[u8], pos: usize) -> usize @noalloc {
+    if src.len < 3_usize || pos > src.len - 3_usize {
+        return 0_usize;
+    }
+    let v = src[pos].widen.[u32]()
+        | (src[pos + 1_usize].widen.[u32]() <<% 8_u32)
+        | (src[pos + 2_usize].widen.[u32]() <<% 16_u32);
+    let h = (v *% 2654435761_u32) >> (32_u32 - HASH_BITS);
+    return h.widen.[usize]() & HASH_MASK;
+}
+
+fn build_canonical_codes(lens: *[u8], n: usize, out_codes: *mut [u16]) @noalloc {
+    var bl_count: [16]u16 = [0_u16; 16];
+    var i: usize = 0_usize;
+    while i < n && i < lens.len {
+        let l = lens[i].widen.[usize]();
+        if l > 0_usize && l <= 15_usize {
+            bl_count[l] = bl_count[l] +% 1_u16;
+        }
+        i = i +% 1_usize;
+    }
+
+    var next_code: [16]u32 = [0_u32; 16];
+    var code: u32 = 0_u32;
+    var bits: usize = 1_usize;
+    while bits <= 15_usize {
+        code = (code +% bl_count[bits - 1_usize].widen.[u32]()) <<% 1_u32;
+        next_code[bits] = code;
+        bits = bits +% 1_usize;
+    }
+
+    i = 0_usize;
+    while i < n && i < lens.len && i < out_codes.len {
+        let l = lens[i].widen.[usize]();
+        if l > 0_usize && l <= 15_usize {
+            let c = next_code[l];
+            next_code[l] = c +% 1_u32;
+            out_codes[i] = bit_reverse(c, l.trunc.[u32]()).trunc.[u16]();
+        } else {
+            out_codes[i] = 0_u16;
+        }
+        i = i +% 1_usize;
+    }
+}
+
+/// Length-limited canonical Huffman code length generator (guaranteed Kraft equality).
+fn build_huff_lengths(freqs: *[u32], n: usize, max_bits_in: u32, out_lens: *mut [u8]) @noalloc {
+    var i: usize = 0_usize;
+    while i < n && i < out_lens.len {
+        out_lens[i] = 0_u8;
+        i = i +% 1_usize;
+    }
+
+    let max_bits: u32 = if max_bits_in > 15_u32 {
+        15_u32
+    } else if max_bits_in < 1_u32 {
+        1_u32
+    } else {
+        max_bits_in
+    };
+    let mb_usize = max_bits.widen.[usize]();
+
+    var active_syms: [288]u16 = [0_u16; 288];
+    var active_cnt: usize = 0_usize;
+    i = 0_usize;
+    while i < n && i < freqs.len && active_cnt < 286_usize {
+        if freqs[i] > 0_u32 {
+            active_syms[active_cnt] = i.trunc.[u16]();
+            active_cnt = active_cnt +% 1_usize;
+        }
+        i = i +% 1_usize;
+    }
+
+    if active_cnt == 0_usize {
+        if n >= 2_usize && out_lens.len >= 2_usize {
+            out_lens[0_usize] = 1_u8;
+            out_lens[1_usize] = 1_u8;
+        }
+        return;
+    }
+    if active_cnt == 1_usize {
+        let s0 = active_syms[0_usize].widen.[usize]();
+        let s1 = if s0 == 0_usize { 1_usize } else { 0_usize };
+        if s0 < out_lens.len {
+            out_lens[s0] = 1_u8;
+        }
+        if s1 < n && s1 < out_lens.len {
+            out_lens[s1] = 1_u8;
+        }
+        return;
+    }
+
+    // Insertion sort active symbols ascending by (freq, sym)
+    var si: usize = 1_usize;
+    while si < active_cnt && si < 288_usize {
+        let key_sym = active_syms[si];
+        let key_idx = key_sym.widen.[usize]();
+        let key_f = if key_idx < freqs.len { freqs[key_idx] } else { 0_u32 };
+        var j = si;
+        while j > 0_usize && j < 288_usize {
+            let prev_sym = active_syms[j - 1_usize];
+            let prev_idx = prev_sym.widen.[usize]();
+            let prev_f = if prev_idx < freqs.len { freqs[prev_idx] } else { 0_u32 };
+            if prev_f > key_f || (prev_f == key_f && prev_sym > key_sym) {
+                active_syms[j] = prev_sym;
+                j = j - 1_usize;
+            } else {
+                break;
+            }
+        }
+        active_syms[j] = key_sym;
+        si = si +% 1_usize;
+    }
+
+    // O(m) two-queue Huffman tree construction
+    var leaf_w: [288]u64 = [0_u64; 288];
+    var node_w: [288]u64 = [0_u64; 288];
+    var parent: [576]u16 = [0_u16; 576];
+    i = 0_usize;
+    while i < active_cnt && i < 288_usize {
+        let si_u = active_syms[i].widen.[usize]();
+        leaf_w[i] = if si_u < freqs.len { freqs[si_u].widen.[u64]() } else { 0_u64 };
+        i = i +% 1_usize;
+    }
+
+    var leaf_i: usize = 0_usize;
+    var node_i: usize = 0_usize;
+    var node_cnt: usize = 0_usize;
+    let merges = active_cnt - 1_usize;
+    var k: usize = 0_usize;
+    while k < merges && k < 288_usize {
+        var a_idx: usize = 0_usize;
+        var a_w: u64 = 0_u64;
+        var take_leaf_a = false;
+        if leaf_i < active_cnt && leaf_i < 288_usize {
+            if node_i >= node_cnt || node_i >= 288_usize {
+                take_leaf_a = true;
+            } else if leaf_w[leaf_i] <= node_w[node_i] {
+                take_leaf_a = true;
+            }
+        }
+        if take_leaf_a && leaf_i < 288_usize {
+            a_idx = leaf_i;
+            a_w = leaf_w[leaf_i];
+            leaf_i = leaf_i +% 1_usize;
+        } else if node_i < 288_usize {
+            a_idx = active_cnt +% node_i;
+            a_w = node_w[node_i];
+            node_i = node_i +% 1_usize;
+        }
+
+        var b_idx: usize = 0_usize;
+        var b_w: u64 = 0_u64;
+        var take_leaf_b = false;
+        if leaf_i < active_cnt && leaf_i < 288_usize {
+            if node_i >= node_cnt || node_i >= 288_usize {
+                take_leaf_b = true;
+            } else if leaf_w[leaf_i] <= node_w[node_i] {
+                take_leaf_b = true;
+            }
+        }
+        if take_leaf_b && leaf_i < 288_usize {
+            b_idx = leaf_i;
+            b_w = leaf_w[leaf_i];
+            leaf_i = leaf_i +% 1_usize;
+        } else if node_i < 288_usize {
+            b_idx = active_cnt +% node_i;
+            b_w = node_w[node_i];
+            node_i = node_i +% 1_usize;
+        }
+
+        let p_idx = active_cnt +% k;
+        if a_idx < 576_usize { parent[a_idx] = p_idx.trunc.[u16](); }
+        if b_idx < 576_usize { parent[b_idx] = p_idx.trunc.[u16](); }
+        node_w[k] = a_w +% b_w;
+        node_cnt = node_cnt +% 1_usize;
+        k = k +% 1_usize;
+    }
+
+    var depth: [576]u16 = [0_u16; 576];
+    let root_idx = (active_cnt +% merges) -% 1_usize;
+    if root_idx < 576_usize {
+        depth[root_idx] = 0_u16;
+    }
+    var rev = if root_idx < 576_usize { root_idx } else { 575_usize };
+    while rev > 0_usize {
+        rev = rev - 1_usize;
+        let p = parent[rev].widen.[usize]();
+        if p < 576_usize {
+            depth[rev] = depth[p] +% 1_u16;
+        }
+    }
+
+    var bl_count: [16]u16 = [0_u16; 16];
+    i = 0_usize;
+    while i < active_cnt && i < 288_usize {
+        var d = depth[i].widen.[usize]();
+        if d == 0_usize { d = 1_usize; }
+        if d > mb_usize { d = mb_usize; }
+        bl_count[d] = bl_count[d] +% 1_u16;
+        i = i +% 1_usize;
+    }
+
+    // Balance Kraft sum to exact 2^max_bits
+    let target_k: u32 = 1_u32 <<% max_bits;
+    var kraft: u32 = 0_u32;
+    var d_i: usize = 1_usize;
+    while d_i <= mb_usize && d_i < 16_usize {
+        let shift = max_bits -% d_i.trunc.[u32]();
+        kraft = kraft +% (bl_count[d_i].widen.[u32]() <<% shift);
+        d_i = d_i +% 1_usize;
+    }
+
+    while kraft > target_k {
+        var found = false;
+        var dd = mb_usize;
+        while dd > 1_usize {
+            dd = dd - 1_usize;
+            if dd < 15_usize && bl_count[dd] > 0_u16 {
+                bl_count[dd] = bl_count[dd] -% 1_u16;
+                bl_count[dd + 1_usize] = bl_count[dd + 1_usize] +% 1_u16;
+                let red = 1_u32 <<% (max_bits -% (dd + 1_usize).trunc.[u32]());
+                if kraft >= red {
+                    kraft = kraft - red;
+                } else {
+                    kraft = 0_u32;
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+
+    while kraft < target_k {
+        let need = target_k - kraft;
+        var found = false;
+        var dd: usize = 2_usize;
+        while dd <= mb_usize && dd < 16_usize {
+            let add = 1_u32 <<% (max_bits -% dd.trunc.[u32]());
+            if bl_count[dd] > 0_u16 && add <= need {
+                bl_count[dd] = bl_count[dd] -% 1_u16;
+                bl_count[dd - 1_usize] = bl_count[dd - 1_usize] +% 1_u16;
+                kraft = kraft +% add;
+                found = true;
+                break;
+            }
+            dd = dd +% 1_usize;
+        }
+        if !found {
+            break;
+        }
+    }
+
+    // Assign shortest lengths to highest-frequency symbols (tail of active_syms)
+    var ai = active_cnt;
+    d_i = 1_usize;
+    while d_i <= mb_usize && d_i < 16_usize {
+        var cnt = bl_count[d_i].widen.[usize]();
+        while cnt > 0_usize && ai > 0_usize {
+            ai = ai - 1_usize;
+            if ai < 288_usize {
+                let sym = active_syms[ai].widen.[usize]();
+                if sym < out_lens.len {
+                    out_lens[sym] = d_i.trunc.[u8]();
+                }
+            }
+            cnt = cnt - 1_usize;
+        }
+        d_i = d_i +% 1_usize;
+    }
+}
+
+fn build_fixed_encoder_tables(
+    lit_lens: *mut [u8],
+    lit_codes: *mut [u16],
+    dist_lens: *mut [u8],
+    dist_codes: *mut [u16],
+) @noalloc {
+    if lit_lens.len < 288_usize || lit_codes.len < 288_usize
+        || dist_lens.len < 32_usize || dist_codes.len < 32_usize
+    {
+        return;
+    }
+    var i: usize = 0_usize;
+    while i < 144_usize { lit_lens[i] = 8_u8; i = i +% 1_usize; }
+    while i < 256_usize { lit_lens[i] = 9_u8; i = i +% 1_usize; }
+    while i < 280_usize { lit_lens[i] = 7_u8; i = i +% 1_usize; }
+    while i < 288_usize { lit_lens[i] = 8_u8; i = i +% 1_usize; }
+    build_canonical_codes(lit_lens, 288_usize, lit_codes);
+
+    i = 0_usize;
+    while i < 32_usize {
+        dist_lens[i] = 5_u8;
+        dist_codes[i] = bit_reverse(i.trunc.[u32](), 5_u32).trunc.[u16]();
+        i = i +% 1_usize;
+    }
+}
+
+fn rle_encode_lengths(
+    combined: *[u8],
+    total: usize,
+    out_syms: *mut [u8],
+    out_extra: *mut [u8],
+    out_cl_freq: *mut [u32],
+) -> usize @noalloc {
+    if out_cl_freq.len < 19_usize {
+        return 0_usize;
+    }
+    var k: usize = 0_usize;
+    while k < 19_usize {
+        out_cl_freq[k] = 0_u32;
+        k = k +% 1_usize;
+    }
+
+    var rle_len: usize = 0_usize;
+    var i: usize = 0_usize;
+    while i < total && i < combined.len {
+        let v = combined[i];
+        var run: usize = 1_usize;
+        while i +% run < total && i +% run < combined.len && combined[i +% run] == v {
+            run = run +% 1_usize;
+        }
+        i = i +% run;
+
+        if v == 0_u8 {
+            while run >= 11_usize {
+                let c = if run > 138_usize { 138_usize } else { run };
+                if rle_len < out_syms.len && rle_len < out_extra.len {
+                    out_syms[rle_len] = 18_u8;
+                    out_extra[rle_len] = (c - 11_usize).trunc.[u8]();
+                    out_cl_freq[18_usize] = out_cl_freq[18_usize] +% 1_u32;
+                    rle_len = rle_len +% 1_usize;
+                }
+                run = run - c;
+            }
+            if run >= 3_usize {
+                if rle_len < out_syms.len && rle_len < out_extra.len {
+                    out_syms[rle_len] = 17_u8;
+                    out_extra[rle_len] = (run - 3_usize).trunc.[u8]();
+                    out_cl_freq[17_usize] = out_cl_freq[17_usize] +% 1_u32;
+                    rle_len = rle_len +% 1_usize;
+                }
+                run = 0_usize;
+            }
+            while run > 0_usize {
+                if rle_len < out_syms.len && rle_len < out_extra.len {
+                    out_syms[rle_len] = 0_u8;
+                    out_extra[rle_len] = 0_u8;
+                    out_cl_freq[0_usize] = out_cl_freq[0_usize] +% 1_u32;
+                    rle_len = rle_len +% 1_usize;
+                }
+                run = run - 1_usize;
+            }
+        } else {
+            if rle_len < out_syms.len && rle_len < out_extra.len {
+                out_syms[rle_len] = v;
+                out_extra[rle_len] = 0_u8;
+                let vi = v.widen.[usize]();
+                if vi < 19_usize {
+                    out_cl_freq[vi] = out_cl_freq[vi] +% 1_u32;
+                }
+                rle_len = rle_len +% 1_usize;
+            }
+            if run > 0_usize {
+                run = run - 1_usize;
+            }
+            while run >= 3_usize {
+                let c = if run > 6_usize { 6_usize } else { run };
+                if rle_len < out_syms.len && rle_len < out_extra.len {
+                    out_syms[rle_len] = 16_u8;
+                    out_extra[rle_len] = (c - 3_usize).trunc.[u8]();
+                    out_cl_freq[16_usize] = out_cl_freq[16_usize] +% 1_u32;
+                    rle_len = rle_len +% 1_usize;
+                }
+                run = run - c;
+            }
+            while run > 0_usize {
+                if rle_len < out_syms.len && rle_len < out_extra.len {
+                    out_syms[rle_len] = v;
+                    out_extra[rle_len] = 0_u8;
+                    let vi = v.widen.[usize]();
+                    if vi < 19_usize {
+                        out_cl_freq[vi] = out_cl_freq[vi] +% 1_u32;
+                    }
+                    rle_len = rle_len +% 1_usize;
+                }
+                run = run - 1_usize;
+            }
+        }
+    }
+    return rle_len;
+}
+
+fn emit_stored_blocks(
+    alloc: *mut AllocCap,
+    bw: *mut BitWriter,
+    src: *[u8],
+    is_final: bool,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    if src.len == 0_usize {
+        let bf: u32 = if is_final { 1_u32 } else { 0_u32 };
+        try bw.write_bits(alloc, out, bf, 3_u32);
+        try bw.flush_byte(alloc, out);
+        out.push(alloc, 0x00_u8) catch { return .OutOfMemory; };
+        out.push(alloc, 0x00_u8) catch { return .OutOfMemory; };
+        out.push(alloc, 0xFF_u8) catch { return .OutOfMemory; };
+        out.push(alloc, 0xFF_u8) catch { return .OutOfMemory; };
+        return;
+    }
+
+    var pos: usize = 0_usize;
+    while pos < src.len {
+        let rem = src.len - pos;
+        let chunk = if rem > 65535_usize { 65535_usize } else { rem };
+        let last_chunk = (pos +% chunk) >= src.len;
+        let bf: u32 = if is_final && last_chunk { 1_u32 } else { 0_u32 };
+        try bw.write_bits(alloc, out, bf, 3_u32);
+        try bw.flush_byte(alloc, out);
+
+        let len16 = chunk.trunc.[u16]();
+        let nlen16 = len16 ^ 0xFFFF_u16;
+        out.push(alloc, (len16 & 0xFF_u16).trunc.[u8]()) catch { return .OutOfMemory; };
+        out.push(alloc, ((len16 >> 8_u16) & 0xFF_u16).trunc.[u8]()) catch { return .OutOfMemory; };
+        out.push(alloc, (nlen16 & 0xFF_u16).trunc.[u8]()) catch { return .OutOfMemory; };
+        out.push(alloc, ((nlen16 >> 8_u16) & 0xFF_u16).trunc.[u8]()) catch { return .OutOfMemory; };
+
+        let slice = src.sub(pos, pos +% chunk) catch { return .CorruptData; };
+        out.push_slice(alloc, slice) catch { return .OutOfMemory; };
+        pos = pos +% chunk;
+    }
+    return;
+}
+
+fn emit_token_stream(
+    alloc: *mut AllocCap,
+    bw: *mut BitWriter,
+    tokens: *[u32],
+    lit_lens: *[u8],
+    lit_codes: *[u16],
+    dist_lens: *[u8],
+    dist_codes: *[u16],
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    if lit_lens.len < 288_usize || lit_codes.len < 288_usize
+        || dist_lens.len < 32_usize || dist_codes.len < 32_usize
+    {
+        return .CorruptData;
+    }
+    var i: usize = 0_usize;
+    while i < tokens.len {
+        let tok = tokens[i];
+        if (tok & 0x80000000_u32) == 0_u32 {
+            let sym = (tok & 0xFF_u32).widen.[usize]();
+            try bw.write_bits(alloc, out, lit_codes[sym].widen.[u32](), lit_lens[sym].widen.[u32]());
+        } else {
+            let mlen = ((tok >> 16_u32) & 0xFF_u32).widen.[usize]() +% 3_usize;
+            let dist = (tok & 0x7FFF_u32).widen.[usize]() +% 1_usize;
+
+            let lslot = len_to_slot(mlen);
+            if lslot < 29_usize {
+                let lsym = 257_usize + lslot;
+                try bw.write_bits(alloc, out, lit_codes[lsym].widen.[u32](), lit_lens[lsym].widen.[u32]());
+                let lex = LEN_EXTRA[lslot].widen.[u32]();
+                if lex > 0_u32 {
+                    let lbase = LEN_BASE[lslot].widen.[usize]();
+                    let lval = if mlen >= lbase { (mlen - lbase).trunc.[u32]() } else { 0_u32 };
+                    try bw.write_bits(alloc, out, lval, lex);
+                }
+            }
+
+            let dslot = dist_to_slot(dist);
+            if dslot < 30_usize {
+                try bw.write_bits(alloc, out, dist_codes[dslot].widen.[u32](), dist_lens[dslot].widen.[u32]());
+                let dex = DIST_EXTRA[dslot].widen.[u32]();
+                if dex > 0_u32 {
+                    let dbase = DIST_BASE[dslot].widen.[usize]();
+                    let dval = if dist >= dbase { (dist - dbase).trunc.[u32]() } else { 0_u32 };
+                    try bw.write_bits(alloc, out, dval, dex);
+                }
+            }
+        }
+        i = i +% 1_usize;
+    }
+    try bw.write_bits(alloc, out, lit_codes[256_usize].widen.[u32](), lit_lens[256_usize].widen.[u32]());
+    return;
+}
+
+fn flush_lz_block(
+    alloc: *mut AllocCap,
+    bw: *mut BitWriter,
+    raw_block: *[u8],
+    tokens: *[u32],
+    lit_freq: *mut [u32],
+    dist_freq: *[u32],
+    fixed_lit_lens: *[u8],
+    fixed_lit_codes: *[u16],
+    fixed_dist_lens: *[u8],
+    fixed_dist_codes: *[u16],
+    is_final: bool,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    if lit_freq.len < 288_usize || dist_freq.len < 32_usize
+        || fixed_lit_lens.len < 288_usize || fixed_lit_codes.len < 288_usize
+        || fixed_dist_lens.len < 32_usize || fixed_dist_codes.len < 32_usize
+    {
+        return .CorruptData;
+    }
+
+    lit_freq[256_usize] = 1_u32;
+
+    var dyn_lit_lens: [288]u8 = [0_u8; 288];
+    var dyn_lit_codes: [288]u16 = [0_u16; 288];
+    var dyn_dist_lens: [32]u8 = [0_u8; 32];
+    var dyn_dist_codes: [32]u16 = [0_u16; 32];
+
+    build_huff_lengths(lit_freq, 286_usize, 15_u32, &mut dyn_lit_lens);
+    build_huff_lengths(dist_freq, 30_usize, 15_u32, &mut dyn_dist_lens);
+    build_canonical_codes(&dyn_lit_lens, 286_usize, &mut dyn_lit_codes);
+    build_canonical_codes(&dyn_dist_lens, 30_usize, &mut dyn_dist_codes);
+
+    var hlit: usize = 286_usize;
+    while hlit > 257_usize && dyn_lit_lens[hlit - 1_usize] == 0_u8 {
+        hlit = hlit - 1_usize;
+    }
+    var hdist: usize = 30_usize;
+    while hdist > 1_usize && dyn_dist_lens[hdist - 1_usize] == 0_u8 {
+        hdist = hdist - 1_usize;
+    }
+
+    var combined: [320]u8 = [0_u8; 320];
+    var ci: usize = 0_usize;
+    while ci < hlit && ci < 288_usize {
+        combined[ci] = dyn_lit_lens[ci];
+        ci = ci +% 1_usize;
+    }
+    var di: usize = 0_usize;
+    while di < hdist && di < 32_usize {
+        combined[hlit + di] = dyn_dist_lens[di];
+        di = di +% 1_usize;
+    }
+
+    var rle_syms: [320]u8 = [0_u8; 320];
+    var rle_extra: [320]u8 = [0_u8; 320];
+    var cl_freq: [19]u32 = [0_u32; 19];
+    let rle_len_raw = rle_encode_lengths(&combined, hlit +% hdist, &mut rle_syms, &mut rle_extra, &mut cl_freq);
+    let rle_len = if rle_len_raw > 320_usize { 320_usize } else { rle_len_raw };
+
+    var cl_lens: [19]u8 = [0_u8; 19];
+    var cl_codes: [19]u16 = [0_u16; 19];
+    build_huff_lengths(&cl_freq, 19_usize, 7_u32, &mut cl_lens);
+    build_canonical_codes(&cl_lens, 19_usize, &mut cl_codes);
+
+    var hclen: usize = 19_usize;
+    while hclen > 4_usize {
+        let co = CL_ORDER[hclen - 1_usize];
+        if co < 19_usize && cl_lens[co] == 0_u8 {
+            hclen = hclen - 1_usize;
+        } else {
+            break;
+        }
+    }
+
+    var fixed_bits: u64 = 3_u64;
+    var dyn_bits: u64 = 3_u64 +% 14_u64 +% (hclen.widen.[u64]() *% 3_u64);
+
+    var k: usize = 0_usize;
+    while k < rle_len {
+        let s = rle_syms[k].widen.[usize]();
+        if s < 19_usize {
+            let ex: u64 = if s == 16_usize { 2_u64 } else if s == 17_usize { 3_u64 } else if s == 18_usize { 7_u64 } else { 0_u64 };
+            dyn_bits = dyn_bits +% cl_lens[s].widen.[u64]() +% ex;
+        }
+        k = k +% 1_usize;
+    }
+
+    var s: usize = 0_usize;
+    while s < 286_usize {
+        let f = lit_freq[s].widen.[u64]();
+        if f > 0_u64 {
+            let ex: u64 = if s >= 257_usize { LEN_EXTRA[s - 257_usize].widen.[u64]() } else { 0_u64 };
+            fixed_bits = fixed_bits +% f *% (fixed_lit_lens[s].widen.[u64]() +% ex);
+            dyn_bits = dyn_bits +% f *% (dyn_lit_lens[s].widen.[u64]() +% ex);
+        }
+        s = s +% 1_usize;
+    }
+    var d: usize = 0_usize;
+    while d < 30_usize {
+        let f = dist_freq[d].widen.[u64]();
+        if f > 0_u64 {
+            let ex = DIST_EXTRA[d].widen.[u64]();
+            fixed_bits = fixed_bits +% f *% (5_u64 +% ex);
+            dyn_bits = dyn_bits +% f *% (dyn_dist_lens[d].widen.[u64]() +% ex);
+        }
+        d = d +% 1_usize;
+    }
+
+    let pad_bits = (8_u32 - ((bw.bit_cnt +% 3_u32) & 7_u32)) & 7_u32;
+    let stored_chunks = if raw_block.len == 0_usize {
+        1_u64
+    } else {
+        (raw_block.len.widen.[u64]() +% 65534_u64) / 65535_u64
+    };
+    let stored_bits = 3_u64 +% pad_bits.widen.[u64]() +% (stored_chunks *% 40_u64) +% (raw_block.len.widen.[u64]() *% 8_u64);
+
+    let bfinal: u32 = if is_final { 1_u32 } else { 0_u32 };
+
+    if stored_bits <= fixed_bits && stored_bits <= dyn_bits {
+        try emit_stored_blocks(alloc, bw, raw_block, is_final, out);
+        return;
+    }
+
+    if fixed_bits <= dyn_bits {
+        try bw.write_bits(alloc, out, bfinal | (1_u32 <<% 1_u32), 3_u32);
+        try emit_token_stream(alloc, bw, tokens, fixed_lit_lens, fixed_lit_codes, fixed_dist_lens, fixed_dist_codes, out);
+        return;
+    }
+
+    // Dynamic Huffman block (BTYPE = 2)
+    try bw.write_bits(alloc, out, bfinal | (2_u32 <<% 1_u32), 3_u32);
+    let hlit_w = if hlit >= 257_usize { (hlit - 257_usize).trunc.[u32]() } else { 0_u32 };
+    let hdist_w = if hdist >= 1_usize { (hdist - 1_usize).trunc.[u32]() } else { 0_u32 };
+    let hclen_w = if hclen >= 4_usize { (hclen - 4_usize).trunc.[u32]() } else { 0_u32 };
+    try bw.write_bits(alloc, out, hlit_w, 5_u32);
+    try bw.write_bits(alloc, out, hdist_w, 5_u32);
+    try bw.write_bits(alloc, out, hclen_w, 4_u32);
+
+    k = 0_usize;
+    while k < hclen && k < 19_usize {
+        let idx = CL_ORDER[k];
+        if idx < 19_usize {
+            try bw.write_bits(alloc, out, cl_lens[idx].widen.[u32](), 3_u32);
+        }
+        k = k +% 1_usize;
+    }
+    k = 0_usize;
+    while k < rle_len {
+        let sym = rle_syms[k].widen.[usize]();
+        if sym < 19_usize {
+            try bw.write_bits(alloc, out, cl_codes[sym].widen.[u32](), cl_lens[sym].widen.[u32]());
+            if sym == 16_usize {
+                try bw.write_bits(alloc, out, rle_extra[k].widen.[u32](), 2_u32);
+            } else if sym == 17_usize {
+                try bw.write_bits(alloc, out, rle_extra[k].widen.[u32](), 3_u32);
+            } else if sym == 18_usize {
+                try bw.write_bits(alloc, out, rle_extra[k].widen.[u32](), 7_u32);
+            }
+        }
+        k = k +% 1_usize;
+    }
+    try emit_token_stream(alloc, bw, tokens, &dyn_lit_lens, &dyn_lit_codes, &dyn_dist_lens, &dyn_dist_codes, out);
+    return;
+}
+
+struct MatchRes {
+    len: usize;
+    dist: usize;
+}
+
+fn find_best_match(
+    src: *[u8],
+    pos: usize,
+    head_slice: *[u32],
+    prev_slice: *[u32],
+    max_chain: usize,
+    nice_len: usize,
+) -> MatchRes @noalloc {
+    if head_slice.len < HASH_SIZE || prev_slice.len < WIN_SIZE
+        || src.len < MIN_MATCH || pos > src.len - MIN_MATCH
+    {
+        return MatchRes.{ len: 0_usize, dist: 0_usize };
+    }
+    let h = hash3(src, pos) & HASH_MASK;
+    let max_len_rem = src.len - pos;
+    let max_len = if max_len_rem > MAX_MATCH { MAX_MATCH } else { max_len_rem };
+    let stop_len = if nice_len < max_len { nice_len } else { max_len };
+
+    var best_len: usize = MIN_MATCH - 1_usize;
+    var best_dist: usize = 0_usize;
+    var cur_p1 = head_slice[h];
+    var steps: usize = 0_usize;
+
+    let b0 = src[pos];
+    let b1 = src[pos + 1_usize];
+    let b2 = src[pos + 2_usize];
+
+    while cur_p1 > 0_u32 && steps < max_chain {
+        let cand = (cur_p1 - 1_u32).widen.[usize]();
+        if cand >= pos {
+            break;
+        }
+        let dist = pos - cand;
+        if dist > WIN_SIZE {
+            break;
+        }
+
+        if best_len < max_len
+            && cand + best_len < src.len && pos + best_len < src.len
+            && cand + 2_usize < src.len
+            && src[cand + best_len] == src[pos + best_len]
+            && src[cand] == b0 && src[cand + 1_usize] == b1 && src[cand + 2_usize] == b2
+        {
+            var ml: usize = 3_usize;
+            while ml < max_len && cand + ml < src.len && pos + ml < src.len
+                && src[cand + ml] == src[pos + ml]
+            {
+                ml = ml +% 1_usize;
+            }
+            if ml > best_len {
+                best_len = ml;
+                best_dist = dist;
+                if best_len >= stop_len {
+                    break;
+                }
+            }
+        }
+
+        let next_p1 = prev_slice[cand & WIN_MASK];
+        if next_p1 >= cur_p1 {
+            break;
+        }
+        cur_p1 = next_p1;
+        steps = steps +% 1_usize;
+    }
+
+    if best_len < MIN_MATCH {
+        return MatchRes.{ len: 0_usize, dist: 0_usize };
+    }
+    return MatchRes.{ len: best_len, dist: best_dist };
+}
+
+@inline
+fn insert_hash(src: *[u8], pos: usize, head: *mut [u32], prev: *mut [u32]) @noalloc {
+    if head.len < HASH_SIZE || prev.len < WIN_SIZE || src.len < 3_usize || pos > src.len - 3_usize {
+        return;
+    }
+    let h = hash3(src, pos) & HASH_MASK;
+    let old = head[h];
+    prev[pos & WIN_MASK] = old;
+    head[h] = (pos +% 1_usize).trunc.[u32]();
+}
+
+/// Compresses `src` using RFC 1951 raw Deflate at `level` (0=store, 1=fast, 6=balanced, 9=max),
+/// appending output bytes to `out`.
+pub fn deflate_compress(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    level: u8,
+    out: *mut col.DynBuf[u8],
+) -> !sec.ArchiveError {
+    var bw = BitWriter.init();
+    if level == 0_u8 || src.len < MIN_MATCH {
+        try emit_stored_blocks(alloc, &mut bw, src, true, out);
+        try bw.flush_byte(alloc, out);
+        return;
+    }
+
+    let max_chain: usize = if level <= 3_u8 {
+        8_usize
+    } else if level <= 6_u8 {
+        48_usize
+    } else {
+        256_usize
+    };
+    let nice_len: usize = if level <= 3_u8 {
+        32_usize
+    } else if level <= 6_u8 {
+        128_usize
+    } else {
+        258_usize
+    };
+    let use_lazy = level >= 4_u8;
+    let max_insert_skip: usize = if level <= 3_u8 { 16_usize } else { MAX_MATCH };
+
+    var head_buf = col.DynBuf.[u32].init(alloc, HASH_SIZE) catch { return .OutOfMemory; };
+    defer head_buf.destroy(alloc);
+    var prev_buf = col.DynBuf.[u32].init(alloc, WIN_SIZE) catch { return .OutOfMemory; };
+    defer prev_buf.destroy(alloc);
+    var tokens = col.DynBuf.[u32].init(alloc, 4096_usize) catch { return .OutOfMemory; };
+    defer tokens.destroy(alloc);
+
+    var zi: usize = 0_usize;
+    while zi < HASH_SIZE {
+        head_buf.push(alloc, 0_u32) catch { return .OutOfMemory; };
+        zi = zi +% 1_usize;
+    }
+    zi = 0_usize;
+    while zi < WIN_SIZE {
+        prev_buf.push(alloc, 0_u32) catch { return .OutOfMemory; };
+        zi = zi +% 1_usize;
+    }
+
+    var fixed_lit_lens: [288]u8 = [0_u8; 288];
+    var fixed_lit_codes: [288]u16 = [0_u16; 288];
+    var fixed_dist_lens: [32]u8 = [0_u8; 32];
+    var fixed_dist_codes: [32]u16 = [0_u16; 32];
+    build_fixed_encoder_tables(&mut fixed_lit_lens, &mut fixed_lit_codes, &mut fixed_dist_lens, &mut fixed_dist_codes);
+
+    var lit_freq: [288]u32 = [0_u32; 288];
+    var dist_freq: [32]u32 = [0_u32; 32];
+    var block_start: usize = 0_usize;
+    var pos: usize = 0_usize;
+
+    while pos < src.len {
+        var m = find_best_match(src, pos, head_buf.as_slice(), prev_buf.as_slice(), max_chain, nice_len);
+        insert_hash(src, pos, head_buf.as_mut_slice(), prev_buf.as_mut_slice());
+
+        if use_lazy && m.len >= MIN_MATCH && m.len < nice_len && pos +% 1_usize < src.len {
+            let m2 = find_best_match(src, pos +% 1_usize, head_buf.as_slice(), prev_buf.as_slice(), max_chain >> 1_usize, nice_len);
+            if m2.len >= m.len +% 2_usize {
+                let lit = src[pos];
+                tokens.push(alloc, lit.widen.[u32]()) catch { return .OutOfMemory; };
+                lit_freq[lit.widen.[usize]()] = lit_freq[lit.widen.[usize]()] +% 1_u32;
+                pos = pos +% 1_usize;
+                insert_hash(src, pos, head_buf.as_mut_slice(), prev_buf.as_mut_slice());
+                m = m2;
+            }
+        }
+
+        if m.len >= MIN_MATCH && m.dist >= 1_usize {
+            let tok = 0x80000000_u32
+                | (((m.len - 3_usize).trunc.[u32]()) <<% 16_u32)
+                | ((m.dist - 1_usize).trunc.[u32]());
+            tokens.push(alloc, tok) catch { return .OutOfMemory; };
+            let lslot = len_to_slot(m.len);
+            if lslot < 29_usize {
+                let lsym = 257_usize + lslot;
+                lit_freq[lsym] = lit_freq[lsym] +% 1_u32;
+            }
+            let dslot = dist_to_slot(m.dist);
+            if dslot < 30_usize {
+                dist_freq[dslot] = dist_freq[dslot] +% 1_u32;
+            }
+
+            if m.len <= max_insert_skip {
+                var adv: usize = 1_usize;
+                while adv < m.len {
+                    insert_hash(src, pos +% adv, head_buf.as_mut_slice(), prev_buf.as_mut_slice());
+                    adv = adv +% 1_usize;
+                }
+            }
+            pos = pos +% m.len;
+        } else {
+            let lit = src[pos];
+            tokens.push(alloc, lit.widen.[u32]()) catch { return .OutOfMemory; };
+            lit_freq[lit.widen.[usize]()] = lit_freq[lit.widen.[usize]()] +% 1_u32;
+            pos = pos +% 1_usize;
+        }
+
+        if tokens.len() >= BLOCK_MAX_TOKENS || pos >= src.len {
+            let is_final = pos >= src.len;
+            let raw_blk = src.sub(block_start, pos) catch { return .CorruptData; };
+            try flush_lz_block(
+                alloc,
+                &mut bw,
+                raw_blk,
+                tokens.as_slice(),
+                &mut lit_freq,
+                &dist_freq,
+                &fixed_lit_lens,
+                &fixed_lit_codes,
+                &fixed_dist_lens,
+                &fixed_dist_codes,
+                is_final,
+                out,
+            );
+            tokens.clear();
+            var fi: usize = 0_usize;
+            while fi < 288_usize { lit_freq[fi] = 0_u32; fi = fi +% 1_usize; }
+            fi = 0_usize;
+            while fi < 32_usize { dist_freq[fi] = 0_u32; fi = fi +% 1_usize; }
+            block_start = pos;
+        }
+    }
+
+    try bw.flush_byte(alloc, out);
+    return;
+}
+
+/// Compresses `src` into a newly allocated `DynBuf[u8]` using raw RFC 1951 Deflate.
+pub fn deflate_compress_buf(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    level: u8,
+) -> col.DynBuf[u8] ! sec.ArchiveError {
+    var init_cap = if src.len < 64_usize { 64_usize } else { src.len };
+    if init_cap > 65536_usize {
+        init_cap = 65536_usize;
+    }
+    var out = col.DynBuf.[u8].init(alloc, init_cap) catch { return .OutOfMemory; };
+    errdefer out.destroy(alloc);
+    try deflate_compress(alloc, src, level, &mut out);
+    return out;
+}

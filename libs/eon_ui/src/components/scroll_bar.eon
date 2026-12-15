@@ -1,0 +1,322 @@
+module eon_ui.components.scroll_bar;
+
+import core.math_vec;
+import eon_ui.animation;
+import eon_ui.div;
+import eon_ui.theme;
+
+// ============================================================================
+// Proportional ScrollBar Metrics, Drag Solver & Auto-Fade Spring
+// (`libs/eon_ui/src/components/scroll_bar.eon`)
+// 100% safe, `core/`-only, zero heap allocations (works identically on nostd).
+// ============================================================================
+
+pub const DEFAULT_MIN_THUMB_PX: f32 = 24.0_f32;
+pub const COMPACT_THICKNESS_PX: f32 = 6.0_f32;
+pub const COMPACT_ACTIVE_THICKNESS_PX: f32 = 8.0_f32;
+pub const STANDARD_THICKNESS_PX: f32 = 10.0_f32;
+pub const STANDARD_ACTIVE_THICKNESS_PX: f32 = 12.0_f32;
+pub const DEFAULT_AUTO_HIDE_DELAY_SEC: f32 = 1.0_f32;
+
+@inline
+fn is_finite_f32(x: f32) -> bool @noalloc {
+    return (x.bitcast.[u32]() & 0x7F800000_u32) != 0x7F800000_u32;
+}
+
+@inline
+fn safe_f32(x: f32, fallback: f32) -> f32 @noalloc {
+    return if is_finite_f32(x) { x } else { fallback };
+}
+
+pub enum ScrollBarDensity : u8 {
+    Compact = 0,
+    Standard = 1,
+}
+
+pub enum ScrollBarHit : u8 {
+    None = 0,
+    TrackBefore = 1,
+    Thumb = 2,
+    TrackAfter = 3,
+}
+
+pub struct ScrollBarMetrics {
+    pub visible: bool;
+    pub thumb_y: f32;
+    pub thumb_h: f32;
+    pub track_h: f32;
+    pub max_scroll: f32;
+    pub travel: f32;
+    pub thickness: f32;
+}
+
+impl ScrollBarMetrics {
+    @inline
+    pub fn hidden(track_h: f32, thickness: f32) -> ScrollBarMetrics {
+        let th = safe_f32(track_h, 0.0_f32);
+        let tk = safe_f32(thickness, 0.0_f32);
+        return ScrollBarMetrics.{
+            visible: false,
+            thumb_y: 0.0_f32,
+            thumb_h: 0.0_f32,
+            track_h: math_vec.max_f32(th, 0.0_f32),
+            max_scroll: 0.0_f32,
+            travel: 0.0_f32,
+            thickness: tk,
+        };
+    }
+}
+
+/// Resolve resting vs hovered/dragging scrollbar thickness for `Compact` vs `Standard` density.
+@inline
+pub fn thickness_for(density: ScrollBarDensity, active: bool) -> f32 @noalloc {
+    match density {
+        .Compact => {
+            return if active { COMPACT_ACTIVE_THICKNESS_PX } else { COMPACT_THICKNESS_PX };
+        }
+        .Standard => {
+            return if active { STANDARD_ACTIVE_THICKNESS_PX } else { STANDARD_THICKNESS_PX };
+        }
+    }
+}
+
+/// Compute proportional vertical scrollbar thumb geometry guaranteeing `thumb_h >= min_thumb`
+/// (clamped to `track_h`) and exact `[0, track_h - thumb_h]` travel.
+pub fn compute_metrics(
+    content_h: f32,
+    viewport_h: f32,
+    scroll_y: f32,
+    track_h: f32,
+    min_thumb: f32,
+    density: ScrollBarDensity,
+    active: bool,
+) -> ScrollBarMetrics {
+    let thick = thickness_for(density, active);
+    let ch = safe_f32(content_h, 0.0_f32);
+    let vh = safe_f32(viewport_h, 0.0_f32);
+    let sy = safe_f32(scroll_y, 0.0_f32);
+    let th = safe_f32(track_h, 0.0_f32);
+    let mt = safe_f32(min_thumb, DEFAULT_MIN_THUMB_PX);
+    if ch <= vh + 0.5_f32 || ch <= 0.01_f32 || vh <= 0.01_f32 || th <= 1.0_f32 {
+        return ScrollBarMetrics.hidden(th, thick);
+    }
+    let max_scroll = safe_f32(ch - vh, 0.0_f32);
+    if max_scroll <= 0.0_f32 {
+        return ScrollBarMetrics.hidden(th, thick);
+    }
+    let eff_min = math_vec.clamp_f32(mt, 4.0_f32, th);
+    let raw_thumb = safe_f32(th * (vh / ch), eff_min);
+    let thumb_h = math_vec.clamp_f32(raw_thumb, eff_min, th);
+    let travel = safe_f32(math_vec.max_f32(th - thumb_h, 0.0_f32), 0.0_f32);
+    let frac = if max_scroll > 0.001_f32 {
+        math_vec.clamp_f32(safe_f32(sy / max_scroll, 0.0_f32), 0.0_f32, 1.0_f32)
+    } else {
+        0.0_f32
+    };
+    let thumb_y = safe_f32(travel * frac, 0.0_f32);
+    return ScrollBarMetrics.{
+        visible: true,
+        thumb_y: thumb_y,
+        thumb_h: thumb_h,
+        track_h: th,
+        max_scroll: max_scroll,
+        travel: travel,
+        thickness: thick,
+    };
+}
+
+/// Hit-test a track-local Y coordinate against track-before, thumb, or track-after.
+pub fn hit_test_track(m: *ScrollBarMetrics, local_y: f32) -> ScrollBarHit @noalloc {
+    if !m.visible
+        || !is_finite_f32(local_y)
+        || !is_finite_f32(m.track_h)
+        || !is_finite_f32(m.thumb_y)
+        || !is_finite_f32(m.thumb_h)
+    {
+        return .None;
+    }
+    if local_y < 0.0_f32 || local_y > m.track_h {
+        return .None;
+    }
+    if local_y < m.thumb_y {
+        return .TrackBefore;
+    }
+    if local_y <= m.thumb_y + m.thumb_h {
+        return .Thumb;
+    }
+    return .TrackAfter;
+}
+
+/// Convert a pointer drag delta (`pointer_y - drag_start_pointer_y`) into a clamped `scroll_y`.
+pub fn drag_offset_to_scroll(
+    m: *ScrollBarMetrics,
+    drag_start_scroll_y: f32,
+    pointer_delta_y: f32,
+) -> f32 {
+    let travel = safe_f32(m.travel, 0.0_f32);
+    let max_scroll = safe_f32(m.max_scroll, 0.0_f32);
+    if !m.visible || travel <= 0.001_f32 || max_scroll <= 0.0_f32 {
+        return 0.0_f32;
+    }
+    let start_y = safe_f32(drag_start_scroll_y, 0.0_f32);
+    let delta_y = safe_f32(pointer_delta_y, 0.0_f32);
+    let frac = math_vec.clamp_f32(safe_f32(delta_y / travel, 0.0_f32), -2.0_f32, 2.0_f32);
+    let delta_scroll = safe_f32(frac * max_scroll, 0.0_f32);
+    return math_vec.clamp_f32(safe_f32(start_y + delta_scroll, 0.0_f32), 0.0_f32, max_scroll);
+}
+
+/// Convert a direct track-local thumb top coordinate into a clamped `scroll_y`.
+pub fn thumb_pos_to_scroll(m: *ScrollBarMetrics, thumb_top_y: f32) -> f32 {
+    let travel = safe_f32(m.travel, 0.0_f32);
+    let max_scroll = safe_f32(m.max_scroll, 0.0_f32);
+    if !m.visible || travel <= 0.001_f32 || max_scroll <= 0.0_f32 {
+        return 0.0_f32;
+    }
+    let top_y = safe_f32(thumb_top_y, 0.0_f32);
+    let frac = math_vec.clamp_f32(safe_f32(top_y / travel, 0.0_f32), 0.0_f32, 1.0_f32);
+    return safe_f32(frac * max_scroll, 0.0_f32);
+}
+
+/// Solve a track click outside the thumb into a page-up or page-down `scroll_y` (`0.9 * viewport_h`).
+pub fn track_click_scroll(
+    m: *ScrollBarMetrics,
+    current_scroll_y: f32,
+    viewport_h: f32,
+    local_y: f32,
+) -> f32 {
+    let max_scroll = safe_f32(m.max_scroll, 0.0_f32);
+    if !m.visible || max_scroll <= 0.0_f32 {
+        return 0.0_f32;
+    }
+    let cur_y = safe_f32(current_scroll_y, 0.0_f32);
+    let vh = safe_f32(viewport_h, 0.0_f32);
+    let ly = safe_f32(local_y, -1.0_f32);
+    let page = math_vec.max_f32(safe_f32(vh * 0.9_f32, 1.0_f32), 1.0_f32);
+    let hit = hit_test_track(m, ly);
+    match hit {
+        .TrackBefore => {
+            return math_vec.clamp_f32(safe_f32(cur_y - page, 0.0_f32), 0.0_f32, max_scroll);
+        }
+        .TrackAfter => {
+            return math_vec.clamp_f32(safe_f32(cur_y + page, max_scroll), 0.0_f32, max_scroll);
+        }
+        _ => {
+            return math_vec.clamp_f32(cur_y, 0.0_f32, max_scroll);
+        }
+    }
+}
+
+/// Interactive scrollbar controller with drag state and spring-driven auto-fade opacity.
+pub struct ScrollBarState {
+    pub density: ScrollBarDensity;
+    pub hovered: bool;
+    pub dragging: bool;
+    pub drag_start_pointer_y: f32;
+    pub drag_start_scroll_y: f32;
+    pub idle_timer_sec: f32;
+    pub auto_hide_delay_sec: f32;
+    pub opacity_spring: animation.Spring;
+}
+
+impl ScrollBarState {
+    pub fn new(density: ScrollBarDensity) -> ScrollBarState {
+        return ScrollBarState.{
+            density: density,
+            hovered: false,
+            dragging: false,
+            drag_start_pointer_y: 0.0_f32,
+            drag_start_scroll_y: 0.0_f32,
+            idle_timer_sec: 0.0_f32,
+            auto_hide_delay_sec: DEFAULT_AUTO_HIDE_DELAY_SEC,
+            opacity_spring: animation.Spring.new(0.0_f32, 260.0_f32, 32.0_f32),
+        };
+    }
+
+    pub fn notify_scroll(self: *mut Self) {
+        self.idle_timer_sec = 0.0_f32;
+        self.opacity_spring.set_target(1.0_f32);
+    }
+
+    pub fn set_hovered(self: *mut Self, hovered: bool) {
+        self.hovered = hovered;
+        if hovered {
+            self.idle_timer_sec = 0.0_f32;
+            self.opacity_spring.set_target(1.0_f32);
+        }
+    }
+
+    pub fn begin_drag(self: *mut Self, pointer_y: f32, current_scroll_y: f32) {
+        self.dragging = true;
+        self.drag_start_pointer_y = safe_f32(pointer_y, 0.0_f32);
+        self.drag_start_scroll_y = safe_f32(current_scroll_y, 0.0_f32);
+        self.idle_timer_sec = 0.0_f32;
+        self.opacity_spring.set_target(1.0_f32);
+    }
+
+    pub fn update_drag(self: *Self, m: *ScrollBarMetrics, pointer_y: f32) -> f32 {
+        let py = safe_f32(pointer_y, self.drag_start_pointer_y);
+        return drag_offset_to_scroll(m, self.drag_start_scroll_y, py - self.drag_start_pointer_y);
+    }
+
+    pub fn end_drag(self: *mut Self) @noalloc {
+        self.dragging = false;
+        self.idle_timer_sec = 0.0_f32;
+    }
+
+    /// Advance auto-fade timer and spring; returns clamped thumb opacity `[0.0, 1.0]`.
+    pub fn step_fade(self: *mut Self, dt_sec: f32) -> f32 {
+        let dt = math_vec.max_f32(safe_f32(dt_sec, 0.0_f32), 0.0_f32);
+        let delay = math_vec.max_f32(safe_f32(self.auto_hide_delay_sec, DEFAULT_AUTO_HIDE_DELAY_SEC), 0.0_f32);
+        let prev_idle = safe_f32(self.idle_timer_sec, 0.0_f32);
+        if self.hovered || self.dragging {
+            self.idle_timer_sec = 0.0_f32;
+            self.opacity_spring.set_target(1.0_f32);
+        } else {
+            self.idle_timer_sec = math_vec.min_f32(safe_f32(prev_idle + dt, delay + 1.0_f32), delay + 1.0_f32);
+            if self.idle_timer_sec >= delay {
+                self.opacity_spring.set_target(0.0_f32);
+            }
+        }
+        let v = safe_f32(self.opacity_spring.step(dt), 0.0_f32);
+        return math_vec.clamp_f32(v, 0.0_f32, 1.0_f32);
+    }
+
+    pub fn opacity(self: *Self) -> f32 {
+        return math_vec.clamp_f32(safe_f32(self.opacity_spring.value, 0.0_f32), 0.0_f32, 1.0_f32);
+    }
+
+    pub fn is_active(self: *Self) -> bool @noalloc {
+        return self.hovered || self.dragging;
+    }
+
+    pub fn is_animating(self: *Self) -> bool {
+        if !self.opacity_spring.is_settled() {
+            return true;
+        }
+        return self.opacity_spring.value > 0.001_f32 && !self.hovered && !self.dragging;
+    }
+}
+
+/// Neutral matte overlay thumb `Div` positioned on the right edge of its scroll viewport.
+pub fn thumb_div(th: *theme.Theme, m: *ScrollBarMetrics, opacity: f32, active: bool) -> div.Div {
+    let eff_op = math_vec.clamp_f32(safe_f32(opacity, 0.0_f32), 0.0_f32, 1.0_f32);
+    if !m.visible
+        || !is_finite_f32(m.thumb_y)
+        || !is_finite_f32(m.thumb_h)
+        || !is_finite_f32(m.thickness)
+        || m.thumb_h <= 0.1_f32
+        || eff_op <= 0.005_f32
+    {
+        return div.div().hidden();
+    }
+    let alpha = (if active { 0.72_f32 } else { 0.45_f32 }) * eff_op;
+    let radius = m.thickness * 0.5_f32;
+    return div.div()
+        .absolute()
+        .top(m.thumb_y)
+        .right(2.0_f32)
+        .w(m.thickness)
+        .h(m.thumb_h)
+        .rounded(radius)
+        .bg(th.text_muted.with_alpha(alpha));
+}
