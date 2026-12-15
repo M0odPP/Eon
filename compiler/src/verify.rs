@@ -1435,14 +1435,19 @@ fn verify_function(
 
     // Phase 1: Forward abstract interpretation with widening on loop headers.
     let mut edge_states: BTreeMap<(BlockId, BlockId), DbmState> = BTreeMap::new();
-    for _pass in 0..MAX_FIXPOINT_ITERS {
+    for pass in 0..MAX_FIXPOINT_ITERS {
         let mut changed = false;
         for &bb in &f.rpo {
             let bi = bb.0 as usize;
+            let mut in_changed = pass == 0;
             if bi != 0 {
                 let mut joined = DbmState::bottom();
                 for &p in &f.preds[bi] {
-                    if let Some(es) = edge_states.get(&(p, bb)) {
+                    if loop_headers.is_empty() {
+                        if let Some(es) = edge_states.remove(&(p, bb)) {
+                            joined = DbmState::join(&joined, &es);
+                        }
+                    } else if let Some(es) = edge_states.get(&(p, bb)) {
                         joined = DbmState::join(&joined, es);
                     }
                 }
@@ -1464,9 +1469,12 @@ fn verify_function(
                 if joined != in_states[bi] {
                     in_states[bi] = joined;
                     changed = true;
+                    in_changed = true;
+                } else {
+                    in_changed = false;
                 }
             }
-            if in_states[bi].is_bottom {
+            if !in_changed || in_states[bi].is_bottom {
                 continue;
             }
             let mut st = in_states[bi].clone();
@@ -1478,41 +1486,44 @@ fn verify_function(
             }
             compute_out_edges(bb, &f.blocks[bi], &st, f, env, &mut edge_states);
         }
-        if !changed {
+        if !changed || loop_headers.is_empty() {
             break;
         }
     }
 
     // Phase 2: Narrowing passes (tighten loop headers without widening).
-    for _ in 0..NARROW_ITERS {
-        for &bb in &f.rpo {
-            let bi = bb.0 as usize;
-            if bi != 0 {
-                let mut joined = DbmState::bottom();
-                for &p in &f.preds[bi] {
-                    if let Some(es) = edge_states.get(&(p, bb)) {
-                        joined = DbmState::join(&joined, es);
+    if !loop_headers.is_empty() {
+        for _ in 0..NARROW_ITERS {
+            for &bb in &f.rpo {
+                let bi = bb.0 as usize;
+                if bi != 0 {
+                    let mut joined = DbmState::bottom();
+                    for &p in &f.preds[bi] {
+                        if let Some(es) = edge_states.get(&(p, bb)) {
+                            joined = DbmState::join(&joined, es);
+                        }
+                    }
+                    if loop_headers.contains(&bb) {
+                        in_states[bi] = DbmState::narrow(&in_states[bi], &joined);
+                    } else {
+                        in_states[bi] = joined;
                     }
                 }
-                if loop_headers.contains(&bb) {
-                    in_states[bi] = DbmState::narrow(&in_states[bi], &joined);
-                } else {
-                    in_states[bi] = joined;
+                if in_states[bi].is_bottom {
+                    continue;
                 }
-            }
-            if in_states[bi].is_bottom {
-                continue;
-            }
-            let mut st = in_states[bi].clone();
-            for inst in &f.blocks[bi].insts {
-                transfer_inst(&mut st, inst, f, contracts, env, interner);
-                if st.is_bottom {
-                    break;
+                let mut st = in_states[bi].clone();
+                for inst in &f.blocks[bi].insts {
+                    transfer_inst(&mut st, inst, f, contracts, env, interner);
+                    if st.is_bottom {
+                        break;
+                    }
                 }
+                compute_out_edges(bb, &f.blocks[bi], &st, f, env, &mut edge_states);
             }
-            compute_out_edges(bb, &f.blocks[bi], &st, f, env, &mut edge_states);
         }
     }
+    drop(edge_states);
 
     // Phase 3: Single post-convergence verification pass (emits diagnostics once + records proven facts).
     let mut value_ranges: BTreeMap<EirValue, (i128, i128)> = BTreeMap::new();
@@ -1528,7 +1539,7 @@ fn verify_function(
             }
             continue;
         }
-        let mut st = in_states[bi].clone();
+        let mut st = std::mem::replace(&mut in_states[bi], DbmState::bottom());
         for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
             verify_inst(
                 bb,
@@ -2120,6 +2131,28 @@ fn transfer_inst(
                 crate::cfg::CastKind::MutToConst => {
                     if has_len_ty(*to_ty, env) {
                         st.add_eq(VarKey::LenVal(*dst), VarKey::LenVal(*operand));
+                    }
+                }
+                crate::cfg::CastKind::Bitcast => {
+                    if let Some((tl, th)) = ty_bounds(*to_ty, env) {
+                        if env.is_integer(*from_ty)
+                            && env.is_integer(*to_ty)
+                            && int_bitwidth(env.get(*from_ty)) == int_bitwidth(env.get(*to_ty))
+                        {
+                            let siv = st.get_interval(VarKey::Val(*operand));
+                            if siv.lo.is_some_and(|l| l >= 0) && siv.hi.is_some_and(|h| h <= th) {
+                                st.assign_offset(
+                                    VarKey::Val(*dst),
+                                    VarKey::Val(*operand),
+                                    0,
+                                    Some((tl, th)),
+                                );
+                            } else {
+                                st.set_interval(VarKey::Val(*dst), Interval::from_range(tl, th));
+                            }
+                        } else {
+                            st.set_interval(VarKey::Val(*dst), Interval::from_range(tl, th));
+                        }
                     }
                 }
                 _ => {

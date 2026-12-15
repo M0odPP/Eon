@@ -337,9 +337,11 @@ fn fz_rec(n: u64, acc: u64) -> u64 {
     let cl_bias: u64 = {bias}_u64;
     var cl_sum: u64 = 0_u64;
     let c1 = fz_apply2(fz_inc, {seed_x}_u64);
-    let c2 = fz_apply2(|v: u64| {{ cl_sum = cl_sum +% v; v +% cl_bias }}, {seed_x}_u64);
+    let c1b = fz_apply2(|v: u64| {{ v +% 5_u64 }}, {seed_x}_u64);
+    let cl_cap = |v: u64| {{ cl_sum = cl_sum +% v; v +% cl_bias }};
+    let c2 = cl_cap(cl_cap({seed_x}_u64));
     let r_out = fz_rec({k}_u64, 1_u64);
-    rt.pu(c1 +% c2 +% cl_sum +% r_out); rt.nl();""")
+    rt.pu(c1 +% c1b +% c2 +% cl_sum +% r_out); rt.nl();""")
 
     def snippet_packed_bitfield_f16_vec(self, out_decls: list[str], main_lines: list[str]) -> None:
         tag = self.r.randint(0, 255)

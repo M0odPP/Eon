@@ -1269,6 +1269,11 @@ pub fn encode_inline_asm(buf: &mut X64Buf, template: &str) -> Result<(), String>
             "stc" => buf.stc(),
             "cpuid" => buf.cpuid(),
             "rdtsc" => buf.rdtsc(),
+            "rdtscp" => {
+                buf.emit_u8(0x0F);
+                buf.emit_u8(0x01);
+                buf.emit_u8(0xF9);
+            }
             "rdmsr" => {
                 buf.emit_u8(0x0F);
                 buf.emit_u8(0x32);
@@ -1318,6 +1323,47 @@ pub fn encode_inline_asm(buf: &mut X64Buf, template: &str) -> Result<(), String>
                 let src_s = sp.next().unwrap_or("").trim();
                 if let (Some(dst), Some(src)) = (parse_reg64(dst_s), parse_reg64(src_s)) {
                     buf.xor_rr(dst, src);
+                }
+            }
+            "or" => {
+                let mut sp = ops.split(',');
+                let dst_s = sp.next().unwrap_or("").trim();
+                let src_s = sp.next().unwrap_or("").trim();
+                if let (Some(dst), Some(src)) = (parse_reg64(dst_s), parse_reg64(src_s)) {
+                    buf.or_rr(dst, src);
+                }
+            }
+            "shl" | "shr" => {
+                let mut sp = ops.split(',');
+                let dst_s = sp.next().unwrap_or("").trim();
+                let imm_s = sp.next().unwrap_or("").trim();
+                if let (Some(dst), Some(imm)) = (parse_reg64(dst_s), parse_asm_imm(imm_s)) {
+                    if mnem == "shl" {
+                        buf.shl_imm(dst, imm as u8);
+                    } else {
+                        buf.shr_imm(dst, imm as u8);
+                    }
+                }
+            }
+            "jmp" => {
+                if let Some(r) = parse_reg64(ops) {
+                    buf.jmp_reg(r);
+                }
+            }
+            "call" => {
+                if let Some(r) = parse_reg64(ops) {
+                    buf.call_reg(r);
+                }
+            }
+            "prefetcht0" => {
+                let inner = ops.trim().trim_start_matches('[').trim_end_matches(']').trim();
+                if let Some(r) = parse_reg64(inner) {
+                    if r.hi() {
+                        buf.emit_u8(0x41);
+                    }
+                    buf.emit_u8(0x0F);
+                    buf.emit_u8(0x18);
+                    buf.emit_mem(1, r, 0);
                 }
             }
             _ => {
@@ -1432,6 +1478,7 @@ pub const EON_RT_BSS_SYMBOLS: &[(&str, usize, usize)] = &[
     ("__eon_san_altstack", 16384, 16),
     ("__eon_sched_state", 4096, 64),
     ("__eon_cpu_affinity_mask", 128, 8),
+    ("__eon_dso_slots", 512, 64),
 ];
 
 /// Returns the `.bss` layout descriptors needed by the runtime helper blobs.
@@ -1501,6 +1548,23 @@ pub fn emit_rt_helper_by_name(name: &str) -> Option<RtBlobResult> {
         "eon_iouring_create" => emit_rt_iouring_create(),
         "eon_iouring_destroy" => emit_rt_iouring_destroy(),
         "eon_run_fibers_iouring" => emit_rt_run_fibers_iouring(),
+        "eon_rt_dso_slots" => {
+            let mut b = X64Buf::new();
+            b.lea_rip_sym(Reg::Rax, "__eon_dso_slots", 0);
+            b.ret();
+            b.finish()
+        }
+        "eon_rt_live_code_hash" | "eon_rt_expected_code_hash" => {
+            let mut b = X64Buf::new();
+            b.xor_rr(Reg::Rax, Reg::Rax);
+            b.ret();
+            b.finish()
+        }
+        "eon_rt_mt_enter" | "eon_rt_mt_leave" | "eon_rt_tcb_flush_on_exit" => {
+            let mut b = X64Buf::new();
+            b.ret();
+            b.finish()
+        }
         _ => return None,
     })
 }
@@ -5362,6 +5426,12 @@ mod tests {
             "eon_iouring_create",
             "eon_iouring_destroy",
             "eon_run_fibers_iouring",
+            "eon_rt_dso_slots",
+            "eon_rt_live_code_hash",
+            "eon_rt_expected_code_hash",
+            "eon_rt_mt_enter",
+            "eon_rt_mt_leave",
+            "eon_rt_tcb_flush_on_exit",
         ];
         for name in names {
             let (code, relocs) = emit_rt_helper_by_name(name)

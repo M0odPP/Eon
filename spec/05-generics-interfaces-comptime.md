@@ -147,6 +147,13 @@ const CRC32_TABLE: [256]u32 = comptime {
 
 An Eon project has no `Makefile`, `CMakeLists.txt`, `Cargo.toml` scripts, or `build.rs`. A package's build description is a standard **`build.eon`** file at the repository root, compiled and executed by the `eon build` compiler itself inside an isolated sandbox with a `BuildCap` object (granting access solely to the project tree and the `out/` output directory).
 
+### 4.1. Project discovery and execution
+
+* A pathless `eon build` or `eon run` uses `./build.eon` first. Otherwise, exactly one direct child of `./apps/` must contain a `build.eon`. Zero or multiple matches produce a diagnostic. An explicit package directory or manifest takes precedence over discovery.
+* `build` processes the whole plan by default. `run` selects the unique executable in the plan, ignoring library targets. Either command can select an executable with `--bin NAME`. A missing or ambiguous executable is an error.
+* Both commands resolve dependencies, output paths, the lockfile and HAL permissions relative to the same package root. The dev profile is the default. `--release` selects release optimizations. A failed build never starts an existing artifact.
+* Native `run` launches the selected host executable with the caller's working directory, environment and the exact arguments following `--`. The command returns its exit status. Explicit source inputs retain the standalone compiler and interpreter modes.
+
 ---
 
 ## 5. Specification Tests

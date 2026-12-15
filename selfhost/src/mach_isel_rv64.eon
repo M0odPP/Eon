@@ -195,8 +195,7 @@ fn f32_bits_to_f16_bits(bits: u32) -> u16 {
     if exp > 15_i32 { return sign | 0x7C00_u16; }
     if exp < -14_i32 {
         if exp < -24_i32 { return sign; }
-        let sh = (14_i32 -% exp +% 13_i32).bitcast.[u32]();
-        if sh >= 32_u32 { return sign; }
+        let sh = (-14_i32 -% exp +% 13_i32).bitcast.[u32]() & 31_u32;
         return sign | ((frac | 0x00800000_u32) >> sh).trunc.[u16]();
     }
     let he = ((exp +% 15_i32).bitcast.[u32]() & 0x1F_u32) <<% 10_u32;
@@ -1700,12 +1699,42 @@ fn cg_emit_const(alloc: *mut AllocCap, cg: *mut RvCg, eir_prog: *eir.EirProgram,
         }
         .FnRef => {
             let def_id = c.aux_u32;
-            let tsym = try mach_isel_a64.intern_sym_u64(alloc, interner, "eon_fnref_thunk_", def_id.widen.[u64]());
-            try cg.fn_ref_thunks.push(alloc, mach_x64.FnRefThunkReq.{ thunk_sym: tsym, target_def: def_id });
             let off = cg_val_off(cg, dst);
-            cg.buf.lea_sym(alloc, rv64_asm.A0, tsym, 0_i64);
-            st(alloc, cg, rv64_asm.FP, off, rv64_asm.A0, 8_u8);
-            if lay.size >= 16_usize { st(alloc, cg, rv64_asm.FP, off +% 8_i32, rv64_asm.ZERO, 8_u8); }
+            let is_cl = env.get(ty).flag0;
+            if !is_cl && eir_prog.find_fn_by_key(cfg_ir.fn_key_top_def(def_id)) != null {
+                let target_sym = try mach_isel_a64.a64_fn_sym_name_id(alloc, cfg_ir.fn_key_top_def(def_id), eir_prog, interner);
+                cg.buf.lea_sym(alloc, rv64_asm.A0, target_sym, 0_i64);
+                st(alloc, cg, rv64_asm.FP, off, rv64_asm.A0, 8_u8);
+            } else if !is_cl {
+                if let fsig = env.get_fn(def_id) {
+                    if mach_isel_a64.a64_is_builtin_rt_helper(interner.get(fsig.name)) {
+                        cg_note_helper(alloc, cg, fsig.name);
+                    }
+                }
+                let bare_sym = try mach_isel_a64.intern_sym_u64(alloc, interner, "eon_fnref_bare_", def_id.widen.[u64]());
+                try cg.fn_ref_thunks.push(
+                    alloc,
+                    mach_x64.FnRefThunkReq.{ thunk_sym: bare_sym, target_def: def_id, is_closure: false },
+                );
+                cg.buf.lea_sym(alloc, rv64_asm.A0, bare_sym, 0_i64);
+                st(alloc, cg, rv64_asm.FP, off, rv64_asm.A0, 8_u8);
+            } else {
+                if eir_prog.find_fn_by_key(cfg_ir.fn_key_top_def(def_id)) == null {
+                    if let fsig = env.get_fn(def_id) {
+                        if mach_isel_a64.a64_is_builtin_rt_helper(interner.get(fsig.name)) {
+                            cg_note_helper(alloc, cg, fsig.name);
+                        }
+                    }
+                }
+                let tsym = try mach_isel_a64.intern_sym_u64(alloc, interner, "eon_fnref_thunk_", def_id.widen.[u64]());
+                try cg.fn_ref_thunks.push(
+                    alloc,
+                    mach_x64.FnRefThunkReq.{ thunk_sym: tsym, target_def: def_id, is_closure: true },
+                );
+                cg.buf.lea_sym(alloc, rv64_asm.A0, tsym, 0_i64);
+                st(alloc, cg, rv64_asm.FP, off, rv64_asm.A0, 8_u8);
+                if lay.size >= 16_usize { st(alloc, cg, rv64_asm.FP, off +% 8_i32, rv64_asm.ZERO, 8_u8); }
+            }
         }
         .ConstDef => {
             if lay.size == 0_usize { return; }
@@ -2399,8 +2428,10 @@ fn cg_emit_unwrap_and_extract(alloc: *mut AllocCap, cg: *mut RvCg, eir_prog: *ei
             let doff = cg_val_off(cg, inst.dst);
             cg.buf.lea_sym(alloc, rv64_asm.A0, csym, 0_i64);
             st(alloc, cg, rv64_asm.FP, doff, rv64_asm.A0, 8_u8);
-            if inst.v0 != eir.EIR_NONE { cg_load_scalar_raw(alloc, cg, eir_prog, env, inst.v0, rv64_asm.A0); st(alloc, cg, rv64_asm.FP, doff +% 8_i32, rv64_asm.A0, 8_u8); }
-            else { st(alloc, cg, rv64_asm.FP, doff +% 8_i32, rv64_asm.ZERO, 8_u8); }
+            if env.get(inst.ty0).flag0 {
+                if inst.v0 != eir.EIR_NONE { cg_load_scalar_raw(alloc, cg, eir_prog, env, inst.v0, rv64_asm.A0); st(alloc, cg, rv64_asm.FP, doff +% 8_i32, rv64_asm.A0, 8_u8); }
+                else { st(alloc, cg, rv64_asm.FP, doff +% 8_i32, rv64_asm.ZERO, 8_u8); }
+            }
         }
         .InlineAsm => {
             if let ad = eir_prog.get_asm(inst.aux0) {
@@ -2439,7 +2470,9 @@ fn cg_emit_call(alloc: *mut AllocCap, cg: *mut RvCg, eir_prog: *eir.EirProgram, 
     var env_gp: usize = 99_usize;
     var dyn_gp: usize = 99_usize;
     var start_a: usize = 0_usize;
-    if callee.kind == .FnPtr { env_gp = gp_i; gp_i = gp_i +% 1_usize; }
+    if callee.kind == .FnPtr {
+        if env.get(eir_prog.fn_val_ty(cg.fn_id, callee.a)).flag0 { env_gp = gp_i; gp_i = gp_i +% 1_usize; }
+    }
     else if callee.kind == .DynCall { dyn_gp = gp_i; gp_i = gp_i +% 1_usize; start_a = 1_usize; }
 
     var plan = try col.DynBuf.[RvCallArgSlot].init(alloc, if args.len > 4_usize { args.len } else { 4_usize });
@@ -2517,7 +2550,7 @@ fn cg_emit_call(alloc: *mut AllocCap, cg: *mut RvCg, eir_prog: *eir.EirProgram, 
     }
     if callee.kind == .FnPtr {
         let foff = cg_val_off(cg, callee.a);
-        if env_gp < 8_usize { ld(alloc, cg, rv64_asm.A0 +% env_gp.trunc.[u8](), rv64_asm.FP, foff +% 8_i32, 8_u8); }
+        if env.get(eir_prog.fn_val_ty(cg.fn_id, callee.a)).flag0 && env_gp < 8_usize { ld(alloc, cg, rv64_asm.A0 +% env_gp.trunc.[u8](), rv64_asm.FP, foff +% 8_i32, 8_u8); }
         ld(alloc, cg, rv64_asm.T1, rv64_asm.FP, foff, 8_u8);
     } else if callee.kind == .DynCall && args.len > 0_usize {
         let doff = cg_val_off(cg, args[0_usize]);
@@ -4317,7 +4350,7 @@ fn init_rv_cg(alloc: *mut AllocCap, eir_prog: *eir.EirProgram, fn_id: u32, fn_sy
     errdefer err_msg.destroy(alloc);
     return RvCg.{
         fn_id: fn_id, fn_sym_id: fn_sym_id, ret_ty: f.sig.ret, ret_class: rc,
-        is_naked: f.sig.effects.is_naked, is_export_c: f.sig.effects.is_export_c,
+        is_naked: f.sig.effects.is_naked, is_export_c: f.sig.effects.is_export_c || f.sig.effects.is_init || f.sig.effects.is_fini,
         sanitize: opts.sanitize, emit_debug_line: opts.emit_debug_line,
         failed: false, oom: false, err_msg: err_msg, frame: frame, buf: buf, blk_labels: blk_labels,
         rodata_items: rodata_items, rodata_bytes: rodata_bytes, rodata_relocs: rodata_relocs,

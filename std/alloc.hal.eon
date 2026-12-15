@@ -2,27 +2,39 @@ module std.alloc @hal;
 
 import core.mem;
 
-/// Derive a child allocator capability capped at `bytes` of live heap budget.
+extern "C" fn eon_rt_dso_alloc_cap() -> u64;
+
+/// Mints an unlimited root `AllocCap` for use inside a `--shared` library or C-ABI entry point.
+pub fn shared_root_cap() -> AllocCap @noalloc {
+    raw {
+        let p = rawptr.[AllocCap].from_usize(eon_rt_dso_alloc_cap().trunc.[usize]());
+        return p.*;
+    }
+}
+
+/// Returns a child allocator capability limited to `bytes` of live heap.
 pub fn sub_budget(alloc: *mut AllocCap, bytes: usize) -> AllocCap {
     return alloc.sub_budget(bytes);
 }
 
-/// Return the count of currently live allocations tracked by `alloc`.
+/// Returns the number of live allocations tracked by `alloc`.
 pub fn live_allocs(alloc: *AllocCap) -> usize {
     return alloc.live_allocs();
 }
 
-/// Return the currently live allocated byte count tracked by `alloc`.
+/// Returns the number of live allocated bytes tracked by `alloc`.
 pub fn used_bytes(alloc: *AllocCap) -> usize {
     return alloc.used_bytes();
 }
 
-/// Return the peak live allocated byte count observed by `alloc`.
+/// Returns the peak number of live allocated bytes observed by `alloc`.
 pub fn peak_bytes(alloc: *AllocCap) -> usize {
     return alloc.peak_bytes();
 }
 
-/// Perform `iters` small `Buf[u64]` allocate/push/destroy cycles, returning elapsed nanoseconds.
+/// Runs `iters` cycles that allocate a four-element `Buf[u64]`, push one value and destroy it.
+/// Returns the elapsed nanoseconds, or `0` if the clock went backwards. Fails with `OutOfMemory`
+/// if an allocation fails.
 pub fn bench_small_allocs(alloc: *mut AllocCap, clock: *ClockCap, iters: usize) -> u64 ! OutOfMemory {
     let start = clock.now_ns();
     for i in 0_usize..iters {
@@ -36,4 +48,180 @@ pub fn bench_small_allocs(alloc: *mut AllocCap, clock: *ClockCap, iters: usize) 
         return end - start;
     }
     return 0_u64;
+}
+
+// Prefaulted huge-page anonymous mappings
+
+const PROT_READ_WRITE: u64 = 3_u64;
+const MAP_PRIVATE_ANON_POPULATE: u64 = 0x8022_u64; // MAP_PRIVATE(0x02) | MAP_ANONYMOUS(0x20) | MAP_POPULATE(0x8000)
+const MAP_PRIVATE_ANON: u64 = 0x22_u64;
+const MADV_HUGEPAGE: u64 = 14_u64;
+
+@inline
+fn sys_nr_mmap() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 222_u64;
+    } else {
+        return 9_u64;
+    }
+}
+
+@inline
+fn sys_nr_munmap() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 215_u64;
+    } else {
+        return 11_u64;
+    }
+}
+
+@inline
+fn sys_nr_madvise() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 233_u64;
+    } else {
+        return 28_u64;
+    }
+}
+
+@naked
+fn alloc_syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn alloc_syscall3(_nr: u64, _a1: u64, _a2: u64, _a3: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn alloc_syscall6(_nr: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64, _a6: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; mov x4, x5; mov x5, x6; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; mv a3, a4; mv a4, a5; mv a5, a6; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; mov r11, r10; mov r10, r8; mov r8, r9; mov r9, r11; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+/// Maps `bytes` (rounded up to a multiple of 4 KiB) of zeroed anonymous memory with every page
+/// faulted in, and requests huge pages with `madvise(MADV_HUGEPAGE)`. A failing `madvise` is
+/// ignored. Returns the base address, or `0` if `bytes` is `0`, the mapping fails, or the target is
+/// not Linux. Release the region with `munmap_raw`.
+pub fn mmap_huge_prefaulted(bytes: usize) -> u64 @noalloc {
+    if bytes == 0_usize {
+        return 0_u64;
+    }
+    let aligned = ((bytes +% 4095_usize) & (~4095_usize)).widen.[u64]();
+    if aligned == 0_u64 {
+        return 0_u64;
+    }
+    comptime if @target_os() == .Linux {
+        // For 2 MiB or more, map without `MAP_POPULATE` and call `madvise(MADV_HUGEPAGE)` first, so
+        // the hint applies before the pages are faulted in. Smaller ranges use `MAP_POPULATE`.
+        var rc: i64 = 0_i64;
+        if aligned >= 2097152_u64 {
+            rc = alloc_syscall6(sys_nr_mmap(), 0_u64, aligned, PROT_READ_WRITE, MAP_PRIVATE_ANON, 0xFFFFFFFFFFFFFFFF_u64, 0_u64);
+            let addr = rc.bitcast.[u64]();
+            if addr >= 0xFFFFFFFFFFFFF000_u64 || addr == 0_u64 {
+                return 0_u64;
+            }
+            _ = alloc_syscall3(sys_nr_madvise(), addr, aligned, MADV_HUGEPAGE);
+            // Write one byte per 4 KiB page to fault in every page before returning.
+            raw {
+                var off: u64 = 0_u64;
+                while off < aligned {
+                    let p = rawptr_mut.[u8].from_usize((addr +% off).trunc.[usize]());
+                    p.* = 0_u8;
+                    off = off +% 4096_u64;
+                }
+            }
+            return addr;
+        }
+        rc = alloc_syscall6(sys_nr_mmap(), 0_u64, aligned, PROT_READ_WRITE, MAP_PRIVATE_ANON_POPULATE, 0xFFFFFFFFFFFFFFFF_u64, 0_u64);
+        let addr = rc.bitcast.[u64]();
+        if addr >= 0xFFFFFFFFFFFFF000_u64 || addr == 0_u64 {
+            return 0_u64;
+        }
+        _ = alloc_syscall3(sys_nr_madvise(), addr, aligned, MADV_HUGEPAGE);
+        return addr;
+    } else {
+        return 0_u64;
+    }
+}
+
+@naked
+fn alloc_prefetch_t0(_addr: u64) @noalloc {
+    comptime if @target_arch() == .X86_64 {
+        raw { asm("prefetcht0 [rdi]; ret", options(noreturn)); }
+    } else {
+        raw { asm("ret", options(noreturn)); }
+    }
+}
+
+/// Hints the CPU to prefetch the cache line containing `addr` into L1d (`prefetcht0`) on x86_64.
+/// Does nothing on other architectures.
+@inline
+pub fn prefetch_t0(addr: u64) @noalloc {
+    comptime if @target_arch() == .X86_64 {
+        alloc_prefetch_t0(addr);
+    } else {
+        _ = addr;
+    }
+}
+
+/// Unmaps a region returned by `mmap_huge_prefaulted(bytes)`, with the same `bytes`. Returns `true`
+/// on success, and `false` if `addr` or `bytes` is `0`, `munmap` fails, or the target is not Linux.
+pub fn munmap_raw(addr: u64, bytes: usize) -> bool @noalloc {
+    if addr == 0_u64 || bytes == 0_usize {
+        return false;
+    }
+    let aligned = ((bytes +% 4095_usize) & (~4095_usize)).widen.[u64]();
+    comptime if @target_os() == .Linux {
+        let rc = alloc_syscall2(sys_nr_munmap(), addr, aligned);
+        return rc == 0_i64;
+    } else {
+        return false;
+    }
+}
+
+/// Linear handle for a mapping from `mmap_huge_prefaulted`. `len` is the mapped size in bytes,
+/// rounded up to 4 KiB. `destroy` unmaps the region and does not allocate.
+pub linear struct HugeMapping {
+    pub addr: u64;
+    pub len: usize;
+}
+
+impl HugeMapping {
+    pub fn alloc_prefaulted(bytes: usize) -> HugeMapping ! OutOfMemory {
+        let a = mmap_huge_prefaulted(bytes);
+        if a == 0_u64 {
+            return .OutOfMemory;
+        }
+        let aligned = (bytes +% 4095_usize) & (~4095_usize);
+        return HugeMapping.{ addr: a, len: aligned };
+    }
+
+    pub fn destroy(self: HugeMapping) @noalloc {
+        let HugeMapping.{ addr, len } = self;
+        if addr != 0_u64 && len > 0_usize {
+            _ = munmap_raw(addr, len);
+        }
+    }
 }

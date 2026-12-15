@@ -900,7 +900,18 @@ impl TypeEnv {
                         BuiltinErrorKind::StaleId => vname == "StaleId",
                         BuiltinErrorKind::IoError => matches!(
                             vname,
-                            "NotFound" | "PermissionDenied" | "PathEscape" | "AlreadyExists" | "InvalidInput" | "Other"
+                            "NotFound"
+                                | "PermissionDenied"
+                                | "PathEscape"
+                                | "AlreadyExists"
+                                | "InvalidInput"
+                                | "WouldBlock"
+                                | "TimedOut"
+                                | "ConnectionRefused"
+                                | "ConnectionReset"
+                                | "BrokenPipe"
+                                | "UnexpectedEof"
+                                | "Other"
                         ),
                     };
                     if ok {

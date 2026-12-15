@@ -16,10 +16,10 @@ import eonc.eir;
 // Section 1: Public Types (`FnVerifyInfo`, `VerifyReport`) & Constants
 // ===========================================================================
 
-const MAX_DBM_VERTS: usize = 64_usize;
+const MAX_DBM_VERTS: usize = 128_usize;
 const WIDEN_AFTER_ITERS: usize = 3_usize;
 const MAX_FIXPOINT_ITERS: usize = 32_usize;
-const NARROW_ITERS: usize = 2_usize;
+const NARROW_ITERS: usize = 3_usize;
 const COMPACT_MAT_THRESHOLD: usize = 32768_usize;
 
 pub struct FnVerifyInfo {
@@ -6983,18 +6983,29 @@ fn transfer_binary_bitwise(
     if op == .BitAnd {
         var has_hi = false;
         var hi_cand = types.int_val_zero();
+        var known_zeros = u128_zero();
         if ri.has_lo && !types.int_val_is_neg(ri.lo) && ri.has_hi {
             has_hi = true;
             hi_cand = ri.hi;
+            let rkb_i = kb_from_nonneg_interval(ri, bw);
+            let rkb = st.get_known_bits(rk) orelse copy rkb_i;
+            known_zeros = u128_or(known_zeros, u128_or(rkb.zeros, rkb_i.zeros));
         }
         if li.has_lo && !types.int_val_is_neg(li.lo) && li.has_hi {
             if !has_hi || iv_lt(li.hi, hi_cand) {
                 has_hi = true;
                 hi_cand = li.hi;
             }
+            let lkb_i = kb_from_nonneg_interval(li, bw);
+            let lkb = st.get_known_bits(lk) orelse copy lkb_i;
+            known_zeros = u128_or(known_zeros, u128_or(lkb.zeros, lkb_i.zeros));
         }
         if has_hi {
-            try dbm_set_interval(st, alloc, dk, interval_range(types.int_val_zero(), hi_cand));
+            let res_iv = interval_range(types.int_val_zero(), hi_cand);
+            let kb_i = kb_from_nonneg_interval(&res_iv, bw);
+            let res_kb = KnownBits.{ zeros: u128_or(known_zeros, kb_i.zeros), ones: u128_zero() };
+            try kb_map_insert(&mut st.aux.known_bits, alloc, dk, res_kb);
+            try dbm_set_interval(st, alloc, dk, res_iv);
             return;
         }
     }
@@ -7036,21 +7047,24 @@ fn transfer_binary_shift(
                         try dbm_set_interval(st, alloc, dk, interval_range(lo, hi));
                         return;
                     }
-                    if op == .Shl && !types.int_val_is_neg(li.lo) {
+                    if (op == .Shl || op == .ShlWrap) && !types.int_val_is_neg(li.lo) {
                         if let lo = iv_checked_shl(li.lo, rl32) {
                             if let hi = iv_checked_shl(li.hi, rh32) {
-                                if rl32 == rh32 {
-                                    let lkb = st.get_known_bits(lk)
-                                        orelse kb_from_nonneg_interval(li, bw);
-                                    try kb_map_insert(&mut st.aux.known_bits, alloc, dk, kb_shl(&lkb, rl32, bw));
+                                let no_wrap = op == .Shl || (tb.valid && (!tb.has_max || iv_le(hi, tb.max)));
+                                if no_wrap {
+                                    if rl32 == rh32 {
+                                        let lkb = st.get_known_bits(lk)
+                                            orelse kb_from_nonneg_interval(li, bw);
+                                        try kb_map_insert(&mut st.aux.known_bits, alloc, dk, kb_shl(&lkb, rl32, bw));
+                                    }
+                                    var res = interval_range(lo, hi);
+                                    if tb.valid {
+                                        let tb_iv = tb_ptr_to_interval(tb);
+                                        res = interval_intersect(&res, &tb_iv);
+                                    }
+                                    try dbm_set_interval(st, alloc, dk, res);
+                                    return;
                                 }
-                                var res = interval_range(lo, hi);
-                                if tb.valid {
-                                    let tb_iv = tb_ptr_to_interval(tb);
-                                    res = interval_intersect(&res, &tb_iv);
-                                }
-                                try dbm_set_interval(st, alloc, dk, res);
-                                return;
                             }
                         }
                     }
@@ -7203,6 +7217,9 @@ fn transfer_binary(
         .Shl => {
             try transfer_binary_shift(st, alloc, op, dk, lk, &li, &ri, int_bitwidth(env.get(op_ty)), &tb);
         }
+        .ShlWrap => {
+            try transfer_binary_shift(st, alloc, op, dk, lk, &li, &ri, int_bitwidth(env.get(op_ty)), &tb);
+        }
         _ => {
             if tb.valid {
                 try dbm_set_interval(st, alloc, dk, tb_to_interval(tb));
@@ -7336,6 +7353,28 @@ fn transfer_cast(
             if has_len_ty(from_ty, env) {
                 try init_len_for_key(st, alloc, vk_len_val(operand), from_ty, env);
                 try dbm_add_eq(st, alloc, vk_len_val(dst), vk_len_val(operand));
+            }
+        }
+        .Bitcast => {
+            let tb = ty_bounds(to_ty, env);
+            if env.is_integer(from_ty) && env.is_integer(to_ty)
+                && int_bitwidth(env.get(from_ty)) == int_bitwidth(env.get(to_ty))
+                && tb.valid
+            {
+                let siv = dbm_get_interval(st, vk_val(operand));
+                let opt_kb = st.get_known_bits(vk_val(operand));
+                let fits = siv.has_lo && !types.int_val_is_neg(siv.lo)
+                    && siv.has_hi && (!tb.has_max || iv_le(siv.hi, tb.max));
+                if fits {
+                    try dbm_assign_offset(st, alloc, vk_val(dst), vk_val(operand), types.int_val_zero(), tb);
+                    if let kb = opt_kb {
+                        try kb_map_insert(&mut st.aux.known_bits, alloc, vk_val(dst), kb);
+                    }
+                    return;
+                }
+            }
+            if tb.valid {
+                try dbm_set_interval(st, alloc, vk_val(dst), tb_to_interval(tb));
             }
         }
         _ => {

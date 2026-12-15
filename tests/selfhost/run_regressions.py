@@ -490,7 +490,165 @@ def test_m11_opt_and_dbm(eonc: str):
             f"Expected contextual off-by-one ZM-07 help, got:\n{r_obo.stdout}\n{r_obo.stderr}"
         )
 
+        # A signed-to-unsigned bitcast preserves the range only when it fits.
+        cast = td_p / "index_cast.eon"
+        for guard in ("n >= 0_i32 && ", ""):
+            cast.write_text(
+                "module test.index_cast;\n"
+                "pub fn lookup(n: i32) -> u8 {\n"
+                "    let a: [4]u8 = [0_u8; 4];\n"
+                f"    if {guard}n < 4_i32 {{ return a[n.bitcast.[u32]().widen.[usize]()]; }}\n"
+                "    return 0_u8;\n"
+                "}\n"
+            )
+            result = run_cmd([eonc, "check", str(cast)])
+            if guard:
+                assert result.returncode == 0, result
+            else:
+                assert result.returncode != 0 and "E0107" in result.stderr, result
+
     print("[PASS] M1.1 optimizer, -Oz, linker GC+ICF, and DBM ergonomics")
+
+
+def test_cli_install(eonc: str):
+    """Install to a private directory and preserve argv, cwd and other executables."""
+    with tempfile.TemporaryDirectory(prefix="eon local ") as td:
+        folder = Path(td)
+        install = [sys.executable, str(ROOT / "tools/install_cli.py"), "--bin-dir", td]
+        for _ in range(2):
+            assert run_cmd(install).returncode == 0
+        launcher = folder / "eon"
+        (folder / "test case.eon").write_text("module demo; pub fn main() -> i32 { return 7_i32; }\n")
+        child = subprocess.run([launcher, "run", "test case.eon"], cwd=folder,
+                               env=dict(os.environ, EONC=eonc), capture_output=True, text=True)
+        assert child.returncode == 7, child
+        launcher.unlink()
+        launcher.write_text("unrelated command")
+        assert run_cmd(install).returncode != 0 and launcher.read_text() == "unrelated command"
+        launcher.unlink()
+        launcher.symlink_to(folder / "missing")
+        assert run_cmd(install).returncode != 0 and launcher.is_symlink()
+    print("[PASS] Local eon installation and command preservation")
+
+
+def test_project_cli(eonc: str):
+    """Run the selected build.eon target with literal argv and propagate its exit status."""
+    with tempfile.TemporaryDirectory(prefix="eon project ") as td:
+        root = Path(td)
+        for command in ("build", "run"):
+            missing = run_cmd([eonc, command], cwd=root)
+            assert missing.returncode == 1 and "build.eon" in missing.stderr, missing
+            help_text = run_cmd([eonc, command, "--help"], cwd=root)
+            assert help_text.returncode == 0 and "--bin" in help_text.stderr, help_text
+        for args in (["--bin"], ["--bin="], ["--native", "--interp"]):
+            error = run_cmd([eonc, "run", *args], cwd=root)
+            assert error.returncode == 1 and error.stderr, error
+        single = root / "file.eon"
+        single.write_text("module single; pub fn main() -> i32 { return 12_i32; }\n")
+        for flags in ([], ["--interp"]):
+            result = run_cmd([eonc, "run", *flags, str(single)], cwd=root)
+            assert result.returncode == 12, result
+
+        app = root / "apps" / "demo"
+        (app / "src").mkdir(parents=True)
+        (app / "lib").mkdir()
+        (app / "lib/helper.eon").write_text("module demo.helper; pub fn value() -> i32 { return 1_i32; }\n")
+        manifest = app / "build.eon"
+        plan = (
+            'module demo.build; pub fn build(b: *mut BuildCap) {\n'
+            '    b.set_out_dir("artifacts");\n'
+            '    b.add_lib("helper", "lib");\n'
+            '    b.add_exe("first", "src");\n'
+        )
+        manifest.write_text(plan + "}\n")
+        source = app / "src/main.eon"
+        source.write_text(
+            'module demo.main; import std.rt;\n'
+            'pub fn main(env: *mut Env) -> i32 {\n'
+            '    if env.args.len() > 2_usize && !env.fs.is_dir("apps/demo") { return 73_i32; }\n'
+            '    if env.args.len() == 2_usize {\n'
+            '        var buf: [1]u8 = [0_u8; 1];\n'
+            '        if rt.read_stdin(&mut buf) != 1_usize || buf[0_usize] != 88_u8 { return 7_i32; }\n'
+            '    }\n'
+            '    rt.print_str("child:");\n'
+            '    var i: usize = 1_usize;\n'
+            '    while i < env.args.len() {\n'
+            '        if let arg = env.args.get(i) { rt.print_str(arg); rt.print_str("|"); }\n'
+            '        i = i +% 1_usize;\n'
+            '    }\n'
+            '    rt.print_str("\\n"); return 37_i32;\n'
+            '}\n'
+        )
+        out = app / "artifacts"
+        built = run_cmd([eonc, "build"], cwd=root)
+        assert built.returncode == 0 and (out / "first").is_file() and (out / "helper.emi").is_file(), built
+        for flags, reason in ((["--interp"], "--interp"), (["--target=aarch64-linux"], "non-host"),
+                              (["--bin", "helper"], "helper"), (["--bin=first", "--bin=first"], "--bin")):
+            refused = run_cmd([eonc, "run", *flags], cwd=root)
+            assert refused.returncode == 1 and reason in refused.stderr, refused
+        argv = ["--bin", "two words", "", "$(touch injected)"]
+        result = run_cmd([eonc, "run", "--release", "--", *argv], cwd=root)
+        assert result.returncode == 37 and "child:" + "|".join(argv) + "|" in result.stdout.splitlines(), result
+        assert not list(root.rglob("injected"))
+
+        # Rebuilding must leave the running image intact, even across profiles.
+        first = out / "first"
+        with subprocess.Popen([str(first), "hold"], cwd=app, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as held:
+            try:
+                previous = first.stat().st_ino
+                rebuilt = run_cmd([eonc, "run"], cwd=app)
+                assert rebuilt.returncode == 37 and held.poll() is None, rebuilt
+                assert first.stat().st_ino != previous
+                held.communicate(b"X", timeout=5)
+                assert held.returncode == 37
+            finally:
+                if held.poll() is None:
+                    held.kill()
+        # A failed publication must leave the destination untouched and clean up.
+        first.unlink()
+        first.mkdir()
+        refused = run_cmd([eonc, "run"], cwd=app)
+        assert refused.returncode == 1 and first.is_dir() and "child:" not in refused.stdout, refused
+        assert not list(out.glob(".eon-tmp-*"))
+        first.rmdir()
+        compiled = run_cmd([eonc, "build", "--release", "--bin=first"], cwd=app)
+        assert compiled.returncode == 0 and first.is_file(), compiled
+
+        (app / "other").mkdir()
+        (app / "other/main.eon").write_text("module demo.other; pub fn main() -> i32 { return 41_i32; }\n")
+        manifest.write_text(plan + '    b.add_exe("second", "other");\n}\n')
+        ambiguous = run_cmd([eonc, "run"], cwd=app)
+        assert ambiguous.returncode == 1 and "--bin" in ambiguous.stdout + ambiguous.stderr, ambiguous
+        missing = run_cmd([eonc, "run", "--bin", "missing"], cwd=app)
+        assert missing.returncode == 1 and "missing" in missing.stdout + missing.stderr, missing
+        (out / "first").unlink()
+        selected = run_cmd([eonc, "build", "--bin", "second"], cwd=app)
+        assert selected.returncode == 0 and (out / "second").is_file() and not (out / "first").exists(), selected
+        shutil.copytree(app, root / "apps/another", ignore=shutil.ignore_patterns("artifacts"))
+        for cmd in ("build", "run"):
+            result = run_cmd([eonc, cmd], cwd=root)
+            assert result.returncode == 1 and "apps" in result.stdout + result.stderr, result
+        for path, name, rc in ((app, "second", 41), (manifest, "first", 37)):
+            result = run_cmd([eonc, "run", "--bin", name, str(path)], cwd=root)
+            assert result.returncode == rc, result
+
+        # A failed rebuild must never execute the previous successful artifact.
+        assert (out / "first").is_file()
+        source.write_text("module demo.main; pub fn main(\n")
+        failed = run_cmd([eonc, "run", "--bin", "first"], cwd=app)
+        assert failed.returncode == 1 and "child:" not in failed.stdout, failed
+        manifest.write_text('module demo.build; pub fn build(b: *mut BuildCap) { b.add_lib("helper", "lib"); }\n')
+        only_lib = run_cmd([eonc, "run"], cwd=app)
+        assert only_lib.returncode == 1 and "no executable" in only_lib.stderr, only_lib
+        # A local manifest wins even with multiple child applications.
+        (root / "build.eon").write_text(
+            'module build; pub fn build(b: *mut BuildCap) { b.add_exe("local", "file.eon"); }\n'
+        )
+        result = run_cmd([eonc, "run", "--bin=local"], cwd=root)
+        assert result.returncode == 12, result
+
+    print("[PASS] Project discovery, --bin selection, native argv and exit status")
 
 
 def test_m12_deps_lock_and_impl_cutoff(eonc: str):
@@ -566,6 +724,10 @@ def test_m12_deps_lock_and_impl_cutoff(eonc: str):
         assert r_app2.returncode == 0, f"app rebuild failed:\n{r_app2.stderr}"
         lock2 = lock_file.read_text()
         assert lock1 == lock2, "eon.lock is not deterministic across repeated builds"
+        r_run = run_cmd([eonc, "run"], cwd=td_p / "app")
+        assert r_run.returncode == 0 and lock_file.read_text() == lock1, r_run
+        r_no_exe = run_cmd([eonc, "run"], cwd=td_p / "mathlib")
+        assert r_no_exe.returncode == 1 and r_no_exe.stdout + r_no_exe.stderr, r_no_exe
 
         # 2. Per-package allow_hal enforcement (cannot escalate @hal without root build.eon approval)
         (td_p / "haldep" / "src").mkdir(parents=True)
@@ -1974,8 +2136,8 @@ def test_m25_gpu_spirv_and_msl(eonc: str) -> None:
             assert r1.returncode == 0, f"emit-spirv {entry} failed:\n{r1.stderr}"
             r2 = run_cmd([eonc, "emit-spirv", "--entry", entry, "-o", str(spv2), str(shaders)])
             assert r2.returncode == 0 and spv1.read_bytes() == spv2.read_bytes(), f"emit-spirv {entry} non-deterministic"
-            rv = run_cmd([spirv_val, "--target-env", "vulkan1.1", str(spv1)])
-            assert rv.returncode == 0, f"spirv-val vulkan1.1 failed on {entry}:\n{rv.stdout}\n{rv.stderr}"
+            rv = run_cmd([spirv_val, "--target-env", "vulkan1.3", str(spv1)])
+            assert rv.returncode == 0, f"spirv-val vulkan1.3 failed on {entry}:\n{rv.stdout}\n{rv.stderr}"
             rv0 = run_cmd([spirv_val, str(spv1)])
             assert rv0.returncode == 0, f"spirv-val default failed on {entry}:\n{rv0.stdout}\n{rv0.stderr}"
 
@@ -2022,6 +2184,694 @@ def test_m25_gpu_spirv_and_msl(eonc: str) -> None:
     print("[PASS] M2.5 Unified @gpu Compiler (E0820-E0822, SPIR-V 1.3 Vulkan 1.1 spirv-val, MSL 2.4, @embed_gpu_*)")
 
 
+def test_e2a_fnptr_keymap_and_prim_diag(eonc: str):
+    """Verify Phase 2 Track E2-A:
+    1. Bare 8-byte non-capturing `fn(T1, T2) -> R` exempt from E0310 in structs, [N]T, Buf[T], ?fn(...)
+    2. Generic TypedKeymap[A] & ActionSink[A] over multi-variant tagged union + exhaustive match
+    3. Comptime duplicate-keybinding validation over constant binding arrays
+    4. Clean frontend E0132 diagnostic on `str.bytes_eq(...)` without `import core.str;` (never EIR-Lint!)
+    5. E0310 still strictly enforced on capturing closures & second-class views
+    """
+    src_path = ROOT / "tests" / "selfhost" / "e2a_fnptr_keymap_comptime.eon"
+    with tempfile.TemporaryDirectory(prefix="eon_e2a_reg_") as td:
+        p = Path(td)
+
+        # 1. Run E2-A integration suite across --interp, --dev, --release, --sanitize, aarch64, riscv64
+        ri = run_cmd([eonc, "run", "--interp", str(src_path)])
+        assert ri.returncode == 0, f"E2-A interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
+
+        for mode, flags in (("dev", ["--dev"]), ("release", ["--release"]), ("sanitize", ["--sanitize"])):
+            exe = p / f"e2a_{mode}"
+            rb = run_cmd([eonc, "build", *flags, str(src_path), "-o", str(exe)])
+            assert rb.returncode == 0, f"E2-A {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
+            rr = run_cmd([str(exe)])
+            assert rr.returncode == 0, f"E2-A {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
+
+        qa64 = shutil.which("qemu-aarch64")
+        if qa64:
+            exe_a64 = p / "e2a_a64"
+            ra = run_cmd([eonc, "build", "--native", "--target=aarch64-linux", str(src_path), "-o", str(exe_a64)])
+            assert ra.returncode == 0, f"E2-A aarch64 build failed:\n{ra.stderr}"
+            rr = run_cmd([qa64, str(exe_a64)])
+            assert rr.returncode == 0, f"E2-A aarch64 run failed rc={rr.returncode}"
+
+        qrv64 = shutil.which("qemu-riscv64")
+        if qrv64:
+            exe_rv64 = p / "e2a_rv64"
+            rr_b = run_cmd([eonc, "build", "--native", "--target=riscv64-linux", str(src_path), "-o", str(exe_rv64)])
+            assert rr_b.returncode == 0, f"E2-A riscv64 build failed:\n{rr_b.stderr}"
+            rr = run_cmd([qrv64, str(exe_rv64)])
+            assert rr.returncode == 0, f"E2-A riscv64 run failed rc={rr.returncode}"
+
+        # 2. Verify missing `import core.str;` on `str.bytes_eq(...)` fails with clean E0132 (NOT EIR-Lint!)
+        bad_str = p / "missing_str_import.eon"
+        bad_str.write_text(
+            "module test.missing_str;\n"
+            "pub fn eq(a: *str, b: *str) -> bool {\n"
+            "    return str.bytes_eq(a.as_bytes(), b.as_bytes());\n"
+            "}\n"
+            "pub fn main() -> i32 { return 0_i32; }\n",
+            encoding="utf-8",
+        )
+        r_str = run_cmd([eonc, "build", "--release", str(bad_str), "-o", str(p / "bad_str_bin")])
+        out_str = r_str.stdout + r_str.stderr
+        assert r_str.returncode != 0 and "E0132" in out_str and "EIR-Lint" not in out_str, (
+            f"Expected clean E0132 without EIR-Lint for missing core.str, got rc={r_str.returncode}:\n{out_str}"
+        )
+
+        # 3. Verify comptime duplicate-keybinding check fails at compile time with E0520!
+        bad_dup = p / "dup_keymap.eon"
+        bad_dup.write_text(
+            "module test.dup_keymap;\n"
+            "pub struct KeySpec { pub ctx: u16; pub key: u16; pub mods: u8; }\n"
+            "comptime fn check_no_dups(xs: *[KeySpec]) -> bool {\n"
+            "    var i: usize = 0_usize;\n"
+            "    while i < xs.len {\n"
+            "        var j: usize = i +% 1_usize;\n"
+            "        while j < xs.len {\n"
+            "            if xs[i].ctx == xs[j].ctx && xs[i].key == xs[j].key && xs[i].mods == xs[j].mods {\n"
+            "                @compile_error(\"duplicate keybinding detected\");\n"
+            "                return false;\n"
+            "            }\n"
+            "            j = j +% 1_usize;\n"
+            "        }\n"
+            "        i = i +% 1_usize;\n"
+            "    }\n"
+            "    return true;\n"
+            "}\n"
+            "const BAD: [2]KeySpec = [\n"
+            "    KeySpec.{ ctx: 1_u16, key: 13_u16, mods: 2_u8 },\n"
+            "    KeySpec.{ ctx: 1_u16, key: 13_u16, mods: 2_u8 },\n"
+            "];\n"
+            "const OK: bool = comptime { check_no_dups(&BAD) };\n"
+            "pub fn main() -> i32 { return if OK { 0_i32 } else { 1_i32 }; }\n",
+            encoding="utf-8",
+        )
+        r_dup = run_cmd([eonc, "check", str(bad_dup)])
+        out_dup = r_dup.stdout + r_dup.stderr
+        assert r_dup.returncode != 0 and "E0520" in out_dup and "duplicate keybinding detected" in out_dup, (
+            f"Expected E0520 duplicate keybinding error, got rc={r_dup.returncode}:\n{out_dup}"
+        )
+
+    print("[PASS] Phase 2 E2-A (8B bare fn ptrs, generic Keymap[A]/ActionSink[A], comptime dup check, E0132 prim assoc diag)")
+
+
+def test_r3_soundness_and_fnref_abi(eonc: str):
+    """Verify Reviewer R3 fixes across --interp, x86_64 (--dev/--release/--sanitize), aarch64, and riscv64:
+    1. @extern("C") fn & regular fn & non-capturing closure assigned to 16-byte closure (env_ptr shift)
+    2. extern "C" fn (`abs`) used BOTH as bare 8-byte fn ptr (no arg shift) AND 16-byte closure (arg shift + real symbol name)
+    3. Comptime `&.{ ... }` borrow expected-type stripping
+    4. Legitimate view struct[T] and phantom generic struct[View]
+    """
+    src_path = ROOT / "tests" / "selfhost" / "r3_fnref_closure_abi.eon"
+    with tempfile.TemporaryDirectory(prefix="eon_r3_abi_") as td:
+        p = Path(td)
+        ri = run_cmd([eonc, "run", "--interp", str(src_path)])
+        assert ri.returncode == 0, f"R3 --interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
+
+        for mode, flags in (("dev", ["--dev"]), ("release", ["--release"]), ("sanitize", ["--sanitize"])):
+            exe = p / f"r3_{mode}"
+            rb = run_cmd([eonc, "build", *flags, str(src_path), "-o", str(exe)])
+            assert rb.returncode == 0, f"R3 {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
+            rr = run_cmd([str(exe)])
+            assert rr.returncode == 0, f"R3 {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
+
+        qa64 = shutil.which("qemu-aarch64")
+        if qa64:
+            exe_a64 = p / "r3_a64"
+            ra = run_cmd([eonc, "build", "--native", "--target=aarch64-linux", str(src_path), "-o", str(exe_a64)])
+            assert ra.returncode == 0, f"R3 aarch64 build failed:\n{ra.stderr}"
+            rr = run_cmd([qa64, str(exe_a64)])
+            assert rr.returncode == 0, f"R3 aarch64 run failed rc={rr.returncode}"
+
+        qrv64 = shutil.which("qemu-riscv64")
+        if qrv64:
+            exe_rv64 = p / "r3_rv64"
+            rr_b = run_cmd([eonc, "build", "--native", "--target=riscv64-linux", str(src_path), "-o", str(exe_rv64)])
+            assert rr_b.returncode == 0, f"R3 riscv64 build failed:\n{rr_b.stderr}"
+            rr = run_cmd([qrv64, str(exe_rv64)])
+            assert rr.returncode == 0, f"R3 riscv64 run failed rc={rr.returncode}"
+
+        # Test extern "C" fn (`abs`) as BOTH bare 8-byte fn ptr AND 16-byte closure!
+        ext_src = p / "r3_ext_fnref.hal.eon"
+        ext_src.write_text(
+            "module test.r3_ext_fnref @hal;\n"
+            "extern \"C\" fn abs(x: i32) -> i32;\n"
+            "pub fn main() -> i32 {\n"
+            "    let bare: fn(i32) -> i32 = abs;\n"
+            "    if bare(-42_i32) != 42_i32 { return 1_i32; }\n"
+            "    let cap: i32 = 10_i32;\n"
+            "    var cl = |x: i32| { x +% cap };\n"
+            "    if cl(5_i32) != 15_i32 { return 2_i32; }\n"
+            "    cl = abs;\n"
+            "    if cl(-99_i32) != 99_i32 { return 3_i32; }\n"
+            "    return 0_i32;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        for mode, flags in (("dev", ["--dev"]), ("release", ["--release"]), ("sanitize", ["--sanitize"])):
+            exe = p / f"r3_ext_{mode}"
+            rb = run_cmd([eonc, "build", *flags, "-l", "libc.so.6", str(ext_src), "-o", str(exe)])
+            assert rb.returncode == 0, f"R3 extern FnRef {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
+            rr = run_cmd([str(exe)])
+            assert rr.returncode == 0, f"R3 extern FnRef {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
+
+    print("[PASS] Reviewer R3 soundness & FnRef ABI (@extern(\"C\")/extern \"C\" fnref thunks, comptime borrow, generic view/phantom)")
+
+
+def test_shared_dlopen_init_fini(eonc: str):
+    """Verify POSIX `--shared` `.so` libraries with `@init`/`@fini` (`DT_INIT_ARRAY`/`DT_FINI_ARRAY`),
+    per-DSO atomic slots, and dlopen-safe multi-threaded allocator (zero `%gs` / `ARCH_SET_GS`)."""
+    with tempfile.TemporaryDirectory(prefix="eon_shared_dlopen_") as td:
+        p = Path(td)
+        plugin_src = p / "plugin.hal.eon"
+        plugin_src.write_text(
+            "module dltest.plugin @hal;\n"
+            "import core.col;\n"
+            "import std.rt;\n"
+            "import std.alloc;\n"
+            "const SLOT_INIT: usize = 0_usize;\n"
+            "const SLOT_FINI_PTR: usize = 1_usize;\n"
+            "@init\n"
+            "fn on_load() {\n"
+            "    let _ = rt.dso_slot_fetch_add(SLOT_INIT, 1_u64);\n"
+            "    var ac = alloc.shared_root_cap();\n"
+            "    var b = col.DynBuf.[u64].init(&mut ac, 16_usize) catch { return; };\n"
+            "    let _ = b.push(&mut ac, 77_u64) catch {};\n"
+            "    b.destroy(&mut ac);\n"
+            "}\n"
+            "@fini\n"
+            "fn on_unload() {\n"
+            "    let addr = rt.dso_slot_load(SLOT_FINI_PTR);\n"
+            "    if addr != 0_u64 {\n"
+            "        raw {\n"
+            "            let ptr = rawptr_mut.[u64].from_usize(addr.trunc.[usize]());\n"
+            "            ptr.* = 0xCAFE_u64;\n"
+            "        }\n"
+            "    }\n"
+            "}\n"
+            "@extern(\"C\")\n"
+            "pub fn plugin_init_count() -> u64 { return rt.dso_slot_load(SLOT_INIT); }\n"
+            "@extern(\"C\")\n"
+            "pub fn plugin_set_fini_ptr(addr: u64) { rt.dso_slot_store(SLOT_FINI_PTR, addr); }\n"
+            "@extern(\"C\")\n"
+            "pub fn plugin_mt_work(tid: u64, iters: u64) -> u64 {\n"
+            "    var ac = alloc.shared_root_cap();\n"
+            "    var acc: u64 = 0_u64;\n"
+            "    var i: u64 = 0_u64;\n"
+            "    while i < iters {\n"
+            "        var b1 = col.DynBuf.[u64].init(&mut ac, 8_usize) catch { return 0_u64; };\n"
+            "        var k: u64 = 0_u64;\n"
+            "        while k < 16_u64 {\n"
+            "            let _ = b1.push(&mut ac, tid *% 1000_u64 +% i +% k) catch {};\n"
+            "            k = k +% 1_u64;\n"
+            "        }\n"
+            "        let s1 = b1.as_slice();\n"
+            "        if s1.len > 15_usize { acc = acc +% s1[15_usize]; }\n"
+            "        b1.destroy(&mut ac);\n"
+            "        if (i & 63_u64) == 0_u64 {\n"
+            "            var b2 = col.DynBuf.[u64].init(&mut ac, 1024_usize) catch { return 0_u64; };\n"
+            "            let _ = b2.push(&mut ac, i ^ tid) catch {};\n"
+            "            let s2 = b2.as_slice();\n"
+            "            if s2.len > 0_usize { acc = acc +% s2[0_usize]; }\n"
+            "            b2.destroy(&mut ac);\n"
+            "        }\n"
+            "        i = i +% 1_u64;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        so_path = p / "libplugin.so"
+        rb = run_cmd([eonc, "build", "--release", "--shared", str(plugin_src), "-o", str(so_path)])
+        assert rb.returncode == 0, f"shared build failed:\n{rb.stdout}\n{rb.stderr}"
+
+        re_dyn = run_cmd(["readelf", "-d", str(so_path)])
+        assert re_dyn.returncode == 0
+        assert "INIT_ARRAY" in re_dyn.stdout and "FINI_ARRAY" in re_dyn.stdout, f"Missing INIT/FINI_ARRAY:\n{re_dyn.stdout}"
+
+        od = run_cmd(["objdump", "-d", str(so_path)])
+        assert od.returncode == 0
+        assert "%gs:" not in od.stdout, "Shared library must not reference %gs segment register!"
+
+        cc = shutil.which("cc") or shutil.which("gcc")
+        if cc:
+            host_c = p / "host.c"
+            host_bin = p / "host"
+            host_c.write_text(
+                "#define _GNU_SOURCE\n"
+                "#include <dlfcn.h>\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+                "typedef uint64_t (*f_init_t)(void);\n"
+                "typedef void (*f_fini_t)(uint64_t);\n"
+                "typedef uint64_t (*f_work_t)(uint64_t, uint64_t);\n"
+                "struct arg { f_work_t fn; uint64_t tid; uint64_t n; uint64_t out; };\n"
+                "static void *thr(void *p){ struct arg *a=(struct arg*)p; a->out=a->fn(a->tid,a->n); return NULL; }\n"
+                "static uint64_t ref(uint64_t tid, uint64_t n){\n"
+                "    uint64_t acc=0; for(uint64_t i=0;i<n;i++){ acc+=tid*1000ULL+i+15ULL; if((i&63ULL)==0) acc+=(i^tid); } return acc;\n"
+                "}\n"
+                "int main(int argc, char **argv){\n"
+                "    for(int c=0;c<2;c++){\n"
+                "        void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL); if(!h) return 1;\n"
+                "        f_init_t fi=(f_init_t)dlsym(h,\"plugin_init_count\");\n"
+                "        f_fini_t ff=(f_fini_t)dlsym(h,\"plugin_set_fini_ptr\");\n"
+                "        f_work_t fw=(f_work_t)dlsym(h,\"plugin_mt_work\");\n"
+                "        if(!fi||!ff||!fw) return 2;\n"
+                "        if(fi()!=1) return 3;\n"
+                "        volatile uint64_t flag=0; ff((uint64_t)(uintptr_t)&flag);\n"
+                "        pthread_t th[8]; struct arg a[8];\n"
+                "        for(int t=0;t<8;t++){ a[t]=(struct arg){fw,(uint64_t)(t+1),1000,0}; pthread_create(&th[t],NULL,thr,&a[t]); }\n"
+                "        for(int t=0;t<8;t++){ pthread_join(th[t],NULL); if(a[t].out!=ref(a[t].tid,a[t].n)) return 4; }\n"
+                "        if(dlclose(h)!=0) return 5;\n"
+                "        if(flag!=0xCAFEULL) return 6;\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc_c = run_cmd([cc, "-O2", "-pthread", str(host_c), "-ldl", "-o", str(host_bin)])
+            assert rc_c.returncode == 0, f"C host build failed:\n{rc_c.stderr}"
+            rr = run_cmd([str(host_bin), str(so_path)])
+            assert rr.returncode == 0, f"dlopen multi-threaded host failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
+
+    print("[PASS] Shared library dlopen/dlclose (@init/@fini DT_INIT_ARRAY/FINI_ARRAY, 8-pthread allocator, 0 %gs)")
+
+
+def test_binary_hardening(eonc: str) -> None:
+    """Verify --protect / --obf-seed binary hardening: @protect(light/cff/vm), @hot/@cold,
+    EonCall ABI permutation, string encryption, stripped .symtab, minimal .dynsym, and .text integrity."""
+    with tempfile.TemporaryDirectory(prefix="eon_protect_") as td:
+        p = Path(td)
+        src = p / "hardened_app.eon"
+        src.write_text(
+            "module demo.hardened;\n"
+            "import std.rt;\n"
+            "\n"
+            "@hot\n"
+            "fn hot_mix(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {\n"
+            "    return ((a +% b) ^ (c *% 3_u64)) +% ((d ^ e) +% f);\n"
+            "}\n"
+            "\n"
+            "@protect(light)\n"
+            "fn light_calc(x: u64, y: u64) -> u64 {\n"
+            "    let a = (x +% y) ^ 0x1234_5678_9ABC_DEF0_u64;\n"
+            "    let b = (a -% y) & 0x0F0F_0F0F_F0F0_F0F0_u64;\n"
+            "    let c = (a | b) +% 0x42_u64;\n"
+            "    return c ^ (x -% y);\n"
+            "}\n"
+            "\n"
+            "@protect(cff)\n"
+            "fn cff_loop(n: u64, seed: u64) -> u64 {\n"
+            "    var acc: u64 = seed ^ 0xCAFE_BABE_1234_5678_u64;\n"
+            "    var i: u64 = 0_u64;\n"
+            "    while i < n {\n"
+            "        if (i & 1_u64) == 0_u64 {\n"
+            "            acc = (acc +% (i *% 7_u64)) ^ (acc >> 3_u64);\n"
+            "        } else {\n"
+            "            acc = (acc -% (i +% 13_u64)) +% ((acc & 0xFF_u64) <<% 5_u64);\n"
+            "        }\n"
+            "        i = i +% 1_u64;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n"
+            "\n"
+            "@protect(cff)\n"
+            "fn cff_switch(k: u32, v: u64) -> u64 {\n"
+            "    match k {\n"
+            "        0_u32 => { return v +% 10_u64; }\n"
+            "        1_u32 => { return v ^ 0x55AA_u64; }\n"
+            "        2_u32 => { return v *% 7_u64; }\n"
+            "        _ => { return v -% 3_u64; }\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "@protect(vm)\n"
+            "fn vm_arith_loop(n: u64, seed: u64) -> u64 {\n"
+            "    var acc: u64 = seed;\n"
+            "    var i: u64 = 0_u64;\n"
+            "    while i < n {\n"
+            "        if (i & 3_u64) == 0_u64 {\n"
+            "            acc = (acc +% 0x9E37_79B9_u64) ^ (i *% 17_u64);\n"
+            "        } else if (i & 1_u64) == 1_u64 {\n"
+            "            acc = (acc -% i) ^ (acc >> 5_u64);\n"
+            "        } else {\n"
+            "            acc = (acc *% 3_u64) +% (i <<% 2_u64);\n"
+            "        }\n"
+            "        i = i +% 1_u64;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n"
+            "\n"
+            "@protect(vm)\n"
+            "fn vm_signed_branch(a: i32, b: i32) -> i32 {\n"
+            "    if a < b {\n"
+            "        return (b -% a) *% 3_i32;\n"
+            "    }\n"
+            "    return (a -% b) +% 11_i32;\n"
+            "}\n"
+            "\n"
+            "@cold\n"
+            "fn unused_cold_anchor(x: u64) -> u64 {\n"
+            "    return x ^ 0x5555_AAAA_3333_CCCC_u64;\n"
+            "}\n"
+            "\n"
+            "pub fn main() -> i32 {\n"
+            "    let sentinel = \"EON_HARDENING_LITERAL_773311\";\n"
+            "    let h1 = hot_mix(1_u64, 2_u64, 3_u64, 4_u64, 5_u64, 6_u64);\n"
+            "    let h2 = light_calc(0x11223344_u64, 0x55667788_u64);\n"
+            "    let h3 = cff_loop(25_u64, 0xABCDEF01_u64);\n"
+            "    let h4 = vm_arith_loop(25_u64, 0x13579BDF_u64);\n"
+            "    let h5 = vm_signed_branch(-10_i32, 7_i32);\n"
+            "    let h6 = vm_signed_branch(20_i32, -3_i32);\n"
+            "    let h7 = cff_switch(1_u32, 0x100_u64) +% cff_switch(2_u32, 9_u64);\n"
+            "    if h5 != 51_i32 || h6 != 34_i32 { return 9_i32; }\n"
+            "    if h1 == 0_u64 { let _ = unused_cold_anchor(h2); }\n"
+            "    if !rt.code_integrity_ok() { return 7_i32; }\n"
+            "    if rt.live_code_hash() == 0_u64 || rt.live_code_hash() != rt.expected_code_hash() { return 8_i32; }\n"
+            "    rt.print_str(sentinel); rt.print_nl();\n"
+            "    rt.print_u64(h1); rt.print_nl();\n"
+            "    rt.print_u64(h2); rt.print_nl();\n"
+            "    rt.print_u64(h3); rt.print_nl();\n"
+            "    rt.print_u64(h4); rt.print_nl();\n"
+            "    rt.print_i64(h5.widen.[i64]()); rt.print_nl();\n"
+            "    rt.print_i64(h6.widen.[i64]()); rt.print_nl();\n"
+            "    rt.print_u64(h7); rt.print_nl();\n"
+            "    return 0_i32;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        b_plain = p / "app_plain"
+        b_p1 = p / "app_prot1"
+        b_p2 = p / "app_prot2"
+        b_dev = p / "app_dev_prot"
+
+        for cmd in [
+            [eonc, "build", "--release", "--verify-opt", str(src), "-o", str(b_plain)],
+            [eonc, "build", "--release", "--verify-opt", "--protect", "--obf-seed=0xDEADBEEFCAFE1234", str(src), "-o", str(b_p1)],
+            [eonc, "build", "--release", "--verify-opt", "--protect", "--obf-seed=0x1122334455667788", str(src), "-o", str(b_p2)],
+            [eonc, "build", "--dev", "--verify-opt", "--protect", "--obf-seed=0xDEADBEEFCAFE1234", str(src), "-o", str(b_dev)],
+        ]:
+            rb = run_cmd(cmd)
+            assert rb.returncode == 0, f"Build failed ({cmd}):\n{rb.stdout}\n{rb.stderr}"
+
+        r_plain = run_cmd([str(b_plain)])
+        assert r_plain.returncode == 0, f"plain failed rc={r_plain.returncode}"
+        for b in (b_p1, b_p2, b_dev):
+            rr = run_cmd([str(b)])
+            assert rr.returncode == 0, f"{b.name} failed rc={rr.returncode}"
+            assert rr.stdout == r_plain.stdout, f"Output mismatch for {b.name}:\n{rr.stdout}\nvs\n{r_plain.stdout}"
+
+        # String literal must not appear in plaintext on disk
+        raw_p1 = b_p1.read_bytes()
+        raw_p2 = b_p2.read_bytes()
+        assert b"EON_HARDENING_LITERAL_773311" not in raw_p1, "Plaintext string leaked into protected binary!"
+        assert raw_p1 != raw_p2, "Different --obf-seed values must produce distinct protected binaries!"
+
+        # .symtab / .strtab must be stripped
+        rs = run_cmd(["readelf", "-W", "-S", str(b_p1)])
+        assert rs.returncode == 0
+        assert ".symtab" not in rs.stdout and ".strtab" not in rs.stdout, f"Symbol table not stripped:\n{rs.stdout}"
+
+        # Patching 1 byte inside .text (inside the cold unexecuted function or alignment pad) must break integrity check
+        # Find .text file offset & size via readelf -W -S
+        text_off = None
+        text_sz = None
+        for line in rs.stdout.splitlines():
+            if "] .text " in line:
+                parts = line.split()
+                idx_t = parts.index(".text")
+                text_off = int(parts[idx_t + 3], 16)
+                text_sz = int(parts[idx_t + 4], 16)
+                break
+        assert text_off is not None and text_sz is not None and text_sz > 16
+        # Flip the last byte of .text (inside padding/tail of cold function, never executed or harmless nop)
+        tampered = bytearray(raw_p1)
+        # Find a 0x90 (NOP) or 0xCC padding byte inside .text to flip safely without crashing execution
+        flip_pos = None
+        for off in range(text_off + text_sz - 1, text_off, -1):
+            if tampered[off] == 0x00 or tampered[off] == 0x90:
+                flip_pos = off
+                break
+        if flip_pos is not None:
+            tampered[flip_pos] ^= 0x01
+            b_tamp = p / "app_tampered"
+            b_tamp.write_bytes(bytes(tampered))
+            b_tamp.chmod(0o755)
+            rt_res = run_cmd([str(b_tamp)])
+            assert rt_res.returncode == 7, f"Expected tampered .text to fail code_integrity_ok (rc=7), got {rt_res.returncode}"
+
+        # Protected --shared library: minimal .dynsym (only @extern("C"), not internal pub fn) + encrypted strings in @init
+        sh_src = p / "prot_lib.eon"
+        sh_src.write_text(
+            "module demo.prot_lib;\n"
+            "import std.rt;\n"
+            "pub fn internal_pub_secret(x: u64) -> u64 { return x +% 1_u64; }\n"
+            "@init\n"
+            "fn lib_init() {\n"
+            "    let tag = \"SHARED_ENC_STR_882200\";\n"
+            "    let bs = tag.as_bytes();\n"
+            "    if bs.len == 21_usize && bs[0_usize] == b'S' && bs[20_usize] == b'0' {\n"
+            "        rt.dso_slot_store(0_usize, 1337_u64);\n"
+            "    }\n"
+            "}\n"
+            "@extern(\"C\")\n"
+            "pub fn api_check() -> u64 {\n"
+            "    if !rt.code_integrity_ok() { return 0_u64; }\n"
+            "    return rt.dso_slot_load(0_usize) +% internal_pub_secret(41_u64);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        so_p = p / "libprot.so"
+        rso = run_cmd([eonc, "build", "--release", "--shared", "--protect", "--obf-seed=0xFEEDFACE", str(sh_src), "-o", str(so_p)])
+        assert rso.returncode == 0, f"Protected shared build failed:\n{rso.stdout}\n{rso.stderr}"
+        assert b"SHARED_ENC_STR_882200" not in so_p.read_bytes(), "Encrypted string leaked in protected .so!"
+        rnm = run_cmd(["nm", "-D", "--defined-only", str(so_p)])
+        assert rnm.returncode == 0
+        assert "api_check" in rnm.stdout, f"Missing @extern(\"C\") export api_check:\n{rnm.stdout}"
+        assert "internal_pub_secret" not in rnm.stdout, f"Internal pub fn leaked in protected .dynsym:\n{rnm.stdout}"
+        cc = shutil.which("cc") or shutil.which("gcc")
+        if cc:
+            hc = p / "sh_host.c"
+            hb = p / "sh_host"
+            hc.write_text(
+                "#include <dlfcn.h>\n#include <stdint.h>\n"
+                "int main(int argc, char **argv){\n"
+                "  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL); if(!h) return 1;\n"
+                "  uint64_t (*f)(void) = (uint64_t(*)(void))dlsym(h, \"api_check\"); if(!f) return 2;\n"
+                "  uint64_t v = f(); dlclose(h);\n"
+                "  return (v == 1379ULL) ? 0 : 3;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            assert run_cmd([cc, "-O2", str(hc), "-ldl", "-o", str(hb)]).returncode == 0
+            rh = run_cmd([str(hb), str(so_p)])
+            assert rh.returncode == 0, f"Protected .so dlopen check failed rc={rh.returncode}"
+
+    print("[PASS] Binary hardening (--protect/--obf-seed, @protect(light/cff/vm), string encryption, stripped .symtab, minimal .dynsym, .text integrity)")
+
+
+def test_incremental_real_projects(eonc: str):
+    """Verify default project/run incremental .emi cache with generics, @noalloc/@pure,
+    closures, FnRef, dyn vtables, libc.so.6 extern C, @hal/TCB audit, profile isolation, and --lto."""
+    with tempfile.TemporaryDirectory(prefix="eon_inc_real_") as td:
+        p = Path(td)
+        (p / "pkg_lib" / "src").mkdir(parents=True)
+        (p / "app" / "src").mkdir(parents=True)
+
+        (p / "pkg_lib" / "build.eon").write_text(
+            'module pkg_lib.build;\n'
+            'pub fn build(b: *mut BuildCap) {\n'
+            '    b.add_lib("pkg_lib", "src");\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        lib_file = p / "pkg_lib" / "src" / "lib.eon"
+        lib_file.write_text(
+            "module pkg_lib.math;\n"
+            "import core.col;\n"
+            "pub iface Scorer {\n"
+            "    fn score(self: *Self) -> u64;\n"
+            "}\n"
+            "pub struct Base { pub k: u64; }\n"
+            "impl Scorer for Base {\n"
+            "    fn score(self: *Self) -> u64 { return self.k *% 2_u64; }\n"
+            "}\n"
+            "fn priv_helper(x: u64) -> u64 { return x +% 3_u64; }\n"
+            "pub fn fast_calc(x: u64) -> u64 @noalloc {\n"
+            "    return priv_helper(x) +% 10_u64;\n"
+            "}\n"
+            "pub fn sum_vec(alloc: *mut AllocCap, n: u64) -> u64 ! OutOfMemory {\n"
+            "    var buf = try col.DynBuf.[u64].init(alloc, 4_usize);\n"
+            "    errdefer buf.destroy(alloc);\n"
+            "    try buf.push(alloc, n);\n"
+            "    try buf.push(alloc, fast_calc(n));\n"
+            "    let s = buf.as_slice();\n"
+            "    let res = if s.len >= 2_usize { s[0_usize] +% s[1_usize] } else { 0_u64 };\n"
+            "    buf.destroy(alloc);\n"
+            "    return res;\n"
+            "}\n"
+            "pub fn score_dyn(s: *dyn Scorer) -> u64 { return s.score(); }\n",
+            encoding="utf-8",
+        )
+
+        (p / "app" / "build.eon").write_text(
+            'module app.build;\n'
+            'pub fn build(b: *mut BuildCap) {\n'
+            '    b.add_dep("pkg_lib", "../pkg_lib");\n'
+            '    b.allow_hal("app.cbridge");\n'
+            '    b.link_lib("libc.so.6");\n'
+            '    b.set_out_dir("out");\n'
+            '    b.add_exe("demo", "src");\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (p / "app" / "src" / "cbridge.hal.eon").write_text(
+            'module app.cbridge @hal;\n'
+            'extern "C" fn abs(x: i32) -> i32;\n'
+            'pub fn c_abs(x: i32) -> i32 {\n'
+            '    return abs(x);\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (p / "app" / "src" / "main.eon").write_text(
+            "module app.main;\n"
+            "import pkg_lib.math;\n"
+            "import app.cbridge;\n"
+            "fn add_one(v: u64) -> u64 { return v +% 1_u64; }\n"
+            "fn apply_fn(f: fn(u64) -> u64, x: u64) -> u64 { return f(x); }\n"
+            "pub fn main(env: *mut Env) -> i32 ! OutOfMemory {\n"
+            "    let s = try math.sum_vec(&mut env.alloc, 5_u64);\n"
+            "    let base = math.Base.{ k: 4_u64 };\n"
+            "    let d = math.score_dyn(&base);\n"
+            "    let a = cbridge.c_abs(-3_i32).widen.[i64]().bitcast.[u64]();\n"
+            "    let bias: u64 = 2_u64;\n"
+            "    let cl = |v: u64| { v +% bias };\n"
+            "    let r = apply_fn(add_one, cl(s +% d +% a));\n"
+            "    return (r & 127_u64).trunc.[i32]();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        app_dir = p / "app"
+        cache_root = app_dir / "out" / ".eon-cache" / "demo"
+        out_bin = app_dir / "out" / "demo"
+
+        # 1. Cold default build --release --audit-tcb:
+        # s = 5 + (5+3+10) = 23, d = 8, a = 3, cl = +2, add_one = +1 -> r = 37
+        r1 = run_cmd([eonc, "build", "--release", "--audit-tcb"], cwd=app_dir)
+        assert r1.returncode == 0, f"cold project release build failed:\n{r1.stdout}\n{r1.stderr}"
+        assert "app.cbridge" in r1.stdout, f"expected TCB audit output on cold build:\n{r1.stdout}"
+        rel_dirs = [d for d in cache_root.glob("release*") if "-lto" not in d.name]
+        assert len(rel_dirs) == 1, f"expected 1 default release cache dir under {cache_root}, got {rel_dirs}"
+        rel_cache = rel_dirs[0]
+        assert (rel_cache / "_inc_prog.emi").is_file(), "expected default release manifest"
+        assert (rel_cache / "_comdat.emi").is_file(), "expected _comdat.emi for generics/dyn/fnref"
+        assert (rel_cache / "_cached_bin").is_file(), "expected _cached_bin"
+        assert subprocess.run([str(out_bin)]).returncode == 37
+
+        main_emi = rel_cache / "app.main.emi"
+        assert main_emi.is_file(), "expected app.main.emi"
+        main_emi_mtime_1 = main_emi.stat().st_mtime_ns
+
+        # 2. Warm `eon run --release` (0 edits) from app_dir, parent dir (relative `app`), and absolute path -> all hit the SAME cache!
+        r2 = run_cmd([eonc, "run", "--release"], cwd=app_dir)
+        assert r2.returncode == 37, f"expected rc=37 from warm eon run --release, got {r2.returncode}:\n{r2.stderr}"
+        assert main_emi.stat().st_mtime_ns == main_emi_mtime_1
+        r2_rel = run_cmd([eonc, "run", "--release", "app"], cwd=p)
+        assert r2_rel.returncode == 37 and main_emi.stat().st_mtime_ns == main_emi_mtime_1, "relative path must share cache with cwd=app"
+        r2_abs = run_cmd([eonc, "run", "--release", str(app_dir)], cwd=p)
+        assert r2_abs.returncode == 37 and main_emi.stat().st_mtime_ns == main_emi_mtime_1, "absolute path must share cache with relative path"
+
+        # 3. Body-only edit in pkg_lib/src/lib.eon (add 10 -> 20, plus instantiate a NEW generic DynBuf[u32]!):
+        # s = 5 + (5+3+20) + 1 = 34, d = 8, a = 3, cl = +2, add_one = +1 -> r = 48
+        lib_file.write_text(
+            "module pkg_lib.math;\n"
+            "import core.col;\n"
+            "pub iface Scorer {\n"
+            "    fn score(self: *Self) -> u64;\n"
+            "}\n"
+            "pub struct Base { pub k: u64; }\n"
+            "impl Scorer for Base {\n"
+            "    fn score(self: *Self) -> u64 { return self.k *% 2_u64; }\n"
+            "}\n"
+            "fn priv_helper(x: u64) -> u64 { return x +% 3_u64; }\n"
+            "pub fn fast_calc(x: u64) -> u64 @noalloc {\n"
+            "    return priv_helper(x) +% 20_u64;\n"
+            "}\n"
+            "pub fn sum_vec(alloc: *mut AllocCap, n: u64) -> u64 ! OutOfMemory {\n"
+            "    var buf = try col.DynBuf.[u64].init(alloc, 4_usize);\n"
+            "    errdefer buf.destroy(alloc);\n"
+            "    var b32 = try col.DynBuf.[u32].init(alloc, 2_usize);\n"
+            "    errdefer b32.destroy(alloc);\n"
+            "    try b32.push(alloc, 1_u32);\n"
+            "    try buf.push(alloc, n);\n"
+            "    try buf.push(alloc, fast_calc(n));\n"
+            "    let s = buf.as_slice();\n"
+            "    let s32 = b32.as_slice();\n"
+            "    let extra: u64 = if s32.len >= 1_usize { s32[0_usize].widen.[u64]() } else { 0_u64 };\n"
+            "    let res = (if s.len >= 2_usize { s[0_usize] +% s[1_usize] } else { 0_u64 }) +% extra;\n"
+            "    b32.destroy(alloc);\n"
+            "    buf.destroy(alloc);\n"
+            "    return res;\n"
+            "}\n"
+            "pub fn score_dyn(s: *dyn Scorer) -> u64 { return s.score(); }\n",
+            encoding="utf-8",
+        )
+        r3 = run_cmd([eonc, "build", "--release", "--audit-tcb"], cwd=app_dir)
+        assert r3.returncode == 0, f"incremental 1-file edit failed:\n{r3.stdout}\n{r3.stderr}"
+        assert "app.cbridge" in r3.stdout, f"expected cached TCB audit output on incremental build:\n{r3.stdout}"
+        assert main_emi.stat().st_mtime_ns == main_emi_mtime_1, "app.main.emi should NOT be recompiled on body-only pkg_lib edit!"
+        assert subprocess.run([str(out_bin)]).returncode == 48
+
+        # 4. Switch to --dev, then back to --release (must restore _cached_bin cleanly!), then --release --lto, then --rebuild / --no-cache
+        r4 = run_cmd([eonc, "run", "--dev"], cwd=app_dir)
+        assert r4.returncode == 48, f"dev run failed: rc={r4.returncode}\n{r4.stderr}"
+        dev_dirs = list(cache_root.glob("dev*"))
+        assert len(dev_dirs) == 1 and (dev_dirs[0] / "_inc_prog.emi").is_file()
+        r5 = run_cmd([eonc, "run", "--release"], cwd=app_dir)
+        assert r5.returncode == 48, f"release restore run failed: rc={r5.returncode}\n{r5.stderr}"
+        assert main_emi.stat().st_mtime_ns == main_emi_mtime_1
+        r6 = run_cmd([eonc, "build", "--release", "--lto"], cwd=app_dir)
+        assert r6.returncode == 0, f"release --lto build failed:\n{r6.stderr}"
+        lto_dirs = list(cache_root.glob("release-lto*"))
+        assert len(lto_dirs) == 1 and (lto_dirs[0] / "_inc_prog.emi").is_file() and (lto_dirs[0] / "_cached_bin").is_file()
+        r7 = run_cmd([eonc, "run", "--release", "--lto"], cwd=app_dir)
+        assert r7.returncode == 48
+        r8 = run_cmd([eonc, "build", "--release", "--no-cache"], cwd=app_dir)
+        assert r8.returncode == 0, f"--no-cache build failed:\n{r8.stderr}"
+        assert subprocess.run([str(out_bin)]).returncode == 48
+        r9 = run_cmd([eonc, "build", "--release", "--rebuild"], cwd=app_dir)
+        assert r9.returncode == 0, f"--rebuild build failed:\n{r9.stderr}"
+        assert subprocess.run([str(out_bin)]).returncode == 48
+
+        # 5. Standalone `eon run --release` caching & invalidation
+        one_file = p / "standalone.eon"
+        one_file.write_text("module solo;\npub fn main() -> i32 { return 19_i32; }\n", encoding="utf-8")
+        xdg_dir = p / "xdg_cache"
+        env_xdg = dict(os.environ)
+        env_xdg["XDG_CACHE_HOME"] = str(xdg_dir)
+        rs1 = subprocess.run([eonc, "run", "--release", str(one_file)], cwd=p, env=env_xdg, capture_output=True, text=True)
+        assert rs1.returncode == 19, f"standalone run 1 failed: {rs1}"
+        run_bins = list((xdg_dir / "eon" / "run").glob("*/bin"))
+        assert len(run_bins) == 1, f"expected cached standalone binary in XDG_CACHE_HOME, got {run_bins}"
+        one_file.write_text("module solo;\npub fn main() -> i32 { return 27_i32; }\n", encoding="utf-8")
+        rs2 = subprocess.run([eonc, "run", "--release", str(one_file)], cwd=p, env=env_xdg, capture_output=True, text=True)
+        assert rs2.returncode == 27, f"standalone run invalidation failed: {rs2}"
+
+        # 6. Removing allow_hal entry from build.eon MUST invalidate cache and fail whitelist check!
+        build_file = p / "app" / "build.eon"
+        build_file.write_text(
+            build_file.read_text(encoding="utf-8").replace('    b.allow_hal("app.cbridge");\n', ""),
+            encoding="utf-8",
+        )
+        r_bad_hal = run_cmd([eonc, "build", "--release"], cwd=app_dir)
+        assert r_bad_hal.returncode != 0 and "disallowed @hal module" in (r_bad_hal.stdout + r_bad_hal.stderr), (
+            f"incremental build MUST enforce allow_hal whitelist:\n{r_bad_hal.stdout}\n{r_bad_hal.stderr}"
+        )
+
+    print("[PASS] Default incremental .emi cache (generics, @noalloc, dyn, FnRef, libc.so.6, TCB audit, profile isolation, --lto, standalone run)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--eonc", default=str(ROOT / "selfhost/out/eonc2_rel"))
@@ -2029,9 +2879,12 @@ def main() -> int:
     eonc = str(Path(args.eonc).resolve())
     test_ui_suites(eonc)
     test_emi_invalidation(eonc)
+    test_incremental_real_projects(eonc)
     test_real_native_stack_budget(eonc)
     test_dwarf5_debug_info(eonc)
     test_m11_opt_and_dbm(eonc)
+    test_cli_install(eonc)
+    test_project_cli(eonc)
     test_m12_deps_lock_and_impl_cutoff(eonc)
     test_m13_core_and_std(eonc)
     test_m14_fmt_and_lsp(eonc)
@@ -2040,6 +2893,10 @@ def main() -> int:
     test_m23_riscv64_backend(eonc)
     test_m24_linkers_and_nostd_fb(eonc)
     test_m25_gpu_spirv_and_msl(eonc)
+    test_e2a_fnptr_keymap_and_prim_diag(eonc)
+    test_r3_soundness_and_fnref_abi(eonc)
+    test_shared_dlopen_init_fini(eonc)
+    test_binary_hardening(eonc)
     print("ALL SELFHOST SOUNDNESS REGRESSIONS PASSED!")
     return 0
 

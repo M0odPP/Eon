@@ -5448,6 +5448,11 @@ impl<'a> CfgBuilder<'a> {
             "AlreadyExists" => 15,
             "InvalidInput" => 16,
             "Other" => 17,
+            "WouldBlock" => 18,
+            "TimedOut" => 19,
+            "ConnectionRefused" => 20,
+            "ConnectionReset" => 21,
+            "BrokenPipe" => 22,
             _ => {
                 let srcs: &[ErrorSource] = match self.env.get(ty) {
                     Ty::ErrorSet(s) => std::slice::from_ref(s),

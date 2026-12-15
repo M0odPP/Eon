@@ -1,0 +1,745 @@
+module p4_std_fs.main;
+
+import core.str;
+import std.alloc;
+import std.env;
+import std.event;
+import std.fs;
+import std.rt;
+import std.sync;
+import std.time;
+
+fn fail(msg: *str) -> !IoError {
+    rt.eprint_str("FAIL: ");
+    rt.eprint_str(msg);
+    rt.eprint_nl();
+    return .Other;
+}
+
+fn check_cond(cond: bool, msg: *str) -> !IoError {
+    if !cond {
+        try fail(msg);
+    }
+    return;
+}
+
+fn format_scratch_dir(pid: i32, out: *mut [u8]) -> usize {
+    let prefix = "/tmp/_eon_p4_scratch_".as_bytes();
+    var pos: usize = 0_usize;
+    var i: usize = 0_usize;
+    while i < prefix.len && pos < out.len {
+        out[pos] = prefix[i];
+        pos = pos +% 1_usize;
+        i = i +% 1_usize;
+    }
+    var v: u64 = if pid >= 0_i32 { pid.widen.[i64]().bitcast.[u64]() } else { 0_u64 };
+    var digits: [20]u8 = [0_u8; 20];
+    var nd: usize = 0_usize;
+    if v == 0_u64 {
+        digits[0_usize] = b'0';
+        nd = 1_usize;
+    } else {
+        while v > 0_u64 && nd < 20_usize {
+            digits[nd] = (b'0'.widen.[u64]() +% (v % 10_u64)).trunc.[u8]();
+            v = v / 10_u64;
+            nd = nd +% 1_usize;
+        }
+    }
+    while nd > 0_usize && pos < out.len {
+        nd = nd - 1_usize;
+        if nd < 20_usize {
+            out[pos] = digits[nd];
+            pos = pos +% 1_usize;
+        }
+    }
+    return pos;
+}
+
+fn helper_create_hello(root: *fs.DirFd) -> !IoError {
+    var f = try root.open_file_at(
+        "hello.txt".as_bytes(),
+        fs.OPEN_RDWR | fs.OPEN_CREAT | fs.OPEN_EXCL,
+        0x1A4_u32, // 0644
+    );
+    defer f.close();
+    try f.write_all("Hello, Eon!".as_bytes());
+    let pw = try f.pwrite_at("Phase4".as_bytes(), 7_i64);
+    try check_cond(pw == 6_usize, "File.pwrite_at wrote 6 bytes");
+    var rbuf: [32]u8 = [0_u8; 32];
+    let pr = try f.pread_at(&mut rbuf, 0_i64);
+    try check_cond(pr == 13_usize, "File.pread_at read 13 bytes");
+    if pr <= 32_usize {
+        try check_cond(str.bytes_eq(rbuf[0_usize..pr], "Hello, Phase4".as_bytes()), "pwrite_at content match");
+    }
+    return;
+}
+
+fn helper_create_other(root: *fs.DirFd) -> !IoError {
+    var f2 = try root.open_file_at("other.txt".as_bytes(), fs.OPEN_RDWR | fs.OPEN_CREAT | fs.OPEN_EXCL, 0x1A4_u32);
+    defer f2.close();
+    try f2.write_all("OTHER".as_bytes());
+    return;
+}
+
+fn helper_scan_dents(fs_cap: *FsCap, dir_path: *[u8]) -> !IoError {
+    var dent_scan_dir = try fs.DirFd.open_bytes(fs_cap, dir_path, false);
+    defer dent_scan_dir.close();
+    var dent_buf: [4096]u8 = [0_u8; 4096];
+    var saw_sub = false;
+    var saw_sym = false;
+    var saw_other = false;
+    loop {
+        let nread = try dent_scan_dir.read_dents_raw(&mut dent_buf);
+        if nread == 0_usize || nread > 4096_usize {
+            break;
+        }
+        let chunk = dent_buf[0_usize..nread];
+        var off: usize = 0_usize;
+        while off < chunk.len {
+            var ino: u64 = 0_u64;
+            var dtype: u8 = 0_u8;
+            var ns: usize = 0_usize;
+            var ne: usize = 0_usize;
+            let nxt = fs.next_dent_offset(chunk, off, &mut ino, &mut dtype, &mut ns, &mut ne);
+            if nxt == 0_usize || ns > ne || ne > chunk.len {
+                break;
+            }
+            let nm = chunk[ns..ne];
+            if str.bytes_eq(nm, "sub".as_bytes()) && dtype == fs.DT_DIR {
+                saw_sub = true;
+            } else if str.bytes_eq(nm, "sym_hello".as_bytes()) && dtype == fs.DT_LNK {
+                saw_sym = true;
+            } else if str.bytes_eq(nm, "other.txt".as_bytes()) && ino > 0_u64 {
+                saw_other = true;
+            }
+            off = nxt;
+        }
+    }
+    try check_cond(saw_sub && saw_sym && saw_other, "read_dents_raw + next_dent_offset saw expected entries");
+    return;
+}
+
+fn helper_sparse_xattr_reflink(root: *fs.DirFd) -> !IoError {
+    var spf = try root.open_file_at("sparse.bin".as_bytes(), fs.OPEN_RDWR | fs.OPEN_CREAT | fs.OPEN_EXCL, 0x1A4_u32);
+    defer spf.close();
+    try spf.set_len(1048576_u64); // 1 MiB
+    let spw = try spf.pwrite_at("SPARSE_MARK".as_bytes(), 524288_i64); // 512 KiB
+    try check_cond(spw == 11_usize, "sparse pwrite_at wrote 11 bytes");
+
+    let hole_at_0 = try spf.seek_hole(0_i64);
+    var hole_ok = false;
+    if let h0 = hole_at_0 {
+        hole_ok = h0 == 0_u64;
+    }
+    try check_cond(hole_ok, "seek_hole(0) found initial hole at 0");
+
+    let data_at_0 = try spf.seek_data(0_i64);
+    var data_ok = false;
+    if let d0 = data_at_0 {
+        data_ok = d0 > 0_u64 && d0 <= 524288_u64;
+    }
+    try check_cond(data_ok, "seek_data(0) skipped hole to data region");
+
+    let data_eof = try spf.seek_data(1048576_i64);
+    var eof_null = true;
+    if let _ = data_eof {
+        eof_null = false;
+    }
+    try check_cond(eof_null, "seek_data(EOF) returns null (ENXIO)");
+
+    let hole_eof = try spf.seek_hole(1048576_i64);
+    var hole_eof_null = true;
+    if let _ = hole_eof {
+        hole_eof_null = false;
+    }
+    try check_cond(hole_eof_null, "seek_hole(EOF) returns null (ENXIO)");
+
+    // fchown no-op (-1, -1) succeeds for unprivileged process
+    try spf.fchown(0xFFFFFFFF_u32, 0xFFFFFFFF_u32);
+
+    try spf.fchmod(0x180_u32); // 0600
+    let spf_st = try spf.stat_ex();
+    try check_cond((spf_st.mode & 0x1FF_u32) == 0x180_u32, "File.fchmod applied 0600");
+
+    try spf.futimens(1700001000_i64, 0_i64, 1700002000_i64, 500000000_i64);
+    let spf_st2 = try spf.stat_ex();
+    try check_cond(spf_st2.mtime_sec == 1700002000_i64 && spf_st2.mtime_nsec == 500000000_i64, "File.futimens updated mtime");
+
+    // flistxattr / fgetxattr / fsetxattr
+    var xattr_supported = true;
+    var xattr_unexpected = false;
+    spf.fsetxattr("user.eon_p4_test".as_bytes(), "val_42".as_bytes()) catch |xe| {
+        if xe == .Unsupported || xe == .NoSys {
+            xattr_supported = false;
+        } else {
+            xattr_unexpected = true;
+        }
+    };
+    try check_cond(!xattr_unexpected, "File.fsetxattr no unexpected error");
+    if xattr_supported {
+        var xlist: [256]u8 = [0_u8; 256];
+        var xlist_ok = true;
+        let xlist_n = spf.flistxattr(&mut xlist) catch {
+            xlist_ok = false;
+            0_usize
+        };
+        try check_cond(xlist_ok && xlist_n >= 17_usize, "File.flistxattr returned attribute list");
+
+        var xval: [64]u8 = [0_u8; 64];
+        var xval_ok = true;
+        let xval_n = spf.fgetxattr("user.eon_p4_test".as_bytes(), &mut xval) catch {
+            xval_ok = false;
+            0_usize
+        };
+        try check_cond(xval_ok && xval_n <= 64_usize, "File.fgetxattr succeeded");
+        if xval_n <= 64_usize {
+            try check_cond(str.bytes_eq(xval[0_usize..xval_n], "val_42".as_bytes()), "File.fgetxattr value match");
+        }
+    }
+
+    // try_reflink_clone
+    var clone_dst = try root.open_file_at("clone_dst.bin".as_bytes(), fs.OPEN_RDWR | fs.OPEN_CREAT | fs.OPEN_EXCL, 0x1A4_u32);
+    defer clone_dst.close();
+    var reflink_err = false;
+    let reflinked = clone_dst.try_reflink_clone(&spf) catch {
+        reflink_err = true;
+        false
+    };
+    try check_cond(!reflink_err, "File.try_reflink_clone succeeded or cleanly returned false");
+    if reflinked {
+        let cst = try clone_dst.stat_ex();
+        try check_cond(cst.size == 1048576_u64, "reflink clone preserved file size");
+    }
+    return;
+}
+
+fn helper_flock_and_inherited(root: *fs.DirFd) -> !IoError {
+    let lf1 = try root.open_file_at("lock.bin".as_bytes(), fs.OPEN_RDWR | fs.OPEN_CREAT | fs.OPEN_EXCL, 0x1A4_u32);
+    defer lf1.close();
+    let lf2 = try root.open_file_at("lock.bin".as_bytes(), fs.OPEN_RDWR, 0_u32);
+    defer lf2.close();
+    try lf1.flock(fs.FLOCK_EX | fs.FLOCK_NB);
+    var blocked = false;
+    lf2.flock(fs.FLOCK_EX | fs.FLOCK_NB) catch |le| {
+        if le == .WouldBlock {
+            blocked = true;
+        }
+    };
+    try check_cond(blocked, "File.flock FLOCK_EX|FLOCK_NB returned WouldBlock on contended fd");
+    try lf1.flock(fs.FLOCK_UN);
+    try lf2.flock(fs.FLOCK_EX | fs.FLOCK_NB);
+    try lf2.flock(fs.FLOCK_UN);
+
+    var bad_neg = false;
+    let maybe_bad = fs.File.from_inherited_fd(-1_i32) catch {
+        bad_neg = true;
+        try root.open_file_at("lock.bin".as_bytes(), fs.OPEN_RDONLY, 0_u32)
+    };
+    maybe_bad.close();
+    try check_cond(bad_neg, "File.from_inherited_fd(-1) rejected");
+
+    let orig = try root.open_file_at("lock.bin".as_bytes(), fs.OPEN_RDONLY, 0_u32);
+    let raw_adopted = orig.into_raw_fd();
+    let adopted = try fs.File.from_inherited_fd(raw_adopted);
+    defer adopted.close();
+    try check_cond(adopted.raw_fd() == raw_adopted, "File.from_inherited_fd wrapped valid fd");
+    let _ = try adopted.stat_ex();
+    return;
+}
+
+fn test_dirfd_and_file_ops(fs_cap: *FsCap) -> !IoError {
+    var dir_buf: [256]u8 = [0_u8; 256];
+    let dir_len = format_scratch_dir(env.getpid(), &mut dir_buf);
+    try check_cond(dir_len > 0_usize && dir_len <= 256_usize, "scratch dir path valid");
+    if dir_len > 256_usize {
+        return .InvalidInput;
+    }
+    let dir_path = dir_buf[0_usize..dir_len];
+
+    fs.remove_dir_bytes(fs_cap, dir_path) catch {};
+    try fs.create_dir_mode_bytes(fs_cap, dir_path, 0x1ED_u32); // 0755
+
+    let root = try fs.DirFd.open_bytes(fs_cap, dir_path, false);
+    defer {
+        root.close();
+        fs.remove_dir_bytes(fs_cap, dir_path) catch {};
+    }
+
+    try check_cond(root.raw_fd() >= 0_i32, "DirFd.raw_fd >= 0");
+    let sp = try root.statfs();
+    try check_cond(sp.total_bytes > 0_u64, "DirFd.statfs total_bytes > 0");
+
+    try root.mkdir_at("sub".as_bytes(), 0x1ED_u32);
+    let sub = try root.open_dir_at("sub".as_bytes(), true);
+    defer sub.close();
+
+    try helper_create_hello(&root);
+
+    let st = try root.stat_at("hello.txt".as_bytes(), false);
+    let stx = try root.statx_at("hello.txt".as_bytes(), false);
+    try check_cond(st.size == 13_u64 && stx.size == 13_u64, "stat_at and statx_at size match");
+    try check_cond(st.ino == stx.ino && st.ino > 0_u64, "stat_at and statx_at ino match");
+    try check_cond(st.dev == stx.dev, "stat_at and statx_at dev match");
+    try check_cond(st.mode == stx.mode, "stat_at and statx_at mode match");
+    try check_cond(stx.has_mnt_id && stx.mnt_id > 0_u64, "statx_at mnt_id > 0");
+
+    let dir_stx = try root.statx_at("".as_bytes(), false);
+    try check_cond(dir_stx.has_mnt_id && dir_stx.mnt_id == stx.mnt_id, "AT_EMPTY_PATH statx mnt_id matches");
+
+    try root.symlink_at("hello.txt".as_bytes(), "sym_hello".as_bytes());
+    var link_out: [128]u8 = [0_u8; 128];
+    let link_n = try root.readlink_at("sym_hello".as_bytes(), &mut link_out);
+    try check_cond(link_n <= 128_usize, "readlink_at len valid");
+    if link_n <= 128_usize {
+        try check_cond(str.bytes_eq(link_out[0_usize..link_n], "hello.txt".as_bytes()), "readlink_at target match");
+    }
+
+    try root.symlink_at("sub".as_bytes(), "sym_sub".as_bytes());
+    var nofollow_rejected = false;
+    let maybe_sym_dir = root.open_dir_at("sym_sub".as_bytes(), true) catch {
+        nofollow_rejected = true;
+        try root.open_dir_at("sub".as_bytes(), true)
+    };
+    maybe_sym_dir.close();
+    try check_cond(nofollow_rejected, "open_dir_at nofollow rejects symlink");
+
+    try root.link_at("hello.txt".as_bytes(), &sub, "hard_hello".as_bytes());
+    let hard_stx = try sub.statx_at("hard_hello".as_bytes(), false);
+    try check_cond(hard_stx.ino == stx.ino && hard_stx.nlink >= 2_u32, "link_at shares inode & nlink>=2");
+
+    try helper_create_other(&root);
+
+    var compat_collision = false;
+    root.rename_noreplace_compat("hello.txt".as_bytes(), &root, "other.txt".as_bytes()) catch |e| {
+        if e == .AlreadyExists {
+            compat_collision = true;
+        }
+    };
+    try check_cond(compat_collision, "rename_noreplace_compat detects AlreadyExists");
+
+    var moved_ok = true;
+    root.rename_noreplace_compat("hello.txt".as_bytes(), &root, "hello_moved.txt".as_bytes()) catch {
+        moved_ok = false;
+    };
+    try check_cond(moved_ok, "rename_noreplace_compat moves to free target");
+
+    var exch_ok = true;
+    root.rename_at2("hello_moved.txt".as_bytes(), &root, "other.txt".as_bytes(), fs.RENAME_FLAG_EXCHANGE) catch {
+        exch_ok = false;
+    };
+    try check_cond(exch_ok, "rename_at2 RENAME_FLAG_EXCHANGE succeeded");
+    let st_swapped = try root.stat_at("other.txt".as_bytes(), false);
+    try check_cond(st_swapped.size == 13_u64, "RENAME_FLAG_EXCHANGE swapped contents");
+
+    try root.chmod_at("other.txt".as_bytes(), 0x1A0_u32); // 0640
+    let st_chmod = try root.stat_at("other.txt".as_bytes(), false);
+    try check_cond((st_chmod.mode & 0x1FF_u32) == 0x1A0_u32, "chmod_at applied 0640");
+    try root.chown_at("other.txt".as_bytes(), 0xFFFFFFFF_u32, 0xFFFFFFFF_u32, false);
+
+    // Path-based lsetxattr_bytes / lgetxattr_bytes / llistxattr_bytes
+    var lx_path_buf: [320]u8 = [0_u8; 320];
+    var lp: usize = 0_usize;
+    while lp < dir_path.len && lp < 300_usize {
+        lx_path_buf[lp] = dir_path[lp];
+        lp = lp +% 1_usize;
+    }
+    let lx_suffix = "/other.txt".as_bytes();
+    var lsi: usize = 0_usize;
+    while lsi < lx_suffix.len && lp < 320_usize {
+        lx_path_buf[lp] = lx_suffix[lsi];
+        lp = lp +% 1_usize;
+        lsi = lsi +% 1_usize;
+    }
+    let lx_path = lx_path_buf[0_usize..lp];
+    var lx_supported = true;
+    var lx_unexpected = false;
+    fs.lsetxattr_bytes(fs_cap, lx_path, "user.eon_lx".as_bytes(), "lx_ok".as_bytes()) catch |lxe| {
+        if lxe == .Unsupported || lxe == .NoSys {
+            lx_supported = false;
+        } else {
+            lx_unexpected = true;
+        }
+    };
+    try check_cond(!lx_unexpected, "lsetxattr_bytes no unexpected error");
+    if lx_supported {
+        var lx_list: [256]u8 = [0_u8; 256];
+        var lx_list_ok = true;
+        let lx_list_n = fs.llistxattr_bytes(fs_cap, lx_path, &mut lx_list) catch {
+            lx_list_ok = false;
+            0_usize
+        };
+        try check_cond(lx_list_ok && lx_list_n >= 12_usize, "llistxattr_bytes returned list");
+
+        var lx_val: [64]u8 = [0_u8; 64];
+        var lx_val_ok = true;
+        let lx_val_n = fs.lgetxattr_bytes(fs_cap, lx_path, "user.eon_lx".as_bytes(), &mut lx_val) catch {
+            lx_val_ok = false;
+            0_usize
+        };
+        try check_cond(lx_val_ok && lx_val_n <= 64_usize, "lgetxattr_bytes succeeded");
+        if lx_val_n <= 64_usize {
+            try check_cond(str.bytes_eq(lx_val[0_usize..lx_val_n], "lx_ok".as_bytes()), "lgetxattr_bytes value match");
+        }
+    }
+
+    try root.utimens_at("other.txt".as_bytes(), 1700000000_i64, 123456000_i64, 1700000100_i64, 654321000_i64, false);
+    let st_ut = try root.stat_at("other.txt".as_bytes(), false);
+    try check_cond(st_ut.mtime_sec == 1700000100_i64 && st_ut.mtime_nsec == 654321000_i64, "utimens_at updated mtime");
+
+    try helper_scan_dents(fs_cap, dir_path);
+    try helper_sparse_xattr_reflink(&root);
+    try helper_flock_and_inherited(&root);
+
+    try sub.unlink_at("hard_hello".as_bytes(), false);
+    try root.unlink_at("sub".as_bytes(), true);
+    try root.unlink_at("sym_hello".as_bytes(), false);
+    try root.unlink_at("sym_sub".as_bytes(), false);
+    try root.unlink_at("hello_moved.txt".as_bytes(), false);
+    try root.unlink_at("other.txt".as_bytes(), false);
+    try root.unlink_at("sparse.bin".as_bytes(), false);
+    try root.unlink_at("clone_dst.bin".as_bytes(), false);
+    try root.unlink_at("lock.bin".as_bytes(), false);
+    return;
+}
+
+fn test_memfd_and_mapped_mem() -> !IoError {
+    let payload = "RixFiles-Phase4-Sealed-Memfd-Payload-0123456789".as_bytes();
+    var mf = try fs.memfd_create_sealed("p4_test_memfd".as_bytes());
+    defer mf.close();
+
+    try mf.write_all(payload);
+    try mf.add_seals(fs.F_SEAL_ALL_RO);
+    let seals = try mf.get_seals();
+    try check_cond(seals == 15_u32 && seals == fs.F_SEAL_ALL_RO, "memfd get_seals == 15");
+
+    var write_blocked = false;
+    _ = mf.write("X".as_bytes()) catch |we| {
+        if we == .PermissionDenied {
+            write_blocked = true;
+        }
+        0_usize
+    };
+    try check_cond(write_blocked, "sealed memfd rejects write with PermissionDenied");
+
+    var shrink_blocked = false;
+    mf.set_len(0_u64) catch |se| {
+        if se == .PermissionDenied {
+            shrink_blocked = true;
+        }
+    };
+    try check_cond(shrink_blocked, "sealed memfd rejects set_len(0) with PermissionDenied");
+
+    let mapping = try fs.MappedMem.map_readonly(&mf, payload.len);
+    defer mapping.unmap();
+
+    try check_cond(mapping.len() == payload.len, "MappedMem.len matches payload");
+    let view_s = mapping.as_slice();
+    try check_cond(view_s.len == payload.len, "MappedMem.as_slice len matches");
+    try check_cond(str.bytes_eq(view_s, payload), "MappedMem.as_slice bytes match written payload");
+
+    // Multi-page (8 KiB) sealed memfd + MappedMem verification
+    var mf2 = try fs.memfd_create_sealed("p4_test_8k".as_bytes());
+    defer mf2.close();
+    var big: [8192]u8 = [0_u8; 8192];
+    var bi: usize = 0_usize;
+    while bi < 8192_usize {
+        big[bi] = ((bi *% 37_usize +% 13_usize) & 0xFF_usize).trunc.[u8]();
+        bi = bi +% 1_usize;
+    }
+    try mf2.write_all(&big);
+    try mf2.add_seals(fs.F_SEAL_ALL_RO);
+    let m2 = try fs.MappedMem.map_readonly(&mf2, 8192_usize);
+    defer m2.unmap();
+    let s2 = m2.as_slice();
+    try check_cond(s2.len == 8192_usize, "8KiB MappedMem len == 8192");
+    if s2.len == 8192_usize {
+        try check_cond(s2[0_usize] == big[0_usize] && s2[4096_usize] == big[4096_usize] && s2[8191_usize] == big[8191_usize], "8KiB MappedMem bytes exact");
+    }
+    return;
+}
+
+linear struct LinearPayload {
+    id: u64;
+    buf: Buf[u8];
+}
+
+fn make_payload(alloc_cap: *mut AllocCap, id: u64) -> LinearPayload ! OutOfMemory {
+    var b = try Buf.[u8].init(alloc_cap, 32_usize);
+    errdefer b.destroy(alloc_cap);
+    try b.push_slice("payload".as_bytes());
+    try b.push((id & 0xFF_u64).trunc.[u8]());
+    return LinearPayload.{ id: id, buf: b };
+}
+
+fn destroy_payload(p: LinearPayload, alloc_cap: *mut AllocCap) {
+    let LinearPayload.{ id, buf } = p;
+    let _ = id;
+    buf.destroy(alloc_cap);
+}
+
+fn helper_run_notify_ring(alloc_cap: *mut AllocCap) -> !OutOfMemory | IoError {
+    var ring = try sync.NotifyRing.[LinearPayload].init(alloc_cap, 4_usize);
+    defer ring.destroy_with(alloc_cap, destroy_payload);
+
+    try check_cond(ring.cap() == 4_usize, "NotifyRing.cap == 4");
+    try check_cond(!ring.has_pending(), "NotifyRing initially empty");
+    try check_cond(ring.raw_fd() >= 0_i32, "NotifyRing.raw_fd >= 0");
+
+    var ep = try event.Epoll.create();
+    defer ep.close();
+    try ep.add(ring.raw_fd(), event.EPOLLIN, 0xCAFE_u64);
+
+    var id: u64 = 1_u64;
+    while id <= 4_u64 {
+        let item = try make_payload(alloc_cap, id);
+        let rejected = ring.try_push(item);
+        if let ret = rejected {
+            destroy_payload(ret, alloc_cap);
+            try fail("NotifyRing.try_push unexpectedly rejected item");
+        }
+        id = id +% 1_u64;
+    }
+    try check_cond(ring.has_pending() && ring.len() == 4_usize, "NotifyRing has 4 pending");
+
+    let extra = try make_payload(alloc_cap, 5_u64);
+    let rej5 = ring.try_push(extra);
+    var got_rej5 = false;
+    if let r5 = rej5 {
+        got_rej5 = r5.id == 5_u64 && r5.buf.len() == 8_usize;
+        destroy_payload(r5, alloc_cap);
+    }
+    try check_cond(got_rej5, "NotifyRing full returns unpushed linear item");
+
+    var evs: [4]event.EpollEvent = [event.EpollEvent.empty(); 4];
+    let n1 = try ep.wait(&mut evs, 0_i32);
+    try check_cond(n1 == 1_usize && evs[0_usize].data == 0xCAFE_u64, "NotifyRing signaled EventFd");
+
+    let p1 = ring.ack_wake_and_try_pop();
+    var ok1 = false;
+    if let v1 = p1 {
+        ok1 = v1.id == 1_u64;
+        destroy_payload(v1, alloc_cap);
+    }
+    try check_cond(ok1, "ack_wake_and_try_pop returned item #1");
+
+    let n2 = try ep.wait(&mut evs, 0_i32);
+    try check_cond(n2 == 0_usize, "EventFd drained after ack_wake_and_try_pop");
+
+    let p2 = ring.try_pop();
+    var ok2 = false;
+    if let v2 = p2 {
+        ok2 = v2.id == 2_u64;
+        destroy_payload(v2, alloc_cap);
+    }
+    try check_cond(ok2 && ring.len() == 2_usize, "try_pop returned item #2");
+
+    ring.rearm_if_pending();
+    let n3 = try ep.wait(&mut evs, 0_i32);
+    try check_cond(n3 == 1_usize && evs[0_usize].data == 0xCAFE_u64, "rearm_if_pending re-signaled EventFd");
+
+    let item6 = try make_payload(alloc_cap, 6_u64);
+    if let r6 = ring.try_push(item6) {
+        destroy_payload(r6, alloc_cap);
+        try fail("wrap-around push #6 failed");
+    }
+    let item7 = try make_payload(alloc_cap, 7_u64);
+    if let r7 = ring.try_push(item7) {
+        destroy_payload(r7, alloc_cap);
+        try fail("wrap-around push #7 failed");
+    }
+    // 100 push/pop wrap-around stress cycles
+    var cyc: u64 = 10_u64;
+    while cyc < 110_u64 {
+        let popped = ring.try_pop();
+        if let pv = popped {
+            destroy_payload(pv, alloc_cap);
+        } else {
+            try fail("stress cycle expected live item");
+        }
+        let pushed = try make_payload(alloc_cap, cyc);
+        if let rej = ring.try_push(pushed) {
+            destroy_payload(rej, alloc_cap);
+            try fail("stress cycle push unexpectedly full");
+        }
+        cyc = cyc +% 1_u64;
+    }
+    try check_cond(ring.len() == 4_usize, "NotifyRing wrap-around stress len == 4");
+    return;
+}
+
+fn test_notify_ring(alloc_cap: *mut AllocCap) -> !OutOfMemory | IoError {
+    let base_live = alloc.live_allocs(alloc_cap);
+    try helper_run_notify_ring(alloc_cap);
+    try check_cond(alloc.live_allocs(alloc_cap) == base_live, "NotifyRing destroy_with leaked 0 allocs");
+    return;
+}
+
+fn push_be_u32(buf: *mut Buf[u8], v: u32) -> !OutOfMemory {
+    try buf.push(((v >> 24_u32) & 0xFF_u32).trunc.[u8]());
+    try buf.push(((v >> 16_u32) & 0xFF_u32).trunc.[u8]());
+    try buf.push(((v >> 8_u32) & 0xFF_u32).trunc.[u8]());
+    try buf.push((v & 0xFF_u32).trunc.[u8]());
+    return;
+}
+
+fn push_be_i64(buf: *mut Buf[u8], v: i64) -> !OutOfMemory {
+    let u = v.bitcast.[u64]();
+    try push_be_u32(buf, ((u >> 32_u64) & 0xFFFFFFFF_u64).trunc.[u32]());
+    try push_be_u32(buf, (u & 0xFFFFFFFF_u64).trunc.[u32]());
+    return;
+}
+
+fn helper_tzif_malformed(alloc_cap: *mut AllocCap, now_s: i64) -> !OutOfMemory | IoError {
+    let bad_tz = try time.TimeZoneDb.parse_tzif(alloc_cap, "NOT_A_TZIF".as_bytes());
+    defer bad_tz.destroy(alloc_cap);
+    try check_cond(bad_tz.offset_at(now_s) == 0_i32 && bad_tz.transition_count() == 0_usize, "invalid TZif falls back to UTC");
+    return;
+}
+
+fn helper_tzif_synthetic(alloc_cap: *mut AllocCap) -> !OutOfMemory | IoError {
+    var syn = try Buf.[u8].init(alloc_cap, 256_usize);
+    defer syn.destroy(alloc_cap);
+    try syn.push_slice("TZif2".as_bytes());
+    var z: usize = 0_usize;
+    while z < 15_usize {
+        try syn.push(0_u8);
+        z = z +% 1_usize;
+    }
+    try push_be_u32(&mut syn, 0_u32);
+    try push_be_u32(&mut syn, 0_u32);
+    try push_be_u32(&mut syn, 0_u32);
+    try push_be_u32(&mut syn, 0_u32);
+    try push_be_u32(&mut syn, 1_u32);
+    try push_be_u32(&mut syn, 4_u32);
+    try push_be_u32(&mut syn, 3600_u32);
+    try syn.push(0_u8);
+    try syn.push(0_u8);
+    try syn.push_slice("CET".as_bytes());
+    try syn.push(0_u8);
+    try syn.push_slice("TZif2".as_bytes());
+    z = 0_usize;
+    while z < 15_usize {
+        try syn.push(0_u8);
+        z = z +% 1_usize;
+    }
+    try push_be_u32(&mut syn, 0_u32);
+    try push_be_u32(&mut syn, 0_u32);
+    try push_be_u32(&mut syn, 0_u32);
+    try push_be_u32(&mut syn, 2_u32);
+    try push_be_u32(&mut syn, 2_u32);
+    try push_be_u32(&mut syn, 0_u32);
+    try push_be_i64(&mut syn, 1000000000_i64);
+    try push_be_i64(&mut syn, 1500000000_i64);
+    try syn.push(1_u8);
+    try syn.push(0_u8);
+    try push_be_u32(&mut syn, 3600_u32);
+    try syn.push(0_u8);
+    try syn.push(0_u8);
+    try push_be_u32(&mut syn, 7200_u32);
+    try syn.push(1_u8);
+    try syn.push(0_u8);
+
+    let syn_tz = try time.TimeZoneDb.parse_tzif(alloc_cap, syn.as_slice());
+    defer syn_tz.destroy(alloc_cap);
+    try check_cond(syn_tz.transition_count() == 2_usize, "synthetic TZif v2 has 2 transitions");
+    try check_cond(syn_tz.offset_at(500000000_i64) == 3600_i32, "before first transition uses std +3600");
+    try check_cond(syn_tz.offset_at(1000000000_i64) == 7200_i32, "at transition 0 uses DST +7200");
+    try check_cond(syn_tz.offset_at(1499999999_i64) == 7200_i32, "before transition 1 uses DST +7200");
+    try check_cond(syn_tz.offset_at(1500000000_i64) == 3600_i32, "at transition 1 uses STD +3600");
+    let loc_syn = syn_tz.local_datetime(1796631456_i64);
+    try check_cond(
+        loc_syn.year == 2026_i32 && loc_syn.month == 12_u8 && loc_syn.day == 7_u8
+            && loc_syn.hour == 9_u8 && loc_syn.min == 17_u8 && loc_syn.sec == 36_u8
+            && loc_syn.utc_offset_sec == 3600_i32,
+        "synthetic TZif local_datetime +01:00 exact",
+    );
+    return;
+}
+
+fn helper_tzif_system(alloc_cap: *mut AllocCap, fs_cap: *FsCap, now_s: i64) -> !OutOfMemory | IoError {
+    let sys_tz = try time.TimeZoneDb.load_system_tz(alloc_cap, fs_cap);
+    defer sys_tz.destroy(alloc_cap);
+    let loc_now = sys_tz.local_datetime(now_s);
+    try check_cond(
+        loc_now.year >= 2024_i32 && loc_now.month >= 1_u8 && loc_now.month <= 12_u8
+            && loc_now.day >= 1_u8 && loc_now.day <= 31_u8
+            && loc_now.hour < 24_u8 && loc_now.min < 60_u8 && loc_now.sec < 60_u8
+            && loc_now.utc_offset_sec >= -50400_i32 && loc_now.utc_offset_sec <= 50400_i32,
+        "load_system_tz produces valid local_datetime",
+    );
+    rt.print_str("system /etc/localtime transitions=");
+    rt.print_u64(sys_tz.transition_count().widen.[u64]());
+    rt.print_str(" offset_sec=");
+    rt.print_i64(loc_now.utc_offset_sec.widen.[i64]());
+    rt.print_nl();
+    return;
+}
+
+fn test_time_and_tzif(alloc_cap: *mut AllocCap, fs_cap: *FsCap) -> !OutOfMemory | IoError {
+    let now_s = time.unix_secs_now();
+    try check_cond(now_s > 1700000000_i64, "unix_secs_now() > 2023");
+
+    let d_epoch = time.utc_datetime(0_i64);
+    try check_cond(
+        d_epoch.year == 1970_i32 && d_epoch.month == 1_u8 && d_epoch.day == 1_u8
+            && d_epoch.hour == 0_u8 && d_epoch.min == 0_u8 && d_epoch.sec == 0_u8
+            && d_epoch.utc_offset_sec == 0_i32,
+        "utc_datetime(0) == 1970-01-01 00:00:00",
+    );
+
+    let d_neg1 = time.utc_datetime(-1_i64);
+    try check_cond(
+        d_neg1.year == 1969_i32 && d_neg1.month == 12_u8 && d_neg1.day == 31_u8
+            && d_neg1.hour == 23_u8 && d_neg1.min == 59_u8 && d_neg1.sec == 59_u8,
+        "utc_datetime(-1) == 1969-12-31 23:59:59",
+    );
+
+    let d_2000_leap = time.utc_datetime(951827696_i64);
+    try check_cond(
+        d_2000_leap.year == 2000_i32 && d_2000_leap.month == 2_u8 && d_2000_leap.day == 29_u8
+            && d_2000_leap.hour == 12_u8 && d_2000_leap.min == 34_u8 && d_2000_leap.sec == 56_u8,
+        "utc_datetime(2000-02-29 12:34:56)",
+    );
+
+    let d_2024_leap = time.utc_datetime(1709164800_i64);
+    try check_cond(
+        d_2024_leap.year == 2024_i32 && d_2024_leap.month == 2_u8 && d_2024_leap.day == 29_u8
+            && d_2024_leap.hour == 0_u8 && d_2024_leap.min == 0_u8 && d_2024_leap.sec == 0_u8,
+        "utc_datetime(2024-02-29 00:00:00)",
+    );
+
+    let d_2026 = time.utc_datetime(1796631456_i64);
+    try check_cond(
+        d_2026.year == 2026_i32 && d_2026.month == 12_u8 && d_2026.day == 7_u8
+            && d_2026.hour == 8_u8 && d_2026.min == 17_u8 && d_2026.sec == 36_u8,
+        "utc_datetime(2026-12-07 08:17:36)",
+    );
+
+    let d_2100_mar1 = time.utc_datetime(4107542400_i64);
+    try check_cond(
+        d_2100_mar1.year == 2100_i32 && d_2100_mar1.month == 3_u8 && d_2100_mar1.day == 1_u8,
+        "utc_datetime(2100-03-01 non-leap century)",
+    );
+
+    let base_live = alloc.live_allocs(alloc_cap);
+    try helper_tzif_malformed(alloc_cap, now_s);
+    try helper_tzif_synthetic(alloc_cap);
+    try helper_tzif_system(alloc_cap, fs_cap, now_s);
+    try check_cond(alloc.live_allocs(alloc_cap) == base_live, "TimeZoneDb leaked 0 allocs");
+    return;
+}
+
+pub fn main(e: *mut Env) -> i32 ! OutOfMemory | IoError {
+    let start_live = alloc.live_allocs(&e.alloc);
+    try test_dirfd_and_file_ops(&e.fs);
+    rt.print_str("[PASS] DirFd + File extended ops (statx, sparse seek, xattr, flock, reflink, inherited_fd)\n");
+    try test_memfd_and_mapped_mem();
+    rt.print_str("[PASS] memfd_create_sealed + F_SEAL_ALL_RO + MappedMem.map_readonly\n");
+    try test_notify_ring(&mut e.alloc);
+    rt.print_str("[PASS] NotifyRing[LinearPayload] + EventFd + Epoll + rearm + destroy_with\n");
+    try test_time_and_tzif(&mut e.alloc, &e.fs);
+    rt.print_str("[PASS] unix_secs_now + utc_datetime + TimeZoneDb (TZif v2/v3 + /etc/localtime)\n");
+    try check_cond(alloc.live_allocs(&e.alloc) == start_live, "exact zero live allocs at exit");
+    rt.print_str("ALL P4 STD TESTS PASSED (0 LEAKS)!\n");
+    return 0_i32;
+}

@@ -778,6 +778,8 @@ pub struct EffectSet {
     pub is_interrupt: bool;
     pub is_naked: bool;
     pub is_export_c: bool;
+    pub is_init: bool;
+    pub is_fini: bool;
     pub is_gpu: bool;
     pub gpu_stage: GpuStage;
     pub has_gpu_local_size: bool;
@@ -786,7 +788,10 @@ pub struct EffectSet {
     pub gpu_local_z: u32;
     pub is_recursive: bool;
     pub is_hot: bool;
+    pub is_cold: bool;
     pub is_inline: bool;
+    pub is_noinline: bool;
+    pub protect_mode: u8;
     pub save_simd: bool;
     pub is_simd: bool;
     pub has_stack_limit: bool;
@@ -806,6 +811,8 @@ pub fn effect_set_empty() -> EffectSet {
         is_interrupt: false,
         is_naked: false,
         is_export_c: false,
+        is_init: false,
+        is_fini: false,
         is_gpu: false,
         gpu_stage: .Compute,
         has_gpu_local_size: false,
@@ -814,7 +821,10 @@ pub fn effect_set_empty() -> EffectSet {
         gpu_local_z: 1_u32,
         is_recursive: false,
         is_hot: false,
+        is_cold: false,
         is_inline: false,
+        is_noinline: false,
+        protect_mode: 0_u8,
         save_simd: false,
         is_simd: false,
         has_stack_limit: false,
@@ -1945,7 +1955,11 @@ impl TypeEnv {
                     try tmp.push(alloc, try self.remap_worker_ty_lazy(alloc, worker_env, base_ty_count, ty_remap, src_ps[i]));
                     i = i +% 1_usize;
                 }
-                mapped = try self.intern_fn_ptr(alloc, tmp.as_slice(), ret_m);
+                mapped = if n.flag0 {
+                    try self.intern_closure_ty(alloc, tmp.as_slice(), ret_m)
+                } else {
+                    try self.intern_fn_ptr(alloc, tmp.as_slice(), ret_m)
+                };
                 tmp.destroy(alloc);
             }
             .AnonStruct => {
@@ -2697,8 +2711,26 @@ impl TypeEnv {
         ret: TyId,
     ) -> TyId ! OutOfMemory {
         var n = ty_node_zero(.FnPtr);
+        n.flag0 = false;
         n.primary = ret;
         return try self.intern_ty_list_node(alloc, n, params);
+    }
+
+    pub fn intern_closure_ty(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        params: *[TyId],
+        ret: TyId,
+    ) -> TyId ! OutOfMemory {
+        var n = ty_node_zero(.FnPtr);
+        n.flag0 = true;
+        n.primary = ret;
+        return try self.intern_ty_list_node(alloc, n, params);
+    }
+
+    pub fn is_capturing_closure(self: *Self, id: TyId) -> bool {
+        let n = self.get(id);
+        return n.kind == .FnPtr && n.flag0;
     }
 
     pub fn intern_struct(
@@ -2920,21 +2952,66 @@ impl TypeEnv {
             _ => { return false; }
         }
     }
+}
 
+struct TyPredFrame {
+    gvals: ast.IdRange;
+    parent: u32;
+}
+
+impl TypeEnv {
     @recursive
-    pub fn contains_second_class_ref(self: *Self, id: TyId) -> bool {
+    fn ty_pred_walk(
+        self: *Self,
+        id: TyId,
+        mode: u8,
+        frames: *mut [32]TyPredFrame,
+        cur_frame: u32,
+        depth: u32,
+    ) -> bool {
+        if depth >= 32_u32 {
+            return false;
+        }
         let n = self.get(id);
         match n.kind {
-            .Borrow => { return true; }
-            .FnPtr => { return true; }
-            .Optional => { return self.contains_second_class_ref(n.primary); }
-            .Array => { return self.contains_second_class_ref(n.primary); }
-            .ErrorUnion => { return self.contains_second_class_ref(n.primary); }
+            .GenericParam => {
+                if cur_frame == 0_u32 || cur_frame > 32_u32 {
+                    return false;
+                }
+                let f = frames[(cur_frame - 1_u32).widen.[usize]()];
+                let gs = slice_id_range.[GenericVal](self.intern.gval_list.as_slice(), f.gvals);
+                let idx = n.primary.widen.[usize]();
+                if idx < gs.len && gs[idx].kind == .Ty {
+                    return self.ty_pred_walk(gs[idx].id, mode, frames, f.parent, depth +% 1_u32);
+                }
+                return false;
+            }
+            .Borrow => {
+                return mode == 0_u8 || mode == 1_u8;
+            }
+            .FnPtr => {
+                return mode == 0_u8 && n.flag0;
+            }
+            .Builtin => {
+                if n.builtin_kind == .ArenaPool || n.builtin_kind == .ArenaStr {
+                    return mode == 1_u8 || mode == 2_u8;
+                }
+                if n.builtin_kind == .Buf || n.builtin_kind == .LinearBuf {
+                    let gs = self.node_gval_list(&n);
+                    if gs.len > 0_usize && gs[0_usize].kind == .Ty {
+                        return self.ty_pred_walk(gs[0_usize].id, mode, frames, cur_frame, depth +% 1_u32);
+                    }
+                }
+                return false;
+            }
+            .Optional => { return self.ty_pred_walk(n.primary, mode, frames, cur_frame, depth +% 1_u32); }
+            .Array => { return self.ty_pred_walk(n.primary, mode, frames, cur_frame, depth +% 1_u32); }
+            .ErrorUnion => { return self.ty_pred_walk(n.primary, mode, frames, cur_frame, depth +% 1_u32); }
             .Tuple => {
                 let elems = self.node_ty_list(&n);
                 var i: usize = 0_usize;
                 while i < elems.len {
-                    if self.contains_second_class_ref(elems[i]) {
+                    if self.ty_pred_walk(elems[i], mode, frames, cur_frame, depth +% 1_u32) {
                         return true;
                     }
                     i = i +% 1_usize;
@@ -2945,7 +3022,7 @@ impl TypeEnv {
                 let fs = self.node_anon_fields(&n);
                 var i: usize = 0_usize;
                 while i < fs.len {
-                    if self.contains_second_class_ref(fs[i].ty) {
+                    if self.ty_pred_walk(fs[i].ty, mode, frames, cur_frame, depth +% 1_u32) {
                         return true;
                     }
                     i = i +% 1_usize;
@@ -2954,13 +3031,18 @@ impl TypeEnv {
             }
             .Struct => {
                 if let sm = self.get_struct(n.primary) {
-                    if sm.is_view {
+                    if (mode == 0_u8 || mode == 1_u8) && sm.is_view {
                         return true;
                     }
+                    frames[depth.widen.[usize]()] = TyPredFrame.{
+                        gvals: ast.range_new(n.list_start, n.list_len),
+                        parent: cur_frame,
+                    };
+                    let next_frame = depth +% 1_u32;
                     let fs = self.struct_fields_range(sm.fields);
                     var i: usize = 0_usize;
                     while i < fs.len {
-                        if self.contains_second_class_ref(fs[i].ty) {
+                        if self.ty_pred_walk(fs[i].ty, mode, frames, next_frame, next_frame) {
                             return true;
                         }
                         i = i +% 1_usize;
@@ -2970,10 +3052,15 @@ impl TypeEnv {
             }
             .Union => {
                 if let um = self.get_union(n.primary) {
+                    frames[depth.widen.[usize]()] = TyPredFrame.{
+                        gvals: ast.range_new(n.list_start, n.list_len),
+                        parent: cur_frame,
+                    };
+                    let next_frame = depth +% 1_u32;
                     let vs = self.union_variants_range(um.variants);
                     var i: usize = 0_usize;
                     while i < vs.len {
-                        if vs[i].has_payload && self.contains_second_class_ref(vs[i].payload) {
+                        if vs[i].has_payload && self.ty_pred_walk(vs[i].payload, mode, frames, next_frame, next_frame) {
                             return true;
                         }
                         i = i +% 1_usize;
@@ -2981,27 +3068,17 @@ impl TypeEnv {
                 }
                 return false;
             }
-            _ => { return false; }
-        }
-    }
-
-    @recursive
-    pub fn is_borrow_or_view(self: *Self, id: TyId) -> bool {
-        let n = self.get(id);
-        match n.kind {
-            .Borrow => { return true; }
-            .Builtin => {
-                return n.builtin_kind == .ArenaPool || n.builtin_kind == .ArenaStr;
-            }
-            .Struct => {
-                if let sm = self.get_struct(n.primary) {
-                    if sm.is_view {
-                        return true;
-                    }
-                    let fs = self.struct_fields_range(sm.fields);
+            .Pool => {
+                if let pm = self.get_pool(n.primary) {
+                    frames[depth.widen.[usize]()] = TyPredFrame.{
+                        gvals: ast.range_new(n.list_start, n.list_len),
+                        parent: cur_frame,
+                    };
+                    let next_frame = depth +% 1_u32;
+                    let cols = self.pool_cols_range(pm.columns);
                     var i: usize = 0_usize;
-                    while i < fs.len {
-                        if self.is_borrow_or_view(fs[i].ty) {
+                    while i < cols.len {
+                        if self.ty_pred_walk(cols[i].ty, mode, frames, next_frame, next_frame) {
                             return true;
                         }
                         i = i +% 1_usize;
@@ -3009,70 +3086,27 @@ impl TypeEnv {
                 }
                 return false;
             }
-            .Optional => { return self.is_borrow_or_view(n.primary); }
-            .Array => { return self.is_borrow_or_view(n.primary); }
-            .ErrorUnion => { return self.is_borrow_or_view(n.primary); }
-            .Tuple => {
-                let elems = self.node_ty_list(&n);
-                var i: usize = 0_usize;
-                while i < elems.len {
-                    if self.is_borrow_or_view(elems[i]) {
-                        return true;
-                    }
-                    i = i +% 1_usize;
-                }
-                return false;
-            }
-            .AnonStruct => {
-                let fs = self.node_anon_fields(&n);
-                var i: usize = 0_usize;
-                while i < fs.len {
-                    if self.is_borrow_or_view(fs[i].ty) {
-                        return true;
-                    }
-                    i = i +% 1_usize;
-                }
-                return false;
-            }
             _ => { return false; }
         }
     }
 
-    @recursive
-    pub fn contains_borrowing_value(self: *Self, id: TyId) -> bool {
-        let n = self.get(id);
-        match n.kind {
-            .Builtin => {
-                return n.builtin_kind == .ArenaPool || n.builtin_kind == .ArenaStr;
-            }
-            .Optional => { return self.contains_borrowing_value(n.primary); }
-            .Array => { return self.contains_borrowing_value(n.primary); }
-            .ErrorUnion => { return self.contains_borrowing_value(n.primary); }
-            .Tuple => {
-                let elems = self.node_ty_list(&n);
-                var i: usize = 0_usize;
-                while i < elems.len {
-                    if self.contains_borrowing_value(elems[i]) {
-                        return true;
-                    }
-                    i = i +% 1_usize;
-                }
-                return false;
-            }
-            .AnonStruct => {
-                let fs = self.node_anon_fields(&n);
-                var i: usize = 0_usize;
-                while i < fs.len {
-                    if self.contains_borrowing_value(fs[i].ty) {
-                        return true;
-                    }
-                    i = i +% 1_usize;
-                }
-                return false;
-            }
-            _ => { return false; }
-        }
+    pub fn contains_second_class_ref(self: *Self, id: TyId) -> bool {
+        var frames: [32]TyPredFrame = [TyPredFrame.{ gvals: ast.range_empty(), parent: 0_u32 }; 32];
+        return self.ty_pred_walk(id, 0_u8, &mut frames, 0_u32, 0_u32);
     }
+
+    pub fn is_borrow_or_view(self: *Self, id: TyId) -> bool {
+        var frames: [32]TyPredFrame = [TyPredFrame.{ gvals: ast.range_empty(), parent: 0_u32 }; 32];
+        return self.ty_pred_walk(id, 1_u8, &mut frames, 0_u32, 0_u32);
+    }
+
+    pub fn contains_borrowing_value(self: *Self, id: TyId) -> bool {
+        var frames: [32]TyPredFrame = [TyPredFrame.{ gvals: ast.range_empty(), parent: 0_u32 }; 32];
+        return self.ty_pred_walk(id, 2_u8, &mut frames, 0_u32, 0_u32);
+    }
+}
+
+impl TypeEnv {
 
     @recursive
     pub fn contains_id_brand(self: *Self, id: TyId) -> bool {
@@ -3606,7 +3640,11 @@ impl TypeEnv {
         let res = if !changed {
             ty
         } else if is_fn_ptr {
-            try self.intern_fn_ptr(alloc, mapped.as_slice(), new_ret)
+            if n.flag0 {
+                try self.intern_closure_ty(alloc, mapped.as_slice(), new_ret)
+            } else {
+                try self.intern_fn_ptr(alloc, mapped.as_slice(), new_ret)
+            }
         } else {
             try self.intern_tuple(alloc, mapped.as_slice())
         };
@@ -3729,6 +3767,12 @@ fn builtin_error_has_variant(b: BuiltinErrorKind, vname: *[u8]) -> bool {
                 || str.bytes_eq(vname, "PathEscape".as_bytes())
                 || str.bytes_eq(vname, "AlreadyExists".as_bytes())
                 || str.bytes_eq(vname, "InvalidInput".as_bytes())
+                || str.bytes_eq(vname, "WouldBlock".as_bytes())
+                || str.bytes_eq(vname, "TimedOut".as_bytes())
+                || str.bytes_eq(vname, "ConnectionRefused".as_bytes())
+                || str.bytes_eq(vname, "ConnectionReset".as_bytes())
+                || str.bytes_eq(vname, "BrokenPipe".as_bytes())
+                || str.bytes_eq(vname, "UnexpectedEof".as_bytes())
                 || str.bytes_eq(vname, "Other".as_bytes());
         }
     }
@@ -3937,7 +3981,7 @@ impl TypeEnv {
                 return EonLayout.{ size: 16_u64, align: 8_u64, has_niche: true };
             }
             .RawPtr => { return EonLayout.{ size: 8_u64, align: 8_u64, has_niche: true }; }
-            .FnPtr => { return EonLayout.{ size: 16_u64, align: 8_u64, has_niche: true }; }
+            .FnPtr => { return EonLayout.{ size: if n.flag0 { 16_u64 } else { 8_u64 }, align: 8_u64, has_niche: true }; }
             .Array => {
                 let el = self.eon_layout(n.primary);
                 return EonLayout.{
@@ -4082,7 +4126,7 @@ impl TypeEnv {
                 return OptNiche.{ kind: .SliceMaxLen, size: 0_usize, sentinel: 0_u64 };
             }
             .RawPtr => { return OptNiche.{ kind: .NullPtr, size: 0_usize, sentinel: 0_u64 }; }
-            .FnPtr => { return OptNiche.{ kind: .FatPtrNullFirst, size: 0_usize, sentinel: 0_u64 }; }
+            .FnPtr => { return OptNiche.{ kind: if n.flag0 { .FatPtrNullFirst } else { .NullPtr }, size: 0_usize, sentinel: 0_u64 }; }
             _ => { return none; }
         }
         return none;
@@ -4143,6 +4187,8 @@ impl TypeEnv {
             .ArenaStr => { return Layout.{ size: 16_usize, align: 8_usize }; }
             .GpuBuf => { return Layout.{ size: 16_usize, align: 8_usize }; }
             .GpuImage2D => { return Layout.{ size: 16_usize, align: 8_usize }; }
+            .GpuImage2DArray => { return Layout.{ size: 16_usize, align: 8_usize }; }
+            .GpuImageCube => { return Layout.{ size: 16_usize, align: 8_usize }; }
             .Ordering => { return Layout.{ size: 4_usize, align: 4_usize }; }
             .IdBrand => { return Layout.{ size: 4_usize, align: 4_usize }; }
             .GenId => { return Layout.{ size: 8_usize, align: 4_usize }; }
@@ -4367,7 +4413,7 @@ impl TypeEnv {
             .VirtAddr => { return Layout.{ size: 8_usize, align: 8_usize }; }
             .DmaAddr => { return Layout.{ size: 8_usize, align: 8_usize }; }
             .RawPtr => { return Layout.{ size: 8_usize, align: 8_usize }; }
-            .FnPtr => { return Layout.{ size: 16_usize, align: 8_usize }; }
+            .FnPtr => { return Layout.{ size: if n.flag0 { 16_usize } else { 8_usize }, align: 8_usize }; }
             .Str => { return Layout.{ size: 16_usize, align: 8_usize }; }
             .Dyn => { return Layout.{ size: 16_usize, align: 8_usize }; }
             .Borrow => {
@@ -4651,6 +4697,8 @@ fn write_builtin_prefix_arged(
         .Atomic => { try out.push_str_grow(alloc, "Atomic["); return true; }
         .GpuBuf => { try out.push_str_grow(alloc, "GpuBuf["); return true; }
         .GpuImage2D => { try out.push_str_grow(alloc, "GpuImage2D["); return true; }
+        .GpuImage2DArray => { try out.push_str_grow(alloc, "GpuImage2DArray["); return true; }
+        .GpuImageCube => { try out.push_str_grow(alloc, "GpuImageCube["); return true; }
         .MmioReg => { try out.push_str_grow(alloc, "MmioReg["); return true; }
         .ArenaPool => { try out.push_str_grow(alloc, "ArenaPool["); return true; }
         .SlotPool => { try out.push_str_grow(alloc, "SlotPool["); return true; }
@@ -4818,7 +4866,7 @@ impl TypeEnv {
                 try out.push_byte_grow(alloc, b')');
             }
             .FnPtr => {
-                try out.push_str_grow(alloc, "fn(");
+                try out.push_str_grow(alloc, if n.flag0 { "closure(" } else { "fn(" });
                 let ps = self.node_ty_list(n);
                 var i: usize = 0_usize;
                 while i < ps.len {
@@ -5044,7 +5092,7 @@ impl TypeEnv {
                 try out.push_byte_grow(alloc, b')');
             }
             .FnPtr => {
-                try out.push_str_grow(alloc, "fn(");
+                try out.push_str_grow(alloc, if n.flag0 { "closure(" } else { "fn(" });
                 let ps = self.node_ty_list(&n);
                 var i: usize = 0_usize;
                 while i < ps.len {
@@ -5882,6 +5930,380 @@ fn resolve_builtin_type(
     }
 }
 
+pub fn validate_builtin_container_elem(
+    alloc: *mut AllocCap,
+    env: *TypeEnv,
+    bk: resolve.BuiltinKind,
+    gargs: *[GenericVal],
+    sp: span.Span,
+    diags: *mut diag.DiagBag,
+) -> !OutOfMemory {
+    if (bk != .Buf && bk != .LinearBuf) || gargs.len == 0_usize || gargs[0_usize].kind != .Ty {
+        return;
+    }
+    let elem = gargs[0_usize].id;
+    if bk == .Buf && env.is_linear(elem) {
+        _ = try diags.emit_error(
+            alloc, diag.E0326, sp, "linear element type cannot be stored in `Buf[T]`; use `LinearBuf[T]` with `.drain()`",
+        );
+    } else if env.contains_second_class_ref(elem) {
+        let msg = if bk == .LinearBuf {
+            "second-class reference or closure cannot be stored in `LinearBuf[T]`"
+        } else {
+            "second-class reference or closure cannot be stored in `Buf[T]`"
+        };
+        _ = try diags.emit_error(alloc, diag.E0310, sp, msg);
+    } else if env.contains_borrowing_value(elem) {
+        let msg = if bk == .LinearBuf {
+            "borrowing value cannot be stored in `LinearBuf[T]`"
+        } else {
+            "borrowing value cannot be stored in `Buf[T]`"
+        };
+        _ = try diags.emit_error(alloc, diag.E0311, sp, msg);
+    }
+    return;
+}
+
+pub fn validate_atomic_elem(
+    alloc: *mut AllocCap,
+    env: *TypeEnv,
+    gargs: *[GenericVal],
+    sp: span.Span,
+    interner: *span.SymInterner,
+    diags: *mut diag.DiagBag,
+) -> !OutOfMemory {
+    if gargs.len == 0_usize || gargs[0_usize].kind != .Ty {
+        return;
+    }
+    let elem = gargs[0_usize].id;
+    let en = env.get(elem);
+    var lock_free = en.kind == .Bool
+        || en.kind == .PhysAddr
+        || en.kind == .VirtAddr
+        || en.kind == .GenericParam
+        || en.kind == .Error;
+    if en.kind == .Int {
+        let b = if en.flag1 { 64_u8 } else { en.u8_val };
+        lock_free = b == 8_u8 || b == 16_u8 || b == 32_u8 || b == 64_u8;
+    }
+    if !lock_free {
+        var msg = try str.StrBuf.init(alloc, 128_usize);
+        errdefer msg.destroy(alloc);
+        try msg.push_str_grow(alloc, "`Atomic[");
+        try env.format_ty_short(alloc, elem, interner, &mut msg);
+        try msg.push_str_grow(
+            alloc,
+            "]` is not hardware lock-free (allowed: bool, u8..u64, usize, i8..i64, isize, PhysAddr, VirtAddr)",
+        );
+        _ = try diags.emit_error_bytes(alloc, diag.E0610, sp, msg.as_bytes());
+        msg.destroy(alloc);
+    }
+    return;
+}
+
+@recursive
+fn validate_instantiated_ty_inner(
+    alloc: *mut AllocCap,
+    env: *mut TypeEnv,
+    ty: TyId,
+    sp: span.Span,
+    interner: *span.SymInterner,
+    diags: *mut diag.DiagBag,
+    seen: *mut [16]TyId,
+    seen_len: usize,
+    depth: u32,
+) -> !OutOfMemory {
+    if depth >= 16_u32 || ty == TY_NONE || ty == TY_ERROR {
+        return;
+    }
+    var si: usize = 0_usize;
+    while si < seen_len && si < 16_usize {
+        if seen[si] == ty {
+            return;
+        }
+        si = si +% 1_usize;
+    }
+    var next_seen = seen_len;
+    if next_seen < 16_usize {
+        seen[next_seen] = ty;
+        next_seen = next_seen +% 1_usize;
+    }
+    let n = env.get(ty);
+    match n.kind {
+        .Struct => {
+            if n.list_len > 0_u32 {
+                var has_sm = false;
+                var is_view = false;
+                var fields_range = ast.range_empty();
+                if let sm = env.get_struct(n.primary) {
+                    has_sm = true;
+                    is_view = sm.is_view;
+                    fields_range = sm.fields;
+                }
+                if has_sm {
+                    var gargs = try col.DynBuf.[GenericVal].init(alloc, n.list_len.widen.[usize]() +% 1_usize);
+                    errdefer gargs.destroy(alloc);
+                    try gargs.push_slice(alloc, env.node_gval_list(&n));
+                    var raw_ftys = try col.DynBuf.[TyId].init(alloc, fields_range.len.widen.[usize]() +% 1_usize);
+                    errdefer raw_ftys.destroy(alloc);
+                    let sfs = env.struct_fields_range(fields_range);
+                    var fi: usize = 0_usize;
+                    while fi < sfs.len {
+                        try raw_ftys.push(alloc, sfs[fi].ty);
+                        fi = fi +% 1_usize;
+                    }
+                    let start_diags = diags.count();
+                    let rfs = raw_ftys.as_slice();
+                    let gs = gargs.as_slice();
+                    var i: usize = 0_usize;
+                    while i < rfs.len {
+                        let raw_ft = rfs[i];
+                        let sub_ft = try env.subst_ty_intern(alloc, raw_ft, gs);
+                        if sub_ft != raw_ft {
+                            let before = diags.count();
+                            try validate_instantiated_ty_inner(
+                                alloc, env, sub_ft, sp, interner, diags, seen, next_seen, depth +% 1_u32,
+                            );
+                            if diags.count() == before {
+                                if is_view {
+                                    try validate_view_struct_field_ty(alloc, env, sub_ft, sp, diags);
+                                } else {
+                                    try validate_aggregate_field_ty(alloc, env, sub_ft, sp, "struct field", diags);
+                                }
+                            }
+                            if diags.count() > start_diags {
+                                break;
+                            }
+                        }
+                        i = i +% 1_usize;
+                    }
+                    raw_ftys.destroy(alloc);
+                    gargs.destroy(alloc);
+                }
+            }
+        }
+        .Union => {
+            if n.list_len > 0_u32 {
+                var has_um = false;
+                var vars_range = ast.range_empty();
+                if let um = env.get_union(n.primary) {
+                    has_um = true;
+                    vars_range = um.variants;
+                }
+                if has_um {
+                    var gargs = try col.DynBuf.[GenericVal].init(alloc, n.list_len.widen.[usize]() +% 1_usize);
+                    errdefer gargs.destroy(alloc);
+                    try gargs.push_slice(alloc, env.node_gval_list(&n));
+                    var raw_pts = try col.DynBuf.[TyId].init(alloc, vars_range.len.widen.[usize]() +% 1_usize);
+                    errdefer raw_pts.destroy(alloc);
+                    let uvs = env.union_variants_range(vars_range);
+                    var vi: usize = 0_usize;
+                    while vi < uvs.len {
+                        if uvs[vi].has_payload {
+                            try raw_pts.push(alloc, uvs[vi].payload);
+                        }
+                        vi = vi +% 1_usize;
+                    }
+                    let start_diags = diags.count();
+                    let rps = raw_pts.as_slice();
+                    let gs = gargs.as_slice();
+                    var i: usize = 0_usize;
+                    while i < rps.len {
+                        let raw_pt = rps[i];
+                        let sub_pt = try env.subst_ty_intern(alloc, raw_pt, gs);
+                        if sub_pt != raw_pt {
+                            let before = diags.count();
+                            try validate_instantiated_ty_inner(
+                                alloc, env, sub_pt, sp, interner, diags, seen, next_seen, depth +% 1_u32,
+                            );
+                            if diags.count() == before {
+                                try validate_aggregate_field_ty(alloc, env, sub_pt, sp, "union variant", diags);
+                            }
+                            if diags.count() > start_diags {
+                                break;
+                            }
+                        }
+                        i = i +% 1_usize;
+                    }
+                    raw_pts.destroy(alloc);
+                    gargs.destroy(alloc);
+                }
+            }
+        }
+        .Pool => {
+            if n.list_len > 0_u32 {
+                var has_pm = false;
+                var cols_range = ast.range_empty();
+                if let pm = env.get_pool(n.primary) {
+                    has_pm = true;
+                    cols_range = pm.columns;
+                }
+                if has_pm {
+                    var gargs = try col.DynBuf.[GenericVal].init(alloc, n.list_len.widen.[usize]() +% 1_usize);
+                    errdefer gargs.destroy(alloc);
+                    try gargs.push_slice(alloc, env.node_gval_list(&n));
+                    var raw_cts = try col.DynBuf.[TyId].init(alloc, cols_range.len.widen.[usize]() +% 1_usize);
+                    errdefer raw_cts.destroy(alloc);
+                    let pcs = env.pool_cols_range(cols_range);
+                    var ci: usize = 0_usize;
+                    while ci < pcs.len {
+                        try raw_cts.push(alloc, pcs[ci].ty);
+                        ci = ci +% 1_usize;
+                    }
+                    let start_diags = diags.count();
+                    let rcs = raw_cts.as_slice();
+                    let gs = gargs.as_slice();
+                    var i: usize = 0_usize;
+                    while i < rcs.len {
+                        let raw_ct = rcs[i];
+                        let sub_ct = try env.subst_ty_intern(alloc, raw_ct, gs);
+                        if sub_ct != raw_ct {
+                            let before = diags.count();
+                            try validate_instantiated_ty_inner(
+                                alloc, env, sub_ct, sp, interner, diags, seen, next_seen, depth +% 1_u32,
+                            );
+                            if diags.count() == before {
+                                try validate_aggregate_field_ty(alloc, env, sub_ct, sp, "pool column", diags);
+                            }
+                            if diags.count() > start_diags {
+                                break;
+                            }
+                        }
+                        i = i +% 1_usize;
+                    }
+                    raw_cts.destroy(alloc);
+                    gargs.destroy(alloc);
+                }
+            }
+        }
+        .Builtin => {
+            if n.list_len > 0_u32 {
+                var gargs = try col.DynBuf.[GenericVal].init(alloc, n.list_len.widen.[usize]() +% 1_usize);
+                errdefer gargs.destroy(alloc);
+                try gargs.push_slice(alloc, env.node_gval_list(&n));
+                let gs = gargs.as_slice();
+                if n.builtin_kind == .Buf || n.builtin_kind == .LinearBuf {
+                    let before = diags.count();
+                    try validate_builtin_container_elem(alloc, env, n.builtin_kind, gs, sp, diags);
+                    if diags.count() == before && gs.len > 0_usize && gs[0_usize].kind == .Ty {
+                        try validate_instantiated_ty_inner(
+                            alloc, env, gs[0_usize].id, sp, interner, diags, seen, next_seen, depth +% 1_u32,
+                        );
+                    }
+                } else if n.builtin_kind == .Atomic {
+                    try validate_atomic_elem(alloc, env, gs, sp, interner, diags);
+                } else if n.builtin_kind == .ArenaPool || n.builtin_kind == .SlotPool {
+                    if gs.len > 0_usize && gs[0_usize].kind == .Ty {
+                        try validate_instantiated_ty_inner(
+                            alloc, env, gs[0_usize].id, sp, interner, diags, seen, next_seen, depth +% 1_u32,
+                        );
+                    }
+                }
+                gargs.destroy(alloc);
+            }
+        }
+        .Optional => {
+            try validate_instantiated_ty_inner(alloc, env, n.primary, sp, interner, diags, seen, next_seen, depth +% 1_u32);
+        }
+        .ErrorUnion => {
+            try validate_instantiated_ty_inner(alloc, env, n.primary, sp, interner, diags, seen, next_seen, depth +% 1_u32);
+        }
+        .Borrow => {
+            if n.borrow_kind != .Str {
+                try validate_instantiated_ty_inner(alloc, env, n.primary, sp, interner, diags, seen, next_seen, depth +% 1_u32);
+            }
+        }
+        .RawPtr => {
+            try validate_instantiated_ty_inner(alloc, env, n.primary, sp, interner, diags, seen, next_seen, depth +% 1_u32);
+        }
+        .Array => {
+            let elem_ty = n.primary;
+            let before = diags.count();
+            if env.contains_second_class_ref(elem_ty) {
+                _ = try diags.emit_error(
+                    alloc, diag.E0310, sp, "second-class reference or closure cannot be stored inside an array `[N]T`",
+                );
+            } else if env.contains_borrowing_value(elem_ty) {
+                _ = try diags.emit_error(
+                    alloc, diag.E0311, sp, "borrowing value cannot be stored inside an array `[N]T`",
+                );
+            } else if env.contains_id_brand(elem_ty) {
+                _ = try diags.emit_error(
+                    alloc, diag.E0332, sp, "branded `Id[p]` cannot be stored inside an array `[N]T`",
+                );
+            }
+            if diags.count() == before {
+                try validate_instantiated_ty_inner(alloc, env, elem_ty, sp, interner, diags, seen, next_seen, depth +% 1_u32);
+            }
+        }
+        .Tuple => {
+            var elems = try col.DynBuf.[TyId].init(alloc, n.list_len.widen.[usize]() +% 1_usize);
+            errdefer elems.destroy(alloc);
+            try elems.push_slice(alloc, env.node_ty_list(&n));
+            let es = elems.as_slice();
+            var i: usize = 0_usize;
+            while i < es.len {
+                try validate_instantiated_ty_inner(alloc, env, es[i], sp, interner, diags, seen, next_seen, depth +% 1_u32);
+                i = i +% 1_usize;
+            }
+            elems.destroy(alloc);
+        }
+        .AnonStruct => {
+            var ftys = try col.DynBuf.[TyId].init(alloc, n.list_len.widen.[usize]() +% 1_usize);
+            errdefer ftys.destroy(alloc);
+            let fs = env.node_anon_fields(&n);
+            var fi: usize = 0_usize;
+            while fi < fs.len {
+                try ftys.push(alloc, fs[fi].ty);
+                fi = fi +% 1_usize;
+            }
+            let start_diags = diags.count();
+            let fts = ftys.as_slice();
+            var i: usize = 0_usize;
+            while i < fts.len {
+                let before = diags.count();
+                try validate_aggregate_field_ty(alloc, env, fts[i], sp, "inline struct field", diags);
+                if diags.count() == before {
+                    try validate_instantiated_ty_inner(alloc, env, fts[i], sp, interner, diags, seen, next_seen, depth +% 1_u32);
+                }
+                if diags.count() > start_diags {
+                    break;
+                }
+                i = i +% 1_usize;
+            }
+            ftys.destroy(alloc);
+        }
+        .FnPtr => {
+            var ptys = try col.DynBuf.[TyId].init(alloc, n.list_len.widen.[usize]() +% 1_usize);
+            errdefer ptys.destroy(alloc);
+            try ptys.push_slice(alloc, env.node_ty_list(&n));
+            let ps = ptys.as_slice();
+            var i: usize = 0_usize;
+            while i < ps.len {
+                try validate_instantiated_ty_inner(alloc, env, ps[i], sp, interner, diags, seen, next_seen, depth +% 1_u32);
+                i = i +% 1_usize;
+            }
+            try validate_instantiated_ty_inner(alloc, env, n.primary, sp, interner, diags, seen, next_seen, depth +% 1_u32);
+            ptys.destroy(alloc);
+        }
+        _ => {}
+    }
+    return;
+}
+
+pub fn validate_instantiated_ty(
+    alloc: *mut AllocCap,
+    env: *mut TypeEnv,
+    ty: TyId,
+    sp: span.Span,
+    interner: *span.SymInterner,
+    diags: *mut diag.DiagBag,
+) -> !OutOfMemory {
+    var seen: [16]TyId = [TY_NONE; 16];
+    try validate_instantiated_ty_inner(alloc, env, ty, sp, interner, diags, &mut seen, 0_usize, 0_u32);
+    return;
+}
+
 @recursive
 fn resolve_builtin_generic_type(
     alloc: *mut AllocCap,
@@ -5902,43 +6324,10 @@ fn resolve_builtin_generic_type(
         alloc, generics_range, mod_id, ctx, arena, prog, env, interner, diags, &mut gargs,
     );
     let gs = gargs.as_slice();
-    if bk == .Buf && gs.len > 0_usize && gs[0_usize].kind == .Ty {
-        let elem = gs[0_usize].id;
-        if env.is_linear(elem) {
-            _ = try diags.emit_error(
-                alloc, diag.E0326, sp, "linear element type cannot be stored in `Buf[T]`; use `LinearBuf[T]` with `.drain()`",
-            );
-        } else if env.contains_second_class_ref(elem) {
-            _ = try diags.emit_error(
-                alloc, diag.E0310, sp, "second-class reference or closure cannot be stored in `Buf[T]`",
-            );
-        } else if env.contains_borrowing_value(elem) {
-            _ = try diags.emit_error(alloc, diag.E0311, sp, "borrowing value cannot be stored in `Buf[T]`");
-        }
-    } else if bk == .Atomic && gs.len > 0_usize && gs[0_usize].kind == .Ty {
-        let elem = gs[0_usize].id;
-        let en = env.get(elem);
-        var lock_free = en.kind == .Bool
-            || en.kind == .PhysAddr
-            || en.kind == .VirtAddr
-            || en.kind == .GenericParam
-            || en.kind == .Error;
-        if en.kind == .Int {
-            let b = if en.flag1 { 64_u8 } else { en.u8_val };
-            lock_free = b == 8_u8 || b == 16_u8 || b == 32_u8 || b == 64_u8;
-        }
-        if !lock_free {
-            var msg = try str.StrBuf.init(alloc, 128_usize);
-            errdefer msg.destroy(alloc);
-            try msg.push_str_grow(alloc, "`Atomic[");
-            try env.format_ty_short(alloc, elem, interner, &mut msg);
-            try msg.push_str_grow(
-                alloc,
-                "]` is not hardware lock-free (allowed: bool, u8..u64, usize, i8..i64, isize, PhysAddr, VirtAddr)",
-            );
-            _ = try diags.emit_error_bytes(alloc, diag.E0610, sp, msg.as_bytes());
-            msg.destroy(alloc);
-        }
+    if bk == .Buf || bk == .LinearBuf {
+        try validate_builtin_container_elem(alloc, env, bk, gs, sp, diags);
+    } else if bk == .Atomic {
+        try validate_atomic_elem(alloc, env, gs, sp, interner, diags);
     }
     let res = try env.intern_builtin(alloc, bk, gargs.as_slice());
     gargs.destroy(alloc);
@@ -5991,12 +6380,37 @@ fn resolve_type_path(
             }
             var res = TY_ERROR;
             match def_kind {
-                .Struct => { res = try env.intern_struct(alloc, d, gargs.as_slice()); }
-                .ExternStruct => { res = try env.intern_struct(alloc, d, gargs.as_slice()); }
-                .Pool => { res = try env.intern_pool(alloc, d, gargs.as_slice()); }
+                .Struct => {
+                    res = try env.intern_struct(alloc, d, gargs.as_slice());
+                    if gargs.len() > 0_usize {
+                        try validate_instantiated_ty(alloc, env, res, sp, interner, diags);
+                    }
+                }
+                .ExternStruct => {
+                    res = try env.intern_struct(alloc, d, gargs.as_slice());
+                    if gargs.len() > 0_usize {
+                        try validate_instantiated_ty(alloc, env, res, sp, interner, diags);
+                    }
+                }
+                .Pool => {
+                    res = try env.intern_pool(alloc, d, gargs.as_slice());
+                    if gargs.len() > 0_usize {
+                        try validate_instantiated_ty(alloc, env, res, sp, interner, diags);
+                    }
+                }
                 .Enum => { res = try env.intern_enum(alloc, d); }
-                .Union => { res = try env.intern_union(alloc, d, gargs.as_slice()); }
-                .ExternUnion => { res = try env.intern_union(alloc, d, gargs.as_slice()); }
+                .Union => {
+                    res = try env.intern_union(alloc, d, gargs.as_slice());
+                    if gargs.len() > 0_usize {
+                        try validate_instantiated_ty(alloc, env, res, sp, interner, diags);
+                    }
+                }
+                .ExternUnion => {
+                    res = try env.intern_union(alloc, d, gargs.as_slice());
+                    if gargs.len() > 0_usize {
+                        try validate_instantiated_ty(alloc, env, res, sp, interner, diags);
+                    }
+                }
                 .Bitfield => { res = try env.intern_bitfield(alloc, d); }
                 .Error => { res = try env.intern_error_set(alloc, err_src_user(d)); }
                 .TypeAlias => {
@@ -6008,6 +6422,7 @@ fn resolve_type_path(
                     }
                     if alias_gen_len > 0_u32 && gargs.len() > 0_usize {
                         res = try env.subst_ty_intern(alloc, alias_ty, gargs.as_slice());
+                        try validate_instantiated_ty(alloc, env, res, sp, interner, diags);
                     } else {
                         res = alias_ty;
                     }
@@ -6293,6 +6708,34 @@ pub fn resolve_type_expr(
 // ===========================================================================
 // Section 11: Definition & Signature Builders (`build_type_env`)
 // ===========================================================================
+
+pub fn validate_fn_ret_ty(
+    alloc: *mut AllocCap,
+    env: *TypeEnv,
+    is_view: bool,
+    ret: TyId,
+    ret_sp: span.Span,
+    diags: *mut diag.DiagBag,
+) -> !OutOfMemory {
+    if !is_view {
+        if env.contains_second_class_ref(ret) {
+            _ = try diags.emit_error(
+                alloc,
+                diag.E0310,
+                ret_sp,
+                "cannot return second-class reference or closure from a non-`view` function; mark with `view fn`",
+            );
+        } else if env.contains_borrowing_value(ret) {
+            _ = try diags.emit_error(
+                alloc,
+                diag.E0311,
+                ret_sp,
+                "cannot return borrowing value (`ArenaPool` / `ArenaStr`) from a non-`view` function",
+            );
+        }
+    }
+    return;
+}
 
 fn validate_view_struct_field_ty(
     alloc: *mut AllocCap,
@@ -7431,6 +7874,12 @@ fn resolve_iface_method(
     } else {
         TY_VOID
     };
+    let ret_sp = if m.ret_type != ast.NONE_ID {
+        if let rtn = arena.get_type(m.ret_type) { rtn.span } else { m.name.span }
+    } else {
+        m.name.span
+    };
+    try validate_fn_ret_ty(alloc, env, m.is_view, ret, ret_sp, diags);
     let effects = try parse_effect_set(
         alloc, m.attrs, m.effects, mod_id, &m_ctx, arena, prog, env, interner, diags,
     );
@@ -7672,12 +8121,49 @@ fn apply_effect_attr(
         es.is_naked = true;
     } else if str.bytes_eq(name, "extern".as_bytes()) || str.bytes_eq(name, "export_c".as_bytes()) {
         es.is_export_c = true;
+    } else if str.bytes_eq(name, "init".as_bytes()) {
+        es.is_init = true;
+    } else if str.bytes_eq(name, "fini".as_bytes()) {
+        es.is_fini = true;
     } else if str.bytes_eq(name, "recursive".as_bytes()) {
         es.is_recursive = true;
     } else if str.bytes_eq(name, "hot".as_bytes()) || str.bytes_eq(name, "specialize".as_bytes()) {
         es.is_hot = true;
+    } else if str.bytes_eq(name, "cold".as_bytes()) {
+        es.is_cold = true;
+        es.is_noinline = true;
     } else if str.bytes_eq(name, "inline".as_bytes()) {
         es.is_inline = true;
+    } else if str.bytes_eq(name, "noinline".as_bytes()) {
+        es.is_noinline = true;
+    } else if str.bytes_eq(name, "protect".as_bytes()) {
+        var mode: u8 = 1_u8;
+        let args = arena.attr_args_range(a.args);
+        if args.len > 0_usize {
+            if let e = arena.get_expr(args[0_usize].value) {
+                var ssym = span.SYM_EMPTY;
+                if e.kind == .EnumLit {
+                    ssym = e.ident.sym;
+                } else if e.kind == .Ident {
+                    ssym = e.a;
+                }
+                if ssym != span.SYM_EMPTY {
+                    let sn = interner.get(ssym);
+                    if str.bytes_eq(sn, "vm".as_bytes()) {
+                        mode = 2_u8;
+                    } else if str.bytes_eq(sn, "light".as_bytes()) {
+                        mode = 3_u8;
+                    } else if str.bytes_eq(sn, "cff".as_bytes()) {
+                        mode = 1_u8;
+                    }
+                }
+            }
+        }
+        es.protect_mode = mode;
+        if mode == 1_u8 || mode == 2_u8 {
+            es.is_noinline = true;
+            es.is_cold = true;
+        }
     } else if str.bytes_eq(name, "save_simd".as_bytes()) {
         es.save_simd = true;
     } else if str.bytes_eq(name, "simd".as_bytes()) {
@@ -7925,26 +8411,21 @@ fn resolve_fn_sig_with_parent(
     } else {
         f.name.span
     };
-    if !f.is_view {
-        if env.contains_second_class_ref(ret) {
-            _ = try diags.emit_error(
-                alloc,
-                diag.E0310,
-                ret_sp,
-                "cannot return second-class reference or closure from a non-`view` function; mark with `view fn`",
-            );
-        } else if env.contains_borrowing_value(ret) {
-            _ = try diags.emit_error(
-                alloc,
-                diag.E0311,
-                ret_sp,
-                "cannot return borrowing value (`ArenaPool` / `ArenaStr`) from a non-`view` function",
-            );
-        }
-    }
+    try validate_fn_ret_ty(alloc, env, f.is_view, ret, ret_sp, diags);
     let effects = try parse_effect_set(
         alloc, decl_attrs, f.effects, mod_id, &ctx, arena, prog, env, interner, diags,
     );
+    if effects.is_init || effects.is_fini {
+        if params.len != 0_u32 || ret != TY_VOID {
+            let attr_lbl = if effects.is_init { "`@init`" } else { "`@fini`" };
+            var msg = try str.StrBuf.init(alloc, 96_usize);
+            errdefer msg.destroy(alloc);
+            try msg.push_str_grow(alloc, attr_lbl);
+            try msg.push_str_grow(alloc, " function must take no parameters and return void");
+            _ = try diags.emit_error_bytes(alloc, diag.E0810, f.name.span, msg.as_bytes());
+            msg.destroy(alloc);
+        }
+    }
     if effects.is_export_c {
         let rn = env.get(ret);
         let bad_ret = rn.kind == .ErrorUnion
@@ -8106,6 +8587,12 @@ fn resolve_sys_sig(
     } else {
         TY_VOID
     };
+    let ret_sp = if s.ret_type != ast.NONE_ID {
+        if let rtn = arena.get_type(s.ret_type) { rtn.span } else { s.name.span }
+    } else {
+        s.name.span
+    };
+    try validate_fn_ret_ty(alloc, env, false, ret, ret_sp, diags);
     let effects = try parse_effect_set(
         alloc, decl_attrs, s.effects, mod_id, &ctx, arena, prog, env, interner, diags,
     );
@@ -8181,6 +8668,12 @@ fn resolve_extern_fn_sig(
     } else {
         TY_VOID
     };
+    let ret_sp = if ef.ret_type != ast.NONE_ID {
+        if let rtn = arena.get_type(ef.ret_type) { rtn.span } else { ef.name.span }
+    } else {
+        ef.name.span
+    };
+    try validate_fn_ret_ty(alloc, env, false, ret, ret_sp, diags);
     let effects = try parse_effect_set(
         alloc, decl_attrs, ast.range_empty(), mod_id, &ctx, arena, prog, env, interner, diags,
     );

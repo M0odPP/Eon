@@ -1,0 +1,229 @@
+module std.sandbox @hal;
+
+// Linux process sandboxing with `prctl`, `prlimit64` and seccomp-BPF. The module uses raw syscalls
+// instead of libc, on x86_64, AArch64 and RISC-V 64.
+
+@inline fn sys_nr_prctl() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 167_u64; } else { return 157_u64; } }
+@inline fn sys_nr_prlimit64() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 261_u64; } else { return 302_u64; } }
+@inline fn sys_nr_seccomp() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 277_u64; } else { return 317_u64; } }
+
+const PR_SET_DUMPABLE: u64          = 4_u64;
+const PR_SET_SECCOMP: u64           = 22_u64;
+const PR_SET_NO_NEW_PRIVS: u64      = 38_u64;
+const SECCOMP_MODE_FILTER: u64      = 2_u64;
+const SECCOMP_SET_MODE_FILTER: u64  = 1_u64;
+const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1_u64;
+const ENOSYS: i64                   = -38_i64;
+
+pub const BPF_LD_W_ABS: u16   = 0x20_u16; // BPF_LD | BPF_W | BPF_ABS
+pub const BPF_JMP_JA: u16     = 0x05_u16; // BPF_JMP | BPF_JA
+pub const BPF_JMP_JEQ_K: u16  = 0x15_u16; // BPF_JMP | BPF_JEQ | BPF_K
+pub const BPF_JMP_JSET_K: u16 = 0x45_u16; // BPF_JMP | BPF_JSET | BPF_K
+pub const BPF_RET_K: u16      = 0x06_u16; // BPF_RET | BPF_K
+
+pub const SECCOMP_RET_KILL_PROCESS: u32 = 0x80000000_u32;
+pub const SECCOMP_RET_KILL_THREAD: u32  = 0x00000000_u32;
+pub const SECCOMP_RET_TRAP: u32         = 0x00030000_u32;
+pub const SECCOMP_RET_ERRNO: u32        = 0x00050000_u32;
+pub const SECCOMP_RET_ALLOW: u32        = 0x7FFF0000_u32;
+
+// Byte offsets into the Linux `struct seccomp_data` that a filter reads: `nr` at 0, `arch` at 4,
+// and the low and high 32-bit halves of `args[idx]` at `16 + 8 * idx` and `20 + 8 * idx`.
+pub const SEC_OFF_NR: u32   = 0_u32;
+pub const SEC_OFF_ARCH: u32 = 4_u32;
+
+@inline
+pub fn sec_off_arg_lo(idx: u32) -> u32 @noalloc {
+    return 16_u32 +% (idx *% 8_u32);
+}
+
+@inline
+pub fn sec_off_arg_hi(idx: u32) -> u32 @noalloc {
+    return 20_u32 +% (idx *% 8_u32);
+}
+
+@inline
+pub fn audit_arch_current() -> u32 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        return 0xC00000B7_u32; // EM_AARCH64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE
+    } else comptime if @target_arch() == .RiscV64 {
+        return 0xC00000F3_u32; // EM_RISCV | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE
+    } else {
+        return 0xC000003E_u32; // EM_X86_64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE
+    }
+}
+
+pub enum RLimitKind : u32 {
+    Cpu    = 0,
+    FSize  = 1,
+    Data   = 2,
+    Core   = 4,
+    NProc  = 6,
+    NoFile = 7,
+    As     = 9,
+}
+
+/// Mirrors the 8-byte Linux `struct sock_filter`.
+pub extern "C" struct SockFilter {
+    pub code: u16;
+    pub jt: u8;
+    pub jf: u8;
+    pub k: u32;
+}
+
+impl SockFilter {
+    @inline
+    pub fn stmt(code: u16, k: u32) -> SockFilter @noalloc {
+        return SockFilter.{ code: code, jt: 0_u8, jf: 0_u8, k: k };
+    }
+
+    @inline
+    pub fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter @noalloc {
+        return SockFilter.{ code: code, jt: jt, jf: jf, k: k };
+    }
+}
+
+@naked
+fn syscall3(_nr: u64, _a1: u64, _a2: u64, _a3: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn syscall4(_nr: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; mv a3, a4; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; mov r10, r8; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn syscall5(_nr: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64, _a5: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; mov x4, x5; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; mv a3, a4; mv a4, a5; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; mov r10, r8; mov r8, r9; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn u64_slice_ptr(_s: *[u64]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn sock_filter_slice_ptr(_s: *[SockFilter]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+fn check_errno(rc: i64) -> !IoError @noalloc {
+    if rc >= 0_i64 {
+        return;
+    }
+    if rc == -1_i64 || rc == -13_i64 { return .PermissionDenied; }
+    if rc == -22_i64 || rc == -14_i64 { return .InvalidInput; }
+    return .Other;
+}
+
+fn rlimit_kind_u64(kind: RLimitKind) -> u64 @noalloc {
+    match kind {
+        .Cpu    => { return 0_u64; }
+        .FSize  => { return 1_u64; }
+        .Data   => { return 2_u64; }
+        .Core   => { return 4_u64; }
+        .NProc  => { return 6_u64; }
+        .NoFile => { return 7_u64; }
+        .As     => { return 9_u64; }
+    }
+}
+
+/// Sets `PR_SET_NO_NEW_PRIVS` for the calling thread. The flag cannot be cleared again. A process
+/// without `CAP_SYS_ADMIN` needs it before it can install a seccomp filter.
+pub fn set_no_new_privs() -> !IoError @noalloc {
+    let rc = syscall5(sys_nr_prctl(), PR_SET_NO_NEW_PRIVS, 1_u64, 0_u64, 0_u64, 0_u64);
+    try check_errno(rc);
+    return;
+}
+
+/// Sets `PR_SET_DUMPABLE` to 0, which disables core dumps and `ptrace` attachment by unprivileged
+/// processes.
+pub fn set_non_dumpable() -> !IoError @noalloc {
+    let rc = syscall5(sys_nr_prctl(), PR_SET_DUMPABLE, 0_u64, 0_u64, 0_u64, 0_u64);
+    try check_errno(rc);
+    return;
+}
+
+/// Sets the soft and hard limits of resource `kind` for the calling process with
+/// `prlimit64(0, resource, &rlim, NULL)`.
+pub fn set_rlimit(kind: RLimitKind, soft: u64, hard: u64) -> !IoError @noalloc {
+    let rlim: [2]u64 = [soft, hard];
+    let rc = syscall4(
+        sys_nr_prlimit64(),
+        0_u64,
+        rlimit_kind_u64(kind),
+        u64_slice_ptr(&rlim),
+        0_u64,
+    );
+    try check_errno(rc);
+    return;
+}
+
+/// Installs a classic BPF seccomp filter of 1 to 4096 instructions, and fails with `.InvalidInput`
+/// for any other length. It calls `seccomp(SECCOMP_SET_MODE_FILTER, TSYNC, &prog)`, which applies
+/// the filter to all threads of the process. On `ENOSYS` it falls back to
+/// `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)`, which has no `TSYNC` and so applies to the
+/// calling thread only. It does not call `set_no_new_privs`.
+pub fn install_seccomp_bpf(filter: *[SockFilter]) -> !IoError @noalloc {
+    if filter.len == 0_usize || filter.len > 4096_usize {
+        return .InvalidInput;
+    }
+    // `struct sock_fprog` on 64-bit Linux, 16 bytes: `+0 len: u16` followed by 6 bytes of zero
+    // padding, and `+8 filter: *SockFilter`.
+    let prog: [2]u64 = [
+        filter.len.trunc.[u16]().widen.[u64](),
+        sock_filter_slice_ptr(filter),
+    ];
+    let rc = syscall3(
+        sys_nr_seccomp(),
+        SECCOMP_SET_MODE_FILTER,
+        SECCOMP_FILTER_FLAG_TSYNC,
+        u64_slice_ptr(&prog),
+    );
+    if rc == ENOSYS {
+        let rc2 = syscall5(
+            sys_nr_prctl(),
+            PR_SET_SECCOMP,
+            SECCOMP_MODE_FILTER,
+            u64_slice_ptr(&prog),
+            0_u64,
+            0_u64,
+        );
+        try check_errno(rc2);
+        return;
+    }
+    try check_errno(rc);
+    return;
+}

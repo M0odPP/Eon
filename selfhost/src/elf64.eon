@@ -148,10 +148,16 @@ pub linear struct ElfLinkInput {
     pub needed_libs: col.DynBuf[u32];
     pub exported_syms: col.DynBuf[u32];
     pub external_syms: col.DynBuf[u32];
+    pub init_syms: col.DynBuf[u32];
+    pub fini_syms: col.DynBuf[u32];
+    pub hot_syms: col.DynBuf[u32];
+    pub cold_syms: col.DynBuf[u32];
     pub line_entries: col.DynBuf[LineEntry];
     pub debug_files: col.DynBuf[u32];
     pub debug_vars: col.DynBuf[DebugVarEntry];
     pub emit_debug_line: bool;
+    pub strip_symtab: bool;
+    pub protect_seed: u64;
     pub soname_bytes: col.DynBuf[u8];
 }
 
@@ -177,6 +183,14 @@ impl ElfLinkInput {
         errdefer exported_syms.destroy(alloc);
         let external_syms = try col.DynBuf.[u32].init(alloc, 4_usize);
         errdefer external_syms.destroy(alloc);
+        let init_syms = try col.DynBuf.[u32].init(alloc, 4_usize);
+        errdefer init_syms.destroy(alloc);
+        let fini_syms = try col.DynBuf.[u32].init(alloc, 4_usize);
+        errdefer fini_syms.destroy(alloc);
+        let hot_syms = try col.DynBuf.[u32].init(alloc, 4_usize);
+        errdefer hot_syms.destroy(alloc);
+        let cold_syms = try col.DynBuf.[u32].init(alloc, 4_usize);
+        errdefer cold_syms.destroy(alloc);
         let line_entries = try col.DynBuf.[LineEntry].init(alloc, 8_usize);
         errdefer line_entries.destroy(alloc);
         let debug_files = try col.DynBuf.[u32].init(alloc, 4_usize);
@@ -200,10 +214,16 @@ impl ElfLinkInput {
             needed_libs: needed_libs,
             exported_syms: exported_syms,
             external_syms: external_syms,
+            init_syms: init_syms,
+            fini_syms: fini_syms,
+            hot_syms: hot_syms,
+            cold_syms: cold_syms,
             line_entries: line_entries,
             debug_files: debug_files,
             debug_vars: debug_vars,
             emit_debug_line: false,
+            strip_symtab: false,
+            protect_seed: 0_u64,
             soname_bytes: soname_bytes,
         };
     }
@@ -232,10 +252,16 @@ impl ElfLinkInput {
             needed_libs,
             exported_syms,
             external_syms,
+            init_syms,
+            fini_syms,
+            hot_syms,
+            cold_syms,
             line_entries,
             debug_files,
             debug_vars,
             emit_debug_line: _,
+            strip_symtab: _,
+            protect_seed: _,
             soname_bytes,
         } = self;
         text.destroy(alloc);
@@ -248,6 +274,10 @@ impl ElfLinkInput {
         needed_libs.destroy(alloc);
         exported_syms.destroy(alloc);
         external_syms.destroy(alloc);
+        init_syms.destroy(alloc);
+        fini_syms.destroy(alloc);
+        hot_syms.destroy(alloc);
+        cold_syms.destroy(alloc);
         line_entries.destroy(alloc);
         debug_files.destroy(alloc);
         debug_vars.destroy(alloc);
@@ -358,6 +388,8 @@ const SHT_RELA: u32 = 4_u32;
 const SHT_DYNAMIC: u32 = 6_u32;
 const SHT_NOBITS: u32 = 8_u32;
 const SHT_DYNSYM: u32 = 11_u32;
+const SHT_INIT_ARRAY: u32 = 14_u32;
+const SHT_FINI_ARRAY: u32 = 15_u32;
 const SHT_GNU_HASH: u32 = 0x6FFFFFF6_u32;
 
 const SHF_WRITE: u64 = 0x1_u64;
@@ -500,6 +532,10 @@ const DT_SYMENT: i64 = 11_i64;
 const DT_SONAME: i64 = 14_i64;
 const DT_PLTREL: i64 = 20_i64;
 const DT_JMPREL: i64 = 23_i64;
+const DT_INIT_ARRAY: i64 = 25_i64;
+const DT_FINI_ARRAY: i64 = 26_i64;
+const DT_INIT_ARRAYSZ: i64 = 27_i64;
+const DT_FINI_ARRAYSZ: i64 = 28_i64;
 const DT_FLAGS: i64 = 30_i64;
 const DT_GNU_HASH: i64 = 0x6FFFFEF5_i64;
 const DT_RELACOUNT: i64 = 0x6FFFFFF9_i64;
@@ -1696,7 +1732,9 @@ fn is_synthetic_sym(interner: *span.SymInterner, sym: u32) -> bool {
         || str.bytes_eq(b, "__eon_rela_dyn_start".as_bytes())
         || str.bytes_eq(b, "__eon_rela_dyn_end".as_bytes())
         || str.bytes_eq(b, "__eon_tdata_start".as_bytes())
-        || str.bytes_eq(b, "__eon_tdata_end".as_bytes());
+        || str.bytes_eq(b, "__eon_tdata_end".as_bytes())
+        || str.bytes_eq(b, "__eon_text_start".as_bytes())
+        || str.bytes_eq(b, "__eon_text_end".as_bytes());
 }
 
 fn maybe_insert_synthetic(
@@ -1715,6 +1753,56 @@ fn maybe_insert_synthetic(
     return;
 }
 
+pub const TEXT_HASH_MASK: u64 = 0x517CC1B727220A95_u64;
+
+pub fn compute_text_integrity_hash(bytes: *[u8]) -> u64 {
+    var h: u64 = 0xCBF29CE484222325_u64;
+    let prime: u64 = 0x00000100000001B3_u64;
+    var i: usize = 0_usize;
+    while i < bytes.len {
+        h = (h ^ bytes[i].widen.[u64]()) *% prime;
+        i = i +% 1_usize;
+    }
+    h = h ^ (h >> 30_u64);
+    h = h *% 0xBF58476D1CE4E5B9_u64;
+    h = h ^ (h >> 27_u64);
+    h = h *% 0x94D049BB133111EB_u64;
+    h = h ^ (h >> 31_u64);
+    return h;
+}
+
+fn patch_text_expected_hash(
+    input: *ElfLinkInput,
+    scratch: *mut RelocScratch,
+    interner: *span.SymInterner,
+) {
+    let sid = interner.lookup("__eon_text_expected_hash".as_bytes()) orelse { return; };
+    let syms = input.symbols.as_slice();
+    var si: usize = 0_usize;
+    while si < syms.len {
+        let s = syms[si];
+        if s.name_sym == sid && s.section == .Rodata {
+            let off = s.offset.trunc.[usize]();
+            let masked = compute_text_integrity_hash(scratch.text.as_slice()) ^ TEXT_HASH_MASK;
+            let ro = scratch.rodata.as_mut_slice();
+            if off +% 8_usize <= ro.len {
+                var bi: usize = 0_usize;
+                while bi < 8_usize {
+                    let sh = ((bi *% 8_usize).widen.[u64]()) & 63_u64;
+                    let widx = off +% bi;
+                    if widx < ro.len {
+                        ro[widx] = ((masked >> sh) & 0xFF_u64).trunc.[u8]();
+                    }
+                    bi = bi +% 1_usize;
+                }
+            }
+            return;
+        }
+        si = si +% 1_usize;
+    }
+    return;
+}
+
 fn insert_synthetic_symbols(
     alloc: *mut AllocCap,
     interner: *span.SymInterner,
@@ -1724,12 +1812,16 @@ fn insert_synthetic_symbols(
     rela_dyn_end: u64,
     tdata_start: u64,
     tdata_len: u64,
+    text_start: u64,
+    text_len: u64,
 ) -> !OutOfMemory {
     try maybe_insert_synthetic(alloc, interner, sym_vaddrs, "__eon_ehdr_start", ehdr_start);
     try maybe_insert_synthetic(alloc, interner, sym_vaddrs, "__eon_rela_dyn_start", rela_dyn_start);
     try maybe_insert_synthetic(alloc, interner, sym_vaddrs, "__eon_rela_dyn_end", rela_dyn_end);
     try maybe_insert_synthetic(alloc, interner, sym_vaddrs, "__eon_tdata_start", tdata_start);
     try maybe_insert_synthetic(alloc, interner, sym_vaddrs, "__eon_tdata_end", tdata_start +% tdata_len);
+    try maybe_insert_synthetic(alloc, interner, sym_vaddrs, "__eon_text_start", text_start);
+    try maybe_insert_synthetic(alloc, interner, sym_vaddrs, "__eon_text_end", text_start +% text_len);
     return;
 }
 
@@ -2361,6 +2453,33 @@ fn append_debug_and_symtab_sections(
 ) -> SymtabTailInfo ! OutOfMemory {
     let dbg = try append_dwarf5_sections(alloc, out, input, text_vaddr, text_len, shstrtab, interner);
 
+    if input.strip_symtab {
+        let shn_shstrtab = (try push_cstr(shstrtab, alloc, ".shstrtab".as_bytes())).trunc.[u32]();
+        let shstrtab_off = out.len();
+        try out.push_slice(alloc, shstrtab.as_slice());
+
+        try pad_to(out, alloc, 8_usize);
+        let shdr_off = out.len();
+
+        if dbg.has_debug {
+            try shdrs.push(alloc, Shdr.{ name: dbg.shn_abbrev, kind: SHT_PROGBITS, flags: 0_u64, addr: 0_u64, offset: dbg.abbrev_off.widen.[u64](), size: dbg.abbrev_len.widen.[u64](), link: 0_u32, info: 0_u32, addralign: 1_u64, entsize: 0_u64 });
+            try shdrs.push(alloc, Shdr.{ name: dbg.shn_info, kind: SHT_PROGBITS, flags: 0_u64, addr: 0_u64, offset: dbg.info_off.widen.[u64](), size: dbg.info_len.widen.[u64](), link: 0_u32, info: 0_u32, addralign: 1_u64, entsize: 0_u64 });
+            try shdrs.push(alloc, Shdr.{ name: dbg.shn_line, kind: SHT_PROGBITS, flags: 0_u64, addr: 0_u64, offset: dbg.line_off.widen.[u64](), size: dbg.line_len.widen.[u64](), link: 0_u32, info: 0_u32, addralign: 1_u64, entsize: 0_u64 });
+        }
+
+        let shstrtab_idx = shdrs.len().trunc.[u16]();
+        try shdrs.push(alloc, Shdr.{ name: shn_shstrtab, kind: SHT_STRTAB, flags: 0_u64, addr: 0_u64, offset: shstrtab_off.widen.[u64](), size: shstrtab.len().widen.[u64](), link: 0_u32, info: 0_u32, addralign: 1_u64, entsize: 0_u64 });
+
+        let sh_slice = shdrs.as_slice();
+        var si: usize = 0_usize;
+        while si < sh_slice.len {
+            let entry = sh_slice[si];
+            try write_shdr(out, alloc, &entry);
+            si = si +% 1_usize;
+        }
+        return SymtabTailInfo.{ shdr_off: shdr_off, shstrtab_idx: shstrtab_idx };
+    }
+
     var strtab = try col.DynBuf.[u8].init(alloc, 64_usize);
     errdefer strtab.destroy(alloc);
     try strtab.push(alloc, 0_u8);
@@ -2744,6 +2863,10 @@ linear struct DynPlan {
     has_tdata: bool;
     has_tbss: bool;
     has_data_rel_ro: bool;
+    has_init_array: bool;
+    has_fini_array: bool;
+    init_array_len: usize;
+    fini_array_len: usize;
     has_data: bool;
     has_bss: bool;
     nbuckets: u32;
@@ -2807,6 +2930,10 @@ impl DynPlan {
             has_tdata: false,
             has_tbss: false,
             has_data_rel_ro: false,
+            has_init_array: false,
+            has_fini_array: false,
+            init_array_len: 0_usize,
+            fini_array_len: 0_usize,
             has_data: false,
             has_bss: false,
             nbuckets: 1_u32,
@@ -2848,6 +2975,10 @@ impl DynPlan {
             has_tdata: _,
             has_tbss: _,
             has_data_rel_ro: _,
+            has_init_array: _,
+            has_fini_array: _,
+            init_array_len: _,
+            fini_array_len: _,
             has_data: _,
             has_bss: _,
             nbuckets: _,
@@ -3007,6 +3138,10 @@ fn assign_dyn_shndx(input: *ElfLinkInput, plan: *mut DynPlan) {
     plan.has_tdata = !input.tdata.is_empty() || has_sym_or_reloc_in(input, .Tdata);
     plan.has_tbss = input.tbss_size > 0_u64 || has_sym_or_reloc_in(input, .Tbss);
     plan.has_data_rel_ro = !input.data_rel_ro.is_empty() || has_sym_or_reloc_in(input, .DataRelRo);
+    plan.has_init_array = !input.init_syms.is_empty();
+    plan.has_fini_array = !input.fini_syms.is_empty();
+    plan.init_array_len = input.init_syms.len() *% 8_usize;
+    plan.fini_array_len = input.fini_syms.len() *% 8_usize;
     plan.has_data = !input.data.is_empty() || has_sym_or_reloc_in(input, .Data);
     plan.has_bss = input.bss_size > 0_u64 || has_sym_or_reloc_in(input, .Bss);
 
@@ -3038,6 +3173,12 @@ fn assign_dyn_shndx(input: *ElfLinkInput, plan: *mut DynPlan) {
     }
     if plan.has_data_rel_ro {
         plan.sec_indices.data_rel_ro = next;
+        next = next +% 1_u16;
+    }
+    if plan.has_init_array {
+        next = next +% 1_u16;
+    }
+    if plan.has_fini_array {
         next = next +% 1_u16;
     }
     next = next +% 1_u16; // .dynamic
@@ -3159,6 +3300,7 @@ fn build_dynstr_and_counts(
         ri = ri +% 1_usize;
     }
 
+    plan.relacount = plan.relacount +% input.init_syms.len() +% input.fini_syms.len();
     plan.rela_dyn_count = plan.relacount +% plan.non_rel_rela_dyn_count;
     plan.rela_dyn_len = plan.rela_dyn_count *% RELA_SIZE;
     plan.rela_plt_len = exts.len *% RELA_SIZE;
@@ -3166,6 +3308,12 @@ fn build_dynstr_and_counts(
     var tags = plan.needed_str_offs.len() +% 8_usize; // 7 core + DT_NULL
     if plan.has_soname {
         tags = tags +% 1_usize;
+    }
+    if plan.has_init_array {
+        tags = tags +% 2_usize;
+    }
+    if plan.has_fini_array {
+        tags = tags +% 2_usize;
     }
     if plan.has_plt {
         tags = tags +% 4_usize;
@@ -3199,6 +3347,8 @@ struct DynLayout {
     seg2_off: usize;
     tdata_off: usize;
     data_rel_ro_off: usize;
+    init_array_off: usize;
+    fini_array_off: usize;
     dynamic_off: usize;
     got_off: usize;
     relro_size: usize;
@@ -3224,6 +3374,20 @@ fn fill_dyn_seg2_layout(input: *ElfLinkInput, plan: *DynPlan, lay: *mut DynLayou
         cur = align_up(cur, 16_usize);
         lay.data_rel_ro_off = cur;
         cur = cur +% input.data_rel_ro.len();
+    }
+
+    lay.init_array_off = cur;
+    if plan.has_init_array {
+        cur = align_up(cur, 8_usize);
+        lay.init_array_off = cur;
+        cur = cur +% plan.init_array_len;
+    }
+
+    lay.fini_array_off = cur;
+    if plan.has_fini_array {
+        cur = align_up(cur, 8_usize);
+        lay.fini_array_off = cur;
+        cur = cur +% plan.fini_array_len;
     }
 
     cur = align_up(cur, 16_usize);
@@ -3343,6 +3507,8 @@ fn compute_dyn_layout(input: *ElfLinkInput, plan: *DynPlan) -> DynLayout {
         seg2_off: 0_usize,
         tdata_off: 0_usize,
         data_rel_ro_off: 0_usize,
+        init_array_off: 0_usize,
+        fini_array_off: 0_usize,
         dynamic_off: 0_usize,
         got_off: 0_usize,
         relro_size: 0_usize,
@@ -3429,6 +3595,8 @@ fn apply_dyn_relocs(
     ext_plt_vaddr: *col.HashMap[u64],
     scratch: *mut RelocScratch,
     got_bytes: *mut col.DynBuf[u8],
+    init_array_bytes: *mut col.DynBuf[u8],
+    fini_array_bytes: *mut col.DynBuf[u8],
     rela_dyn_bytes: *mut col.DynBuf[u8],
     interner: *span.SymInterner,
     err_msg: *mut str.StrBuf,
@@ -3464,6 +3632,45 @@ fn apply_dyn_relocs(
         }
         try got_index.insert(alloc, key, gi.trunc.[u32]());
         gi = gi +% 1_usize;
+    }
+
+    let inits = input.init_syms.as_slice();
+    if inits.len > 0_usize {
+        try push_zeros(init_array_bytes, alloc, inits.len *% 8_usize);
+        var ii: usize = 0_usize;
+        while ii < inits.len {
+            let sid = inits[ii];
+            let slot_vaddr = lay.init_array_off.widen.[u64]() +% (ii *% 8_usize).widen.[u64]();
+            if let tv = sym_vaddrs.get(sid.widen.[u64]()) {
+                write_u64_le_at(init_array_bytes.as_mut_slice(), ii *% 8_usize, tv);
+                try write_rela(rela_dyn_bytes, alloc, slot_vaddr, 0_u32, r_rel, tv.bitcast.[i64]());
+            } else {
+                try set_err_sym(err_msg, alloc, "ELF64 linker error: unresolved @init symbol `", interner.get(sid), "`");
+                got_index.destroy(alloc);
+                rela_oth_bytes.destroy(alloc);
+                return false;
+            }
+            ii = ii +% 1_usize;
+        }
+    }
+    let finis = input.fini_syms.as_slice();
+    if finis.len > 0_usize {
+        try push_zeros(fini_array_bytes, alloc, finis.len *% 8_usize);
+        var fi: usize = 0_usize;
+        while fi < finis.len {
+            let sid = finis[fi];
+            let slot_vaddr = lay.fini_array_off.widen.[u64]() +% (fi *% 8_usize).widen.[u64]();
+            if let tv = sym_vaddrs.get(sid.widen.[u64]()) {
+                write_u64_le_at(fini_array_bytes.as_mut_slice(), fi *% 8_usize, tv);
+                try write_rela(rela_dyn_bytes, alloc, slot_vaddr, 0_u32, r_rel, tv.bitcast.[i64]());
+            } else {
+                try set_err_sym(err_msg, alloc, "ELF64 linker error: unresolved @fini symbol `", interner.get(sid), "`");
+                got_index.destroy(alloc);
+                rela_oth_bytes.destroy(alloc);
+                return false;
+            }
+            fi = fi +% 1_usize;
+        }
     }
 
     let tls_aligned_memsz = align_up(lay.tls_memsz.trunc.[usize](), TLS_ALIGN).widen.[u64]();
@@ -3669,6 +3876,14 @@ fn build_dynamic_section(
     if plan.has_soname {
         try write_dyn(&mut dyn_bytes, alloc, DT_SONAME, plan.soname_str_off);
     }
+    if plan.has_init_array {
+        try write_dyn(&mut dyn_bytes, alloc, DT_INIT_ARRAY, lay.init_array_off.widen.[u64]());
+        try write_dyn(&mut dyn_bytes, alloc, DT_INIT_ARRAYSZ, plan.init_array_len.widen.[u64]());
+    }
+    if plan.has_fini_array {
+        try write_dyn(&mut dyn_bytes, alloc, DT_FINI_ARRAY, lay.fini_array_off.widen.[u64]());
+        try write_dyn(&mut dyn_bytes, alloc, DT_FINI_ARRAYSZ, plan.fini_array_len.widen.[u64]());
+    }
     try write_dyn(&mut dyn_bytes, alloc, DT_FLAGS, DF_BIND_NOW);
     let flags_1 = DF_1_NOW | (if plan.is_pie { DF_1_PIE } else { 0_u64 });
     try write_dyn(&mut dyn_bytes, alloc, DT_FLAGS_1, flags_1);
@@ -3754,6 +3969,14 @@ fn push_dyn_shdrs_seg2(
         let n = (try push_cstr(shstrtab, alloc, ".data.rel.ro".as_bytes())).trunc.[u32]();
         try shdrs.push(alloc, Shdr.{ name: n, kind: SHT_PROGBITS, flags: SHF_ALLOC | SHF_WRITE, addr: lay.data_rel_ro_off.widen.[u64](), offset: lay.data_rel_ro_off.widen.[u64](), size: input.data_rel_ro.len().widen.[u64](), link: 0_u32, info: 0_u32, addralign: 16_u64, entsize: 0_u64 });
     }
+    if plan.has_init_array {
+        let n = (try push_cstr(shstrtab, alloc, ".init_array".as_bytes())).trunc.[u32]();
+        try shdrs.push(alloc, Shdr.{ name: n, kind: SHT_INIT_ARRAY, flags: SHF_ALLOC | SHF_WRITE, addr: lay.init_array_off.widen.[u64](), offset: lay.init_array_off.widen.[u64](), size: plan.init_array_len.widen.[u64](), link: 0_u32, info: 0_u32, addralign: 8_u64, entsize: 8_u64 });
+    }
+    if plan.has_fini_array {
+        let n = (try push_cstr(shstrtab, alloc, ".fini_array".as_bytes())).trunc.[u32]();
+        try shdrs.push(alloc, Shdr.{ name: n, kind: SHT_FINI_ARRAY, flags: SHF_ALLOC | SHF_WRITE, addr: lay.fini_array_off.widen.[u64](), offset: lay.fini_array_off.widen.[u64](), size: plan.fini_array_len.widen.[u64](), link: 0_u32, info: 0_u32, addralign: 8_u64, entsize: 8_u64 });
+    }
     let n_dyn = (try push_cstr(shstrtab, alloc, ".dynamic".as_bytes())).trunc.[u32]();
     try shdrs.push(alloc, Shdr.{ name: n_dyn, kind: SHT_DYNAMIC, flags: SHF_ALLOC | SHF_WRITE, addr: lay.dynamic_off.widen.[u64](), offset: lay.dynamic_off.widen.[u64](), size: plan.dynamic_len.widen.[u64](), link: plan.dynstr_shndx.widen.[u32](), info: 0_u32, addralign: 16_u64, entsize: DYN_SIZE.widen.[u64]() });
     if plan.has_got {
@@ -3819,6 +4042,8 @@ linear struct DynArtifacts {
     got_plt: col.DynBuf[u8];
     rela_plt: col.DynBuf[u8];
     got: col.DynBuf[u8];
+    init_array: col.DynBuf[u8];
+    fini_array: col.DynBuf[u8];
     rela_dyn: col.DynBuf[u8];
     dynamic: col.DynBuf[u8];
 }
@@ -3835,6 +4060,10 @@ impl DynArtifacts {
         errdefer rela_plt.destroy(alloc);
         let got = try col.DynBuf.[u8].init(alloc, 4_usize);
         errdefer got.destroy(alloc);
+        let init_array = try col.DynBuf.[u8].init(alloc, 4_usize);
+        errdefer init_array.destroy(alloc);
+        let fini_array = try col.DynBuf.[u8].init(alloc, 4_usize);
+        errdefer fini_array.destroy(alloc);
         let rela_dyn = try col.DynBuf.[u8].init(alloc, 4_usize);
         errdefer rela_dyn.destroy(alloc);
         let dynamic = try col.DynBuf.[u8].init(alloc, 32_usize);
@@ -3845,18 +4074,22 @@ impl DynArtifacts {
             got_plt: got_plt,
             rela_plt: rela_plt,
             got: got,
+            init_array: init_array,
+            fini_array: fini_array,
             rela_dyn: rela_dyn,
             dynamic: dynamic,
         };
     }
 
     fn destroy(self: DynArtifacts, alloc: *mut AllocCap) {
-        let DynArtifacts.{ dynsym, plt, got_plt, rela_plt, got, rela_dyn, dynamic } = self;
+        let DynArtifacts.{ dynsym, plt, got_plt, rela_plt, got, init_array, fini_array, rela_dyn, dynamic } = self;
         dynsym.destroy(alloc);
         plt.destroy(alloc);
         got_plt.destroy(alloc);
         rela_plt.destroy(alloc);
         got.destroy(alloc);
+        init_array.destroy(alloc);
+        fini_array.destroy(alloc);
         rela_dyn.destroy(alloc);
         dynamic.destroy(alloc);
     }
@@ -3919,6 +4152,8 @@ fn build_plt_and_apply_dyn_relocs(
         &ext_plt_vaddr,
         scratch,
         &mut art.got,
+        &mut art.init_array,
+        &mut art.fini_array,
         &mut art.rela_dyn,
         interner,
         err_msg,
@@ -3984,6 +4219,12 @@ fn assemble_dyn_loaded_image(
     copy_into(dst, lay.tdata_off, scratch.tdata.as_slice());
     if plan.has_data_rel_ro {
         copy_into(dst, lay.data_rel_ro_off, scratch.data_rel_ro.as_slice());
+    }
+    if plan.has_init_array {
+        copy_into(dst, lay.init_array_off, art.init_array.as_slice());
+    }
+    if plan.has_fini_array {
+        copy_into(dst, lay.fini_array_off, art.fini_array.as_slice());
     }
     copy_into(dst, lay.dynamic_off, art.dynamic.as_slice());
     if plan.has_got {
@@ -4106,6 +4347,8 @@ fn link_dynamic_elf(
         (lay.rela_dyn_off +% plan.rela_dyn_len).widen.[u64](),
         lay.tdata_off.widen.[u64](),
         input.tdata.len().widen.[u64](),
+        lay.addrs.text,
+        input.text.len().widen.[u64](),
     );
 
     var entry_vaddr: u64 = 0_u64;
@@ -4144,6 +4387,7 @@ fn link_dynamic_elf(
         return LinkResult.{ ok: false, elf: empty_elf, err_msg: err_msg };
     }
 
+    patch_text_expected_hash(input, &mut scratch, interner);
     let elf = try finalize_dyn_elf(alloc, input, &plan, &lay, entry_vaddr, &scratch, &art, interner);
     art.destroy(alloc);
     scratch.destroy(alloc);
@@ -4724,6 +4968,8 @@ fn link_freestanding(
         base_vaddr,
         lay.addrs.tdata,
         input.tdata.len().widen.[u64](),
+        lay.addrs.text,
+        input.text.len().widen.[u64](),
     );
 
     var entry_vaddr: u64 = 0_u64;
@@ -4776,6 +5022,7 @@ fn link_freestanding(
         return LinkResult.{ ok: false, elf: empty_elf, err_msg: err_msg };
     }
 
+    patch_text_expected_hash(input, &mut scratch, interner);
     let elf = try finalize_free_elf(alloc, input, &lay, base_vaddr, entry_vaddr, mb2.as_slice(), &scratch, got_bytes.as_slice(), interner);
     got_bytes.destroy(alloc);
     scratch.destroy(alloc);
@@ -5093,6 +5340,33 @@ fn icf_fns_equal(
     return true;
 }
 
+fn splitmix64_next(state: *mut u64) -> u64 {
+    var z = state.* +% 0x9E3779B97F4A7C15_u64;
+    state.* = z;
+    z = (z ^ (z >> 30_u64)) *% 0xBF58476D1CE4E5B9_u64;
+    z = (z ^ (z >> 27_u64)) *% 0x94D049BB133111EB_u64;
+    return z ^ (z >> 31_u64);
+}
+
+fn shuffle_u32_tier(xs: *mut [u32], seed: u64) {
+    if xs.len <= 1_usize {
+        return;
+    }
+    var st = seed ^ (xs.len.widen.[u64]() *% 0xD6E8FEB86659FD93_u64);
+    var i = xs.len - 1_usize;
+    while i > 0_usize {
+        let span_u64 = (i +% 1_usize).widen.[u64]();
+        let j = (splitmix64_next(&mut st) % span_u64).trunc.[usize]();
+        if j < xs.len && i < xs.len {
+            let tmp = xs[i];
+            xs[i] = xs[j];
+            xs[j] = tmp;
+        }
+        i = i - 1_usize;
+    }
+    return;
+}
+
 /// Reachability dead-stripping (GC) of unreachable `.text` functions + Safe ICF
 /// (folding byte-identical non-address-taken functions), compacting `.text` and
 /// remapping symbols, relocations, DWARF5 line entries, and debug variables.
@@ -5299,6 +5573,36 @@ pub fn gc_and_icf_link_input(
                 }
             }
             xi = xi +% 1_usize;
+        }
+        let inits_ro = input.init_syms.as_slice();
+        var ini: usize = 0_usize;
+        while ini < inits_ro.len {
+            if let fi = sym_to_fn.get(inits_ro[ini].widen.[u64]()) {
+                let fiu = fi.widen.[usize]();
+                if let fm = tfns.get_mut(fiu) {
+                    fm.addr_taken = true;
+                    if !fm.live {
+                        fm.live = true;
+                        try bfs_q.push(alloc, fi);
+                    }
+                }
+            }
+            ini = ini +% 1_usize;
+        }
+        let finis_ro = input.fini_syms.as_slice();
+        var fni: usize = 0_usize;
+        while fni < finis_ro.len {
+            if let fi = sym_to_fn.get(finis_ro[fni].widen.[u64]()) {
+                let fiu = fi.widen.[usize]();
+                if let fm = tfns.get_mut(fiu) {
+                    fm.addr_taken = true;
+                    if !fm.live {
+                        fm.live = true;
+                        try bfs_q.push(alloc, fi);
+                    }
+                }
+            }
+            fni = fni +% 1_usize;
         }
         if input.mode.kind == .LinuxShared {
             var gi: usize = 0_usize;
@@ -5539,7 +5843,8 @@ pub fn gc_and_icf_link_input(
         }
         fi_c = fi_c +% 1_usize;
     }
-    if removed_cnt == 0_usize {
+    let reorder_text = input.protect_seed != 0_u64 || input.hot_syms.len() > 0_usize || input.cold_syms.len() > 0_usize;
+    if removed_cnt == 0_usize && !reorder_text {
         trel_idxs.destroy(alloc);
         sym_fn_idx.destroy(alloc);
         sym_to_fn.destroy(alloc);
@@ -5548,30 +5853,101 @@ pub fn gc_and_icf_link_input(
         return;
     }
 
+    // 2b. Build `.text` emission order: hot tier first, normal tier middle, cold tier last;
+    // when `input.protect_seed != 0`, deterministically shuffle each tier with SplitMix64.
+    var emit_order = try col.DynBuf.[u32].init(alloc, n_tfns);
+    errdefer emit_order.destroy(alloc);
+    if !reorder_text {
+        var ei0: usize = 0_usize;
+        while ei0 < n_tfns {
+            if let fp = tfns.get(ei0) {
+                let f = fp.*;
+                if f.live && f.canon_idx.widen.[usize]() == ei0 {
+                    try emit_order.push(alloc, ei0.trunc.[u32]());
+                }
+            }
+            ei0 = ei0 +% 1_usize;
+        }
+    } else {
+        var hot_set = try col.HashMap.[u8].init(alloc, input.hot_syms.len() +% 8_usize);
+        errdefer hot_set.destroy(alloc);
+        let hss = input.hot_syms.as_slice();
+        var hi0: usize = 0_usize;
+        while hi0 < hss.len {
+            try hot_set.insert(alloc, hss[hi0].widen.[u64](), 1_u8);
+            hi0 = hi0 +% 1_usize;
+        }
+        var cold_set = try col.HashMap.[u8].init(alloc, input.cold_syms.len() +% 8_usize);
+        errdefer cold_set.destroy(alloc);
+        let css = input.cold_syms.as_slice();
+        var ci0: usize = 0_usize;
+        while ci0 < css.len {
+            try cold_set.insert(alloc, css[ci0].widen.[u64](), 1_u8);
+            ci0 = ci0 +% 1_usize;
+        }
+        var hot_list = try col.DynBuf.[u32].init(alloc, 16_usize);
+        errdefer hot_list.destroy(alloc);
+        var norm_list = try col.DynBuf.[u32].init(alloc, n_tfns);
+        errdefer norm_list.destroy(alloc);
+        var cold_list = try col.DynBuf.[u32].init(alloc, 16_usize);
+        errdefer cold_list.destroy(alloc);
+
+        var ei1: usize = 0_usize;
+        while ei1 < n_tfns {
+            if let fp = tfns.get(ei1) {
+                let f = fp.*;
+                if f.live && f.canon_idx.widen.[usize]() == ei1 {
+                    let nk = f.name_sym.widen.[u64]();
+                    if cold_set.contains(nk) {
+                        try cold_list.push(alloc, ei1.trunc.[u32]());
+                    } else if hot_set.contains(nk) {
+                        try hot_list.push(alloc, ei1.trunc.[u32]());
+                    } else {
+                        try norm_list.push(alloc, ei1.trunc.[u32]());
+                    }
+                }
+            }
+            ei1 = ei1 +% 1_usize;
+        }
+        if input.protect_seed != 0_u64 {
+            shuffle_u32_tier(hot_list.as_mut_slice(), input.protect_seed ^ 0x1111_2222_3333_4444_u64);
+            shuffle_u32_tier(norm_list.as_mut_slice(), input.protect_seed ^ 0x5555_6666_7777_8888_u64);
+            shuffle_u32_tier(cold_list.as_mut_slice(), input.protect_seed ^ 0x9999_AAAA_BBBB_CCCC_u64);
+        }
+        try emit_order.push_slice(alloc, hot_list.as_slice());
+        try emit_order.push_slice(alloc, norm_list.as_slice());
+        try emit_order.push_slice(alloc, cold_list.as_slice());
+        cold_list.destroy(alloc);
+        norm_list.destroy(alloc);
+        hot_list.destroy(alloc);
+        cold_set.destroy(alloc);
+        hot_set.destroy(alloc);
+    }
+
     // 3. Compact `.text` and remap symbols, relocations, line entries, and debug vars
     var new_text = try col.DynBuf.[u8].init(alloc, input.text.len());
     errdefer new_text.destroy(alloc);
-    var fi_p: usize = 0_usize;
-    while fi_p < n_tfns {
+    let eo_s = emit_order.as_slice();
+    var eoi: usize = 0_usize;
+    while eoi < eo_s.len {
+        let fi_p = eo_s[eoi].widen.[usize]();
         if let fp = tfns.get(fi_p) {
             let f = fp.*;
-            if f.live && f.canon_idx.widen.[usize]() == fi_p {
-                try pad_to(&mut new_text, alloc, 16_usize);
-                let noff = new_text.len().widen.[u64]();
-                if let fm = tfns.get_mut(fi_p) {
-                    fm.new_off = noff;
-                }
-                let s0 = f.old_off.trunc.[usize]();
-                let s1 = s0 +% f.size.trunc.[usize]();
-                if s1 <= text_ro.len {
-                    let slice_code = text_ro.sub(s0, s1) catch { "".as_bytes() };
-                    try new_text.push_slice(alloc, slice_code);
-                }
+            try pad_to(&mut new_text, alloc, 16_usize);
+            let noff = new_text.len().widen.[u64]();
+            if let fm = tfns.get_mut(fi_p) {
+                fm.new_off = noff;
+            }
+            let s0 = f.old_off.trunc.[usize]();
+            let s1 = s0 +% f.size.trunc.[usize]();
+            if s1 <= text_ro.len {
+                let slice_code = text_ro.sub(s0, s1) catch { "".as_bytes() };
+                try new_text.push_slice(alloc, slice_code);
             }
         }
-        fi_p = fi_p +% 1_usize;
+        eoi = eoi +% 1_usize;
     }
-    fi_p = 0_usize;
+    var fi_p: usize = 0_usize;
     while fi_p < n_tfns {
         if let fp = tfns.get(fi_p) {
             let f = fp.*;
@@ -5696,6 +6072,7 @@ pub fn gc_and_icf_link_input(
     new_relocs.destroy(alloc);
     new_syms.destroy(alloc);
     new_text.destroy(alloc);
+    emit_order.destroy(alloc);
     trel_idxs.destroy(alloc);
     sym_fn_idx.destroy(alloc);
     sym_to_fn.destroy(alloc);

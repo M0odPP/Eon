@@ -1,8 +1,9 @@
 module std.time @hal;
 
-// ---------------------------------------------------------------------------
-// Monotonic & wall-clock time + OS sleep (`std.time`, Linux x86_64 syscalls)
-// ---------------------------------------------------------------------------
+import std.fs;
+
+// Monotonic and wall-clock time, sleeping, conversion of Unix time to civil dates, and a TZif time
+// zone database. Clocks and sleeping use raw Linux syscalls.
 
 @inline
 fn sys_nr_nanosleep() -> u64 {
@@ -14,7 +15,7 @@ fn sys_nr_nanosleep() -> u64 {
 }
 
 @inline
-fn sys_nr_clock_gettime() -> u64 {
+fn sys_nr_clock_gettime() -> u64 @noalloc {
     comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
         return 113_u64;
     } else {
@@ -22,8 +23,18 @@ fn sys_nr_clock_gettime() -> u64 {
     }
 }
 
+@inline
+fn sys_nr_clock_nanosleep() -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 115_u64;
+    } else {
+        return 230_u64;
+    }
+}
+
 const CLOCK_REALTIME: u64 = 0_u64;
 const CLOCK_MONOTONIC: u64 = 1_u64;
+const TIMER_ABSTIME: u64 = 1_u64;
 const EINTR: i64 = -4_i64;
 
 extern "C" struct Timespec {
@@ -32,7 +43,7 @@ extern "C" struct Timespec {
 }
 
 @naked
-fn syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 {
+fn syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 @noalloc {
     comptime if @target_arch() == .AArch64 {
         raw {
             asm("mov x8, x0; mov x0, x1; mov x1, x2; svc #0; ret", options(noreturn));
@@ -50,7 +61,47 @@ fn syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 {
 }
 
 @naked
-fn timespec_mut_addr(_p: *mut Timespec) -> u64 {
+fn syscall4(_nr: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw {
+            asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; svc #0; ret", options(noreturn));
+        }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw {
+            asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; mv a3, a4; ecall; ret", options(noreturn));
+        }
+    } else {
+        raw {
+            asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; mov r10, r8; syscall; ret", options(noreturn));
+        }
+    }
+    return 0_i64;
+}
+
+/// Returns the raw hardware timestamp counter: `RDTSCP` on x86_64, `CNTVCT_EL0` after an `isb` on
+/// AArch64, and `rdtime` on RISC-V 64. The value counts ticks, not nanoseconds, and the tick rate
+/// depends on the CPU. On x86_64 and AArch64 the read is ordered after earlier instructions. Needs
+/// no syscall, which suits sub-microsecond pacing at the end of a spin-wait.
+@naked
+pub fn rdtscp_raw() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw {
+            asm("isb; mrs x0, cntvct_el0; ret", options(noreturn));
+        }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw {
+            asm("rdtime a0; ret", options(noreturn));
+        }
+    } else {
+        raw {
+            asm("rdtscp; shl rdx, 32; or rax, rdx; ret", options(noreturn));
+        }
+    }
+    return 0_u64;
+}
+
+@naked
+fn timespec_mut_addr(_p: *mut Timespec) -> u64 @noalloc {
     comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
         raw {
             asm("ret", options(noreturn));
@@ -64,7 +115,7 @@ fn timespec_mut_addr(_p: *mut Timespec) -> u64 {
 }
 
 @naked
-fn timespec_addr(_p: *Timespec) -> u64 {
+fn timespec_addr(_p: *Timespec) -> u64 @noalloc {
     comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
         raw {
             asm("ret", options(noreturn));
@@ -164,13 +215,14 @@ pub struct Instant {
 }
 
 impl Instant {
-    /// Read monotonic timestamp via the capability clock (vDSO fast path).
+    /// Returns the monotonic timestamp of `clock`, which is read through the vDSO fast path.
     @inline
     pub fn now(clock: *ClockCap) -> Instant {
         return Instant.{ nanos: clock.now_ns() };
     }
 
-    /// Read monotonic timestamp directly from the OS clock without a capability handle.
+    /// Returns the current `CLOCK_MONOTONIC` timestamp from the `clock_gettime` syscall, without a
+    /// `ClockCap`. Returns an `Instant` of `0` if the call fails.
     pub fn now_monotonic() -> Instant {
         var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
         let rc = syscall2(sys_nr_clock_gettime(), CLOCK_MONOTONIC, timespec_mut_addr(&mut ts));
@@ -227,7 +279,9 @@ impl WallTime {
     }
 }
 
-/// Sleep the current OS thread for `d`, automatically retrying on `EINTR`.
+/// Sleeps the calling thread for `d`. If a signal interrupts the sleep (`EINTR`), it sleeps again
+/// for the remaining time, and it gives up after 64 attempts. It also returns early if `nanosleep`
+/// fails, and at once if `d` is zero.
 pub fn sleep(d: Duration) {
     if d.nanos == 0_u64 {
         return;
@@ -255,4 +309,410 @@ pub fn sleep_ms(ms: u64) {
 
 pub fn sleep_us(us: u64) {
     sleep(Duration.from_micros(us));
+}
+
+/// Sleeps the calling thread until the absolute `CLOCK_MONOTONIC` time `abs_ns`, in nanoseconds,
+/// with `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)`. After an `EINTR` interruption it
+/// sleeps again until the same absolute time, so interruptions add no drift, and it gives up after
+/// 64 attempts. Returns at once if `abs_ns` is `0` or already past. Does not allocate.
+pub fn sleep_until_ns(abs_ns: u64) @noalloc {
+    if abs_ns == 0_u64 {
+        return;
+    }
+    let req = Timespec.{
+        tv_sec: (abs_ns / 1000000000_u64).bitcast.[i64](),
+        tv_nsec: (abs_ns % 1000000000_u64).bitcast.[i64](),
+    };
+    var retries: u32 = 0_u32;
+    while retries < 64_u32 {
+        let rc = syscall4(
+            sys_nr_clock_nanosleep(),
+            CLOCK_MONOTONIC,
+            TIMER_ABSTIME,
+            timespec_addr(&req),
+            0_u64,
+        );
+        if rc == 0_i64 || rc != EINTR {
+            return;
+        }
+        retries = retries +% 1_u32;
+    }
+}
+
+// Civil dates and time zones
+
+pub struct CivilDateTime {
+    pub year: i32;
+    pub month: u8;
+    pub day: u8;
+    pub hour: u8;
+    pub min: u8;
+    pub sec: u8;
+    pub utc_offset_sec: i32;
+}
+
+/// Returns the current wall-clock time as Unix epoch seconds from `clock_gettime(CLOCK_REALTIME)`,
+/// or `0` if the call fails. Does not allocate.
+pub fn unix_secs_now() -> i64 @noalloc {
+    var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
+    let rc = syscall2(sys_nr_clock_gettime(), CLOCK_REALTIME, timespec_mut_addr(&mut ts));
+    if rc != 0_i64 {
+        return 0_i64;
+    }
+    return ts.tv_sec;
+}
+
+/// Converts Unix epoch seconds, which may be negative, to a proleptic Gregorian UTC
+/// `CivilDateTime` with `utc_offset_sec` set to `0`. Uses Howard Hinnant's civil-from-days
+/// algorithm. The day count is clamped to plus or minus 365242500 days, about a million years.
+pub fn utc_datetime(unix_secs: i64) -> CivilDateTime @noalloc {
+    var days = unix_secs / 86400_i64;
+    var rem = unix_secs % 86400_i64;
+    if rem < 0_i64 {
+        rem = rem +% 86400_i64;
+        days = days -% 1_i64;
+    }
+    if days < -365242500_i64 {
+        days = -365242500_i64;
+    } else if days > 365242500_i64 {
+        days = 365242500_i64;
+    }
+    let rem_u = rem.bitcast.[u64]();
+    let hour = (rem_u / 3600_u64).trunc.[u8]();
+    let min = ((rem_u % 3600_u64) / 60_u64).trunc.[u8]();
+    let sec = (rem_u % 60_u64).trunc.[u8]();
+
+    let z = days +% 719468_i64;
+    let era = if z >= 0_i64 {
+        z / 146097_i64
+    } else {
+        (z -% 146096_i64) / 146097_i64
+    };
+    let doe = (z -% era *% 146097_i64).bitcast.[u64]();
+    let yoe = (doe -% doe / 1460_u64 +% doe / 36524_u64 -% doe / 146096_u64) / 365_u64;
+    var y = yoe.bitcast.[i64]() +% era *% 400_i64;
+    let doy = doe -% (365_u64 *% yoe +% yoe / 4_u64 -% yoe / 100_u64);
+    let mp = (5_u64 *% doy +% 2_u64) / 153_u64;
+    let d = doy -% (153_u64 *% mp +% 2_u64) / 5_u64 +% 1_u64;
+    let m = if mp < 10_u64 { mp +% 3_u64 } else { mp -% 9_u64 };
+    if m <= 2_u64 {
+        y = y +% 1_i64;
+    }
+    return CivilDateTime.{
+        year: y.trunc.[i32](),
+        month: m.trunc.[u8](),
+        day: d.trunc.[u8](),
+        hour: hour,
+        min: min,
+        sec: sec,
+        utc_offset_sec: 0_i32,
+    };
+}
+
+const TZIF_MAX_FILE_BYTES: usize = 65536_usize;
+const TZIF_MAX_TRANSITIONS: usize = 8192_usize;
+const TZIF_MAX_TYPES: usize = 256_usize;
+const TZIF_MAX_LEAPS: usize = 4096_usize;
+const TZIF_MAX_CHARS: usize = 65536_usize;
+
+fn read_be_u32(buf: *[u8], off: usize) -> u32 @noalloc {
+    if buf.len < 4_usize || off > buf.len - 4_usize {
+        return 0_u32;
+    }
+    return (buf[off].widen.[u32]() <<% 24_u32)
+        | (buf[off + 1_usize].widen.[u32]() <<% 16_u32)
+        | (buf[off + 2_usize].widen.[u32]() <<% 8_u32)
+        | buf[off + 3_usize].widen.[u32]();
+}
+
+fn read_be_i32(buf: *[u8], off: usize) -> i32 @noalloc {
+    return read_be_u32(buf, off).bitcast.[i32]();
+}
+
+fn read_be_i64(buf: *[u8], off: usize) -> i64 @noalloc {
+    if buf.len < 8_usize || off > buf.len - 8_usize {
+        return 0_i64;
+    }
+    let hi = read_be_u32(buf, off).widen.[u64]();
+    let lo = read_be_u32(buf, off + 4_usize).widen.[u64]();
+    return ((hi <<% 32_u64) | lo).bitcast.[i64]();
+}
+
+fn tzif_has_magic(buf: *[u8], off: usize) -> bool @noalloc {
+    if buf.len < 44_usize || off > buf.len - 44_usize {
+        return false;
+    }
+    return buf[off] == b'T'
+        && buf[off + 1_usize] == b'Z'
+        && buf[off + 2_usize] == b'i'
+        && buf[off + 3_usize] == b'f';
+}
+
+pub linear struct TimeZoneDb {
+    transitions: Buf[i64];
+    trans_types: Buf[u8];
+    type_utoff: Buf[i32];
+    default_utoff: i32;
+}
+
+impl TimeZoneDb {
+    pub fn utc(alloc: *mut AllocCap) -> TimeZoneDb ! OutOfMemory {
+        let transitions = try Buf.[i64].init(alloc, 1_usize);
+        errdefer transitions.destroy(alloc);
+        let trans_types = try Buf.[u8].init(alloc, 1_usize);
+        errdefer trans_types.destroy(alloc);
+        var type_utoff = try Buf.[i32].init(alloc, 1_usize);
+        errdefer type_utoff.destroy(alloc);
+        try type_utoff.push(0_i32);
+        return TimeZoneDb.{
+            transitions: transitions,
+            trans_types: trans_types,
+            type_utoff: type_utoff,
+            default_utoff: 0_i32,
+        };
+    }
+
+    fn parse_block(
+        alloc: *mut AllocCap,
+        bytes: *[u8],
+        hdr_off: usize,
+        is_64bit: bool,
+    ) -> ?TimeZoneDb ! OutOfMemory {
+        if !tzif_has_magic(bytes, hdr_off) {
+            return null;
+        }
+        let timecnt = read_be_u32(bytes, hdr_off +% 32_usize).widen.[usize]();
+        let typecnt = read_be_u32(bytes, hdr_off +% 36_usize).widen.[usize]();
+        if typecnt == 0_usize || typecnt > TZIF_MAX_TYPES || timecnt > TZIF_MAX_TRANSITIONS {
+            return null;
+        }
+        let ts_bytes = if is_64bit { timecnt *% 8_usize } else { timecnt *% 4_usize };
+        let data_off = hdr_off +% 44_usize;
+        let idx_off = (data_off +? ts_bytes) catch {
+            return null;
+        };
+        let tt_off = (idx_off +? timecnt) catch {
+            return null;
+        };
+        let tt_end = (tt_off +? (typecnt *% 6_usize)) catch {
+            return null;
+        };
+        if tt_end > bytes.len {
+            return null;
+        }
+
+        let trans_cap = if timecnt == 0_usize { 1_usize } else { timecnt };
+        var transitions = try Buf.[i64].init(alloc, trans_cap);
+        errdefer transitions.destroy(alloc);
+        var trans_types = try Buf.[u8].init(alloc, trans_cap);
+        errdefer trans_types.destroy(alloc);
+        var type_utoff = try Buf.[i32].init(alloc, typecnt);
+        errdefer type_utoff.destroy(alloc);
+
+        var default_utoff: i32 = 0_i32;
+        var found_std = false;
+        var ti: usize = 0_usize;
+        while ti < typecnt {
+            let rec_off = tt_off +% (ti *% 6_usize);
+            let utoff = read_be_i32(bytes, rec_off);
+            let isdst_off = rec_off +% 4_usize;
+            let isdst = if isdst_off < bytes.len { bytes[isdst_off] } else { 0_u8 };
+            if ti == 0_usize {
+                default_utoff = utoff;
+            }
+            if !found_std && isdst == 0_u8 {
+                default_utoff = utoff;
+                found_std = true;
+            }
+            try type_utoff.push(utoff);
+            ti = ti +% 1_usize;
+        }
+
+        var i: usize = 0_usize;
+        while i < timecnt {
+            let t_sec: i64 = if is_64bit {
+                read_be_i64(bytes, data_off +% (i *% 8_usize))
+            } else {
+                read_be_i32(bytes, data_off +% (i *% 4_usize)).widen.[i64]()
+            };
+            let tidx_off = idx_off +% i;
+            let tidx = if tidx_off < bytes.len { bytes[tidx_off] } else { 255_u8 };
+            if tidx.widen.[usize]() >= typecnt {
+                transitions.destroy(alloc);
+                trans_types.destroy(alloc);
+                type_utoff.destroy(alloc);
+                return null;
+            }
+            try transitions.push(t_sec);
+            try trans_types.push(tidx);
+            i = i +% 1_usize;
+        }
+
+        return TimeZoneDb.{
+            transitions: transitions,
+            trans_types: trans_types,
+            type_utoff: type_utoff,
+            default_utoff: default_utoff,
+        };
+    }
+
+    /// Parses the TZif file in `bytes` into a `TimeZoneDb` allocated from `alloc`. For version 2
+    /// and later files it uses the 64-bit block, and it uses the 32-bit version 1 block for older
+    /// files or if the 64-bit block is invalid. Returns a UTC database if `bytes` is invalid,
+    /// truncated or exceeds the built-in size limits.
+    pub fn parse_tzif(alloc: *mut AllocCap, bytes: *[u8]) -> TimeZoneDb ! OutOfMemory {
+        if bytes.len < 44_usize || !tzif_has_magic(bytes, 0_usize) {
+            return try TimeZoneDb.utc(alloc);
+        }
+        let ver = bytes[4_usize];
+        if ver == b'2' || ver == b'3' || ver == b'4' {
+            let isut1 = read_be_u32(bytes, 20_usize).widen.[usize]();
+            let isstd1 = read_be_u32(bytes, 24_usize).widen.[usize]();
+            let leap1 = read_be_u32(bytes, 28_usize).widen.[usize]();
+            let time1 = read_be_u32(bytes, 32_usize).widen.[usize]();
+            let type1 = read_be_u32(bytes, 36_usize).widen.[usize]();
+            let char1 = read_be_u32(bytes, 40_usize).widen.[usize]();
+            if time1 <= TZIF_MAX_TRANSITIONS
+                && type1 <= TZIF_MAX_TYPES
+                && leap1 <= TZIF_MAX_LEAPS
+                && char1 <= TZIF_MAX_CHARS
+                && isstd1 <= TZIF_MAX_TYPES
+                && isut1 <= TZIF_MAX_TYPES
+            {
+                let v1_body = (time1 *% 5_usize)
+                    +% (type1 *% 6_usize)
+                    +% char1
+                    +% (leap1 *% 8_usize)
+                    +% isstd1
+                    +% isut1;
+                let v2_off = 44_usize +% v1_body;
+                let parsed_v2 = try TimeZoneDb.parse_block(alloc, bytes, v2_off, true);
+                if let db = parsed_v2 {
+                    return db;
+                }
+            }
+        }
+        let parsed_v1 = try TimeZoneDb.parse_block(alloc, bytes, 0_usize, false);
+        if let db = parsed_v1 {
+            return db;
+        }
+        return try TimeZoneDb.utc(alloc);
+    }
+
+    /// Loads the system time zone from `/etc/localtime`, opened non-blocking and read up to 64 KiB.
+    /// Returns a UTC database if the file is missing, is not a regular file, cannot be read, or is
+    /// not valid TZif data.
+    pub fn load_system_tz(alloc: *mut AllocCap, fs_cap: *FsCap) -> TimeZoneDb ! OutOfMemory {
+        var f = fs.File.open_read_nonblock_bytes(fs_cap, "/etc/localtime".as_bytes()) catch {
+            return try TimeZoneDb.utc(alloc);
+        };
+        let st = f.stat_ex() catch {
+            f.close();
+            return try TimeZoneDb.utc(alloc);
+        };
+        if !st.is_file {
+            f.close();
+            return try TimeZoneDb.utc(alloc);
+        }
+        var buf = Buf.[u8].init(alloc, TZIF_MAX_FILE_BYTES) catch {
+            f.close();
+            return .OutOfMemory;
+        };
+        var chunk: [4096]u8 = [0_u8; 4096];
+        var read_ok = true;
+        while buf.len() < TZIF_MAX_FILE_BYTES {
+            let rem = TZIF_MAX_FILE_BYTES - buf.len();
+            let want = if rem < 4096_usize { rem } else { 4096_usize };
+            let dst = chunk.sub_mut(0_usize, want) catch {
+                read_ok = false;
+                break;
+            };
+            let n = f.read(dst) catch {
+                read_ok = false;
+                break;
+            };
+            if n == 0_usize {
+                break;
+            }
+            let got = chunk.sub(0_usize, n) catch {
+                read_ok = false;
+                break;
+            };
+            buf.push_slice(got) catch {
+                read_ok = false;
+                break;
+            };
+        }
+        f.close();
+        if !read_ok || buf.len() < 44_usize {
+            buf.destroy(alloc);
+            return try TimeZoneDb.utc(alloc);
+        }
+        let db = TimeZoneDb.parse_tzif(alloc, buf.as_slice()) catch {
+            buf.destroy(alloc);
+            return .OutOfMemory;
+        };
+        buf.destroy(alloc);
+        return db;
+    }
+
+    pub fn transition_count(self: *Self) -> usize @noalloc {
+        return self.transitions.len();
+    }
+
+    /// Returns the UTC offset in seconds in effect at `unix_secs`, found by binary search over the
+    /// transitions. Times before the first transition, and databases without transitions, use the
+    /// default offset: that of the first standard-time type, or of type 0 if every type is DST.
+    /// Does not allocate.
+    pub fn offset_at(self: *Self, unix_secs: i64) -> i32 @noalloc {
+        let ts = self.transitions.as_slice();
+        let types = self.trans_types.as_slice();
+        let offs = self.type_utoff.as_slice();
+        if ts.len == 0_usize || types.len < ts.len || offs.len == 0_usize {
+            return self.default_utoff;
+        }
+        var lo: usize = 0_usize;
+        var hi: usize = ts.len;
+        while lo < hi {
+            let mid = lo +% ((hi - lo) >> 1_usize);
+            if mid >= ts.len {
+                break;
+            }
+            if ts[mid] <= unix_secs {
+                lo = mid +% 1_usize;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0_usize {
+            return self.default_utoff;
+        }
+        let pos = lo - 1_usize;
+        if pos >= types.len {
+            return self.default_utoff;
+        }
+        let tidx = types[pos].widen.[usize]();
+        if tidx >= offs.len {
+            return self.default_utoff;
+        }
+        return offs[tidx];
+    }
+
+    /// Converts Unix epoch seconds to a local `CivilDateTime` using the offset from `offset_at`,
+    /// which is also stored in `utc_offset_sec`. Does not allocate.
+    pub fn local_datetime(self: *Self, unix_secs: i64) -> CivilDateTime @noalloc {
+        let off = self.offset_at(unix_secs);
+        let shifted = unix_secs +% off.widen.[i64]();
+        var dt = utc_datetime(shifted);
+        dt.utc_offset_sec = off;
+        return dt;
+    }
+
+    pub fn destroy(self: TimeZoneDb, alloc: *mut AllocCap) {
+        let TimeZoneDb.{ transitions, trans_types, type_utoff, default_utoff } = self;
+        let _ = default_utoff;
+        transitions.destroy(alloc);
+        trans_types.destroy(alloc);
+        type_utoff.destroy(alloc);
+    }
 }

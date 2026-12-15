@@ -1,0 +1,327 @@
+module std.thread @hal;
+
+import core.sync;
+import core.math;
+
+// OS thread creation on top of `pthread_create`. On Linux x86_64 a thread uses two thread-local
+// base registers:
+//   - `%fs` is used by glibc and the other C libraries in the process (for example libvulkan,
+//     libssl and libopenal). `pthread_create` initializes it.
+//   - `%gs` is used by Eon's per-thread slab allocator and is bound with
+//     `arch_prctl(ARCH_SET_GS)`.
+// `eon_rt_mt_enter()` and `eon_rt_mt_leave()` disable the single-threaded fast-path flag
+// (`TCB_OFF_ST_FAST`) on `__eon_main_tcb` while any external OS thread is alive.
+
+extern "C" fn eon_rt_mt_enter();
+extern "C" fn eon_rt_mt_leave();
+extern "C" fn eon_rt_tcb_flush_on_exit();
+extern "C" fn pthread_create(tid: *mut u64, attr: u64, start: u64, arg: u64) -> i32;
+extern "C" fn pthread_join(tid: u64, retval: u64) -> i32;
+
+const SYS_ARCH_PRCTL: u64 = 158_u64;
+const ARCH_SET_GS: u64 = 0x1001_u64;
+const PR_SET_NAME: u64 = 15_u64;
+const PR_SET_TIMERSLACK: u64 = 29_u64;
+
+@inline
+fn sys_nr_prctl() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 167_u64;
+    } else {
+        return 157_u64;
+    }
+}
+
+@inline
+fn sys_nr_sched_setaffinity() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 122_u64;
+    } else {
+        return 203_u64;
+    }
+}
+
+@naked
+fn thr_syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn thr_syscall3(_nr: u64, _a1: u64, _a2: u64, _a3: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn thr_call1(_fp: u64, _arg: u64) -> u64 {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x9, x0; mov x0, x1; br x9", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv t1, a0; mv a0, a1; jr t1", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; jmp rax", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u64_slice_mut_addr(_s: *mut [u64]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u8_slice_addr(_s: *[u8]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn trampoline_fn_addr(_f: fn(u64) -> u64) -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+/// Startup block passed to `eon_std_thread_trampoline` by address. The creator must keep it alive
+/// and in place until the new thread sets `started` to 1 with `Release` ordering, after which the
+/// thread no longer reads it.
+pub struct ThreadStartBox {
+    pub entry_fn: u64;
+    pub arg: u64;
+    pub thread_id: u64;
+    pub started: Atomic[u32];
+}
+
+impl ThreadStartBox {
+    pub fn new(entry_fn: u64, arg: u64, thread_id: u64) -> ThreadStartBox {
+        return ThreadStartBox.{
+            entry_fn: entry_fn,
+            arg: arg,
+            thread_id: thread_id,
+            started: Atomic.[u32].new(0_u32),
+        };
+    }
+}
+
+@naked
+fn start_box_addr(_b: *mut ThreadStartBox) -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+pub fn fn_ptr_addr[T](_f: fn(*mut T) -> u64) -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+pub fn mut_ptr_addr[T](_p: *mut T) -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@extern("C")
+pub fn eon_std_thread_trampoline(raw_box: u64) -> u64 {
+    // A zeroed Eon TCB of 256 bytes (32 `u64` slots) on this thread's own stack. Slot 0 is a
+    // self-pointer, slot 1 is the thread id, and slot 13 (offset 104) is `ST_FAST`, left at 0.
+    var tcb: [32]u64 = [0_u64; 32];
+    let tcb_addr = u64_slice_mut_addr(&mut tcb);
+    tcb[0_usize] = tcb_addr;
+
+    var entry: u64 = 0_u64;
+    var arg: u64 = 0_u64;
+    raw {
+        let bx = rawptr_mut.[ThreadStartBox].from_usize(raw_box.trunc.[usize]());
+        entry = bx.*.entry_fn;
+        arg = bx.*.arg;
+        tcb[1_usize] = bx.*.thread_id;
+        comptime if @target_os() == .Linux && @target_arch() == .X86_64 {
+            _ = thr_syscall2(SYS_ARCH_PRCTL, ARCH_SET_GS, tcb_addr);
+        }
+        bx.*.started.store(1_u32, .Release);
+    }
+
+    var ret: u64 = 0_u64;
+    if entry != 0_u64 {
+        ret = thr_call1(entry, arg);
+    }
+
+    comptime if @target_os() == .Linux && @target_arch() == .X86_64 {
+        raw {
+            eon_rt_tcb_flush_on_exit();
+            _ = thr_syscall2(SYS_ARCH_PRCTL, ARCH_SET_GS, 0_u64);
+            eon_rt_mt_leave();
+        }
+    }
+    return ret;
+}
+
+pub linear struct ThreadHandle {
+    tid: u64;
+    active: bool;
+}
+
+impl ThreadHandle {
+    /// Starts an OS thread with `pthread_create` that calls `entry_fn(arg)`, where `entry_fn` is
+    /// the address of a function taking and returning a `u64`. `thread_id` is stored in slot 1 of
+    /// the new thread's TCB. Busy-waits until the new thread has read its startup block and, on
+    /// x86_64 Linux, bound its `%gs` TCB. Fails with `.Other` if `pthread_create` fails or the
+    /// target is not Linux. Pass the returned handle to `join`.
+    pub fn spawn(entry_fn: u64, arg: u64, thread_id: u64) -> ThreadHandle ! IoError {
+        var bx = ThreadStartBox.new(entry_fn, arg, thread_id);
+        let bx_addr = start_box_addr(&mut bx);
+        let tramp_addr = trampoline_fn_addr(eon_std_thread_trampoline);
+        var tid: u64 = 0_u64;
+        var rc: i32 = -1_i32;
+
+        comptime if @target_os() == .Linux {
+            raw {
+                comptime if @target_arch() == .X86_64 {
+                    eon_rt_mt_enter();
+                }
+                rc = pthread_create(&mut tid, 0_u64, tramp_addr, bx_addr);
+            }
+            if rc != 0_i32 {
+                comptime if @target_arch() == .X86_64 {
+                    raw { eon_rt_mt_leave(); }
+                }
+                return .Other;
+            }
+            // `bx` lives in this stack frame, so wait until the child has read it before we return.
+            while bx.started.load(.Acquire) == 0_u32 {
+                sync.cpu_relax();
+            }
+            return ThreadHandle.{ tid: tid, active: true };
+        } else {
+            return .Other;
+        }
+    }
+
+    pub fn join(self: ThreadHandle) {
+        let ThreadHandle.{ tid, active } = self;
+        if active && tid != 0_u64 {
+            comptime if @target_os() == .Linux {
+                raw {
+                    _ = pthread_join(tid, 0_u64);
+                }
+            }
+        }
+    }
+}
+
+/// Sets the calling thread's name with `prctl(PR_SET_NAME)`, truncated to the Linux limit of 15
+/// bytes. The name is visible in tools such as `perf` and `htop`. Errors are ignored, and nothing
+/// happens on other targets.
+pub fn set_current_name(name: *str) {
+    comptime if @target_os() == .Linux {
+        var buf: [16]u8 = [0_u8; 16];
+        let src = name.as_bytes();
+        let n: usize = if src.len < 15_usize { src.len } else { 15_usize };
+        var i: usize = 0_usize;
+        while i < n {
+            buf[i] = src[i];
+            i = i +% 1_usize;
+        }
+        buf[n] = 0_u8;
+        _ = thr_syscall2(sys_nr_prctl(), PR_SET_NAME, u8_slice_addr(&buf));
+    }
+}
+
+/// Returns the number of CPUs in the calling thread's affinity mask. Returns `1` if the mask cannot
+/// be read or is larger than 1024 bits. It reflects Linux placement restrictions only and ignores
+/// time quotas.
+pub fn available_parallelism() -> u32 @noalloc {
+    comptime if @target_os() ==.Linux {
+        var mask: [16] u64 = [0_u64; 16];
+        let rc = thr_syscall3(sys_nr_sched_getaffinity(), 0_u64, 128_u64, u64_slice_mut_addr(&mut mask));
+        if rc <= 0_i64 { return 1_u32; }
+        var n = 0_u32;
+        var i = 0_usize;
+        while i < 16_usize {
+            n = n +% math.popcnt_u64(mask[i]).trunc.[u32]();
+            i = i +% 1_usize;
+        }
+        if n == 0_u32 { return 1_u32; }
+        return n;
+    } else {
+        return 1_u32;
+    }
+}
+@inline
+fn sys_nr_sched_getaffinity() -> u64 @noalloc {
+    comptime if @target_arch() ==.AArch64 || @target_arch() ==.RiscV64 {
+        return 123_u64;
+    } else {
+        return 204_u64;
+    }
+}
+
+/// Pins the calling thread to the logical CPU `core_id` with `sched_setaffinity(0, ...)`. Returns
+/// `true` on success, and `false` if `core_id` is 1024 or more, the syscall fails, or the target is
+/// not Linux.
+pub fn set_affinity_core(core_id: u32) -> bool @noalloc {
+    comptime if @target_os() == .Linux {
+        if core_id >= 1024_u32 {
+            return false;
+        }
+        var mask: [16]u64 = [0_u64; 16];
+        let word = (core_id >> 6_u32).widen.[usize]();
+        let bit = (core_id & 63_u32).widen.[u64]();
+        mask[word] = 1_u64 <<% bit;
+        let rc = thr_syscall3(sys_nr_sched_setaffinity(), 0_u64, 128_u64, u64_slice_mut_addr(&mut mask));
+        return rc == 0_i64;
+    } else {
+        return false;
+    }
+}
+
+/// Sets the calling thread's timer slack to `ns` nanoseconds with `prctl(PR_SET_TIMERSLACK, ns)`.
+/// Passing `1`, for example on a render thread, effectively removes the default slack of 50
+/// microseconds. Returns `true` on success, and `false` if the syscall fails or the target is not
+/// Linux.
+pub fn set_timer_slack_ns(ns: u64) -> bool @noalloc {
+    comptime if @target_os() == .Linux {
+        let rc = thr_syscall2(sys_nr_prctl(), PR_SET_TIMERSLACK, ns);
+        return rc == 0_i64;
+    } else {
+        return false;
+    }
+}

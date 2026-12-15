@@ -1089,7 +1089,18 @@ impl<'a> FnChecker<'a> {
                         BuiltinErrorKind::StaleId => vname == "StaleId",
                         BuiltinErrorKind::IoError => matches!(
                             vname,
-                            "NotFound" | "PermissionDenied" | "PathEscape" | "AlreadyExists" | "InvalidInput" | "Other"
+                            "NotFound"
+                                | "PermissionDenied"
+                                | "PathEscape"
+                                | "AlreadyExists"
+                                | "InvalidInput"
+                                | "WouldBlock"
+                                | "TimedOut"
+                                | "ConnectionRefused"
+                                | "ConnectionReset"
+                                | "BrokenPipe"
+                                | "UnexpectedEof"
+                                | "Other"
                         ),
                     };
                     if ok {

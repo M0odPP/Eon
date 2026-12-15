@@ -422,7 +422,11 @@ fn subst_ty_list_into(
     }
     let res = if is_fn_ptr {
         let nr = try subst_ty(alloc, env, n.primary, args);
-        try env.intern_fn_ptr(alloc, mapped.as_slice(), nr)
+        if n.flag0 {
+            try env.intern_closure_ty(alloc, mapped.as_slice(), nr)
+        } else {
+            try env.intern_fn_ptr(alloc, mapped.as_slice(), nr)
+        }
     } else {
         try env.intern_tuple(alloc, mapped.as_slice())
     };
@@ -701,12 +705,18 @@ struct LoopFrame {
     first_break_ty: types.TyId;
 }
 
+struct ClosureFrame {
+    base_local: u32;
+    captured: bool;
+}
+
 linear struct FnState {
     generic_ctx: types.GenericCtx;
     locals: col.DynBuf[LocalInfo];
     scope_ids: col.DynBuf[u32];
     scope_marks: col.DynBuf[usize];
     loops: col.DynBuf[LoopFrame];
+    closure_frames: col.DynBuf[ClosureFrame];
     move_snaps: col.DynBuf[MoveSlot];
 }
 
@@ -722,6 +732,8 @@ impl FnState {
         errdefer scope_marks.destroy(alloc);
         let loops = try col.DynBuf.[LoopFrame].init(alloc, 8_usize);
         errdefer loops.destroy(alloc);
+        let closure_frames = try col.DynBuf.[ClosureFrame].init(alloc, 4_usize);
+        errdefer closure_frames.destroy(alloc);
         let move_snaps = try col.DynBuf.[MoveSlot].init(alloc, 64_usize);
         errdefer move_snaps.destroy(alloc);
         return FnState.{
@@ -730,6 +742,7 @@ impl FnState {
             scope_ids: scope_ids,
             scope_marks: scope_marks,
             loops: loops,
+            closure_frames: closure_frames,
             move_snaps: move_snaps,
         };
     }
@@ -744,6 +757,7 @@ impl FnState {
         self.scope_marks.clear();
         try self.scope_marks.push(alloc, 0_usize);
         self.loops.clear();
+        self.closure_frames.clear();
         self.move_snaps.clear();
         return;
     }
@@ -755,6 +769,7 @@ impl FnState {
             scope_ids,
             scope_marks,
             loops,
+            closure_frames,
             move_snaps,
         } = self;
         generic_ctx.destroy(alloc);
@@ -762,6 +777,7 @@ impl FnState {
         scope_ids.destroy(alloc);
         scope_marks.destroy(alloc);
         loops.destroy(alloc);
+        closure_frames.destroy(alloc);
         move_snaps.destroy(alloc);
     }
 }
@@ -786,6 +802,7 @@ view struct Checker {
     in_comptime: bool;
     has_pool_handle_kind: bool;
     pool_handle_kind: types.PoolHandleKind;
+    suppress_inherited_inst_val: bool;
 }
 
 fn expr_span(arena: *ast.AstArena, expr_id: u32) -> span.Span {
@@ -1208,7 +1225,19 @@ impl Checker {
         }
     }
 
+    fn note_local_capture(self: *mut Self, id: u32) {
+        let cfs = self.st.closure_frames.as_mut_slice();
+        var i: usize = 0_usize;
+        while i < cfs.len {
+            if id < cfs[i].base_local {
+                cfs[i].captured = true;
+            }
+            i = i +% 1_usize;
+        }
+    }
+
     fn read_local(self: *mut Self, id: u32, sp: span.Span, as_move: bool) -> types.TyId ! OutOfMemory {
+        self.note_local_capture(id);
         let idx = id.widen.[usize]();
         var name_sym = span.SYM_EMPTY;
         var is_linear = false;
@@ -2571,13 +2600,21 @@ impl Checker {
         match s.kind {
             .Let => {
                 var annot_ty = types.TY_NONE;
+                var annot_had_err = false;
                 if s.b != ast.NONE_ID {
+                    let pre_ty_diag = self.diags.count();
                     annot_ty = try self.resolve_ty(arena, s.b);
+                    annot_had_err = self.diags.count() > pre_ty_diag;
                     if let tn = arena.get_type(s.b) {
                         try self.table.set_span_ty(self.alloc, tn.span, annot_ty);
                     }
                 }
+                let saved_sup = self.suppress_inherited_inst_val;
+                if annot_had_err {
+                    self.suppress_inherited_inst_val = true;
+                }
                 let init_ty = try self.check_expr_rvalue(arena, s.c, annot_ty);
+                self.suppress_inherited_inst_val = saved_sup;
                 let init_sp = expr_span(arena, s.c);
                 let final_ty = if annot_ty != types.TY_NONE {
                     try self.expect_assignable(init_ty, annot_ty, init_sp);
@@ -2590,13 +2627,21 @@ impl Checker {
             }
             .Var => {
                 var annot_ty = types.TY_NONE;
+                var annot_had_err = false;
                 if s.b != ast.NONE_ID {
+                    let pre_ty_diag = self.diags.count();
                     annot_ty = try self.resolve_ty(arena, s.b);
+                    annot_had_err = self.diags.count() > pre_ty_diag;
                     if let tn = arena.get_type(s.b) {
                         try self.table.set_span_ty(self.alloc, tn.span, annot_ty);
                     }
                 }
+                let saved_sup = self.suppress_inherited_inst_val;
+                if annot_had_err {
+                    self.suppress_inherited_inst_val = true;
+                }
                 let init_ty = try self.check_expr_rvalue(arena, s.c, annot_ty);
+                self.suppress_inherited_inst_val = saved_sup;
                 let init_sp = expr_span(arena, s.c);
                 let final_ty = if annot_ty != types.TY_NONE {
                     try self.expect_assignable(init_ty, annot_ty, init_sp);
@@ -3245,6 +3290,7 @@ impl Checker {
         is_self_expr: bool,
         sp: span.Span,
     ) -> types.TyId ! OutOfMemory {
+        self.note_local_capture(id);
         let idx = id.widen.[usize]();
         var is_mut = false;
         var is_self = false;
@@ -3466,6 +3512,13 @@ impl Checker {
             }
             j = j +% 1_usize;
         }
+        if exp_elem == types.TY_NONE && final_elem != types.TY_ERROR && self.env.contains_second_class_ref(final_elem) {
+            try self.emit_err(
+                diag.E0310,
+                e.span,
+                "second-class reference or capturing closure cannot be stored inside an array `[N]T`",
+            );
+        }
         let arr_ty = try self.env.intern_array(self.alloc, elems.len.widen.[u64](), final_elem);
         inferred.destroy(self.alloc);
         return arr_ty;
@@ -3525,7 +3578,15 @@ impl Checker {
                     try self.expect_assignable(val_ty, exp_elem, val_sp);
                     exp_elem
                 } else {
-                    try self.check_concrete_binding_ty(val_ty, val_sp)
+                    let c_el = try self.check_concrete_binding_ty(val_ty, val_sp);
+                    if c_el != types.TY_ERROR && self.env.contains_second_class_ref(c_el) {
+                        try self.emit_err(
+                            diag.E0310,
+                            val_sp,
+                            "second-class reference or capturing closure cannot be stored inside an array `[N]T`",
+                        );
+                    }
+                    c_el
                 };
                 let c_ty = try self.check_expr(arena, e.b, types.TY_USIZE);
                 if c_ty != types.TY_ERROR && !self.env.is_integer(c_ty) {
@@ -3703,7 +3764,7 @@ impl Checker {
                     return try self.read_local(id, e.span, false);
                 }
                 let segs: [1]ast.IdentSpan = [ast.ident_new(e.a, e.span)];
-                return try self.resolve_value_path(segs[0_usize..1_usize], e.span);
+                return try self.resolve_value_path(segs[0_usize..1_usize], expected, e.span);
             }
             .EnumLit => { return try self.check_enum_lit(e.ident, expected, e.span); }
             .Paren => { return try self.check_expr(arena, e.a, expected); }
@@ -3754,7 +3815,7 @@ impl Checker {
             }
             .Orelse => { return try self.check_orelse(arena, e.a, e.body_kind, e.b, expected); }
             .Catch => { return try self.check_catch(arena, e.a, e.ident, e.body_kind, e.b, expected); }
-            .Field => { return try self.check_field_access(arena, e.a, e.ident, e.span); }
+            .Field => { return try self.check_field_access(arena, e.a, e.ident, expected, e.span); }
             .Deref => {
                 let t = try self.check_expr(arena, e.a, types.TY_NONE);
                 let n = self.env.get(t);
@@ -3798,7 +3859,18 @@ impl Checker {
                 var args = try col.DynBuf.[types.GenericVal].init(self.alloc, en.list_len.widen.[usize]() +% 1_usize);
                 errdefer args.destroy(self.alloc);
                 try args.push_slice(self.alloc, self.env.node_gval_list(&en));
+                let saved_sup = self.suppress_inherited_inst_val;
+                if en.list_len > 0_u32 && !self.suppress_inherited_inst_val {
+                    let pre_diag = self.diags.count();
+                    try types.validate_instantiated_ty(
+                        self.alloc, self.env, expected, sp, self.interner, self.diags,
+                    );
+                    if self.diags.count() > pre_diag {
+                        self.suppress_inherited_inst_val = true;
+                    }
+                }
                 try self.check_struct_fields_init(arena, en.primary, args.as_slice(), fields_range, sp);
+                self.suppress_inherited_inst_val = saved_sup;
                 args.destroy(self.alloc);
                 return expected;
             }
@@ -3806,7 +3878,18 @@ impl Checker {
                 var args = try col.DynBuf.[types.GenericVal].init(self.alloc, en.list_len.widen.[usize]() +% 1_usize);
                 errdefer args.destroy(self.alloc);
                 try args.push_slice(self.alloc, self.env.node_gval_list(&en));
+                let saved_sup = self.suppress_inherited_inst_val;
+                if en.list_len > 0_u32 && !self.suppress_inherited_inst_val {
+                    let pre_diag = self.diags.count();
+                    try types.validate_instantiated_ty(
+                        self.alloc, self.env, expected, sp, self.interner, self.diags,
+                    );
+                    if self.diags.count() > pre_diag {
+                        self.suppress_inherited_inst_val = true;
+                    }
+                }
                 try self.check_pool_fields_init(arena, en.primary, args.as_slice(), fields_range, sp);
+                self.suppress_inherited_inst_val = saved_sup;
                 args.destroy(self.alloc);
                 return expected;
             }
@@ -3851,6 +3934,13 @@ impl Checker {
         while i < fields.len {
             let f = fields[i];
             let t = try self.check_expr_rvalue(arena, f.value, types.TY_NONE);
+            if t != types.TY_ERROR && self.env.contains_second_class_ref(t) {
+                try self.emit_err(
+                    diag.E0310,
+                    expr_span(arena, f.value),
+                    "second-class reference or capturing closure cannot be stored in an anonymous struct",
+                );
+            }
             let nm = if ast.ident_is_some(f.name) {
                 f.name.sym
             } else {
@@ -4016,14 +4106,35 @@ impl Checker {
             gargs.destroy(self.alloc);
             return types.TY_ERROR;
         }
+        let had_explicit_gargs = !gargs.is_empty();
         if gargs.is_empty() && expected != types.TY_NONE {
-            let en = self.env.get(expected);
+            var exp_struct = expected;
+            let en0 = self.env.get(exp_struct);
+            if en0.kind == .ErrorUnion {
+                exp_struct = en0.primary;
+            }
+            let en1 = self.env.get(exp_struct);
+            if en1.kind == .Optional {
+                exp_struct = en1.primary;
+            }
+            let en = self.env.get(exp_struct);
             if en.kind == .Struct && en.primary == def_id {
                 try gargs.push_slice(self.alloc, self.env.node_gval_list(&en));
             }
         }
-        try self.check_struct_fields_init(arena, def_id, gargs.as_slice(), fields_range, sp);
         let res = try self.env.intern_struct(self.alloc, def_id, gargs.as_slice());
+        let saved_sup = self.suppress_inherited_inst_val;
+        if !gargs.is_empty() && (had_explicit_gargs || !self.suppress_inherited_inst_val) {
+            let pre_diag = self.diags.count();
+            try types.validate_instantiated_ty(
+                self.alloc, self.env, res, sp, self.interner, self.diags,
+            );
+            if self.diags.count() > pre_diag {
+                self.suppress_inherited_inst_val = true;
+            }
+        }
+        try self.check_struct_fields_init(arena, def_id, gargs.as_slice(), fields_range, sp);
+        self.suppress_inherited_inst_val = saved_sup;
         gargs.destroy(self.alloc);
         return res;
     }
@@ -4257,6 +4368,7 @@ impl Checker {
     fn resolve_value_path(
         self: *mut Self,
         segs: *[ast.IdentSpan],
+        expected: types.TyId,
         sp: span.Span,
     ) -> types.TyId ! OutOfMemory {
         if segs.len == 2_usize {
@@ -4285,7 +4397,14 @@ impl Checker {
                     try ptys.push(self.alloc, ps[i].ty);
                     i = i +% 1_usize;
                 }
-                let fty = try self.env.intern_fn_ptr(self.alloc, ptys.as_slice(), ret);
+                let exp_is_closure = expected != types.TY_NONE
+                    && self.env.get(expected).kind == .FnPtr
+                    && self.env.get(expected).flag0;
+                let fty = if exp_is_closure {
+                    try self.env.intern_closure_ty(self.alloc, ptys.as_slice(), ret)
+                } else {
+                    try self.env.intern_fn_ptr(self.alloc, ptys.as_slice(), ret)
+                };
                 ptys.destroy(self.alloc);
                 return fty;
             }
@@ -4482,6 +4601,7 @@ impl Checker {
         match e.kind {
             .Ident => {
                 if let id = self.lookup_local(e.a) {
+                    self.note_local_capture(id);
                     var is_mut = false;
                     var ty = types.TY_ERROR;
                     var name_sym = span.SYM_EMPTY;
@@ -5484,14 +5604,86 @@ impl Checker {
         {
             return try self.env.intern_vec(self.alloc, types.TY_U32, 3_u8);
         }
-        if self.sym_eq(name.sym, "gpu_vertex_index") || self.sym_eq(name.sym, "gpu_instance_index") {
+        if self.sym_eq(name.sym, "gpu_vertex_index")
+            || self.sym_eq(name.sym, "gpu_instance_index")
+            || self.sym_eq(name.sym, "gpu_draw_index")
+            || self.sym_eq(name.sym, "gpu_base_instance")
+            || self.sym_eq(name.sym, "gpu_subgroup_size")
+            || self.sym_eq(name.sym, "gpu_subgroup_local_id")
+        {
             return types.TY_U32;
         }
         if self.sym_eq(name.sym, "gpu_frag_coord") {
             return try self.env.intern_vec(self.alloc, types.TY_F32, 4_u8);
         }
-        if self.sym_eq(name.sym, "gpu_workgroup_barrier") || self.sym_eq(name.sym, "gpu_discard") {
+        if self.sym_eq(name.sym, "gpu_workgroup_barrier")
+            || self.sym_eq(name.sym, "gpu_discard")
+            || self.sym_eq(name.sym, "gpu_demote")
+        {
             return types.TY_VOID;
+        }
+        if self.sym_eq(name.sym, "gpu_dpdx")
+            || self.sym_eq(name.sym, "gpu_dpdy")
+            || self.sym_eq(name.sym, "gpu_fwidth")
+        {
+            if args.len != 1_usize || args[0_usize].kind != .Expr {
+                try self.emit_err_sym2(diag.E0230, sp, "`@", name.sym, "` expects 1 float or float-vector argument");
+                return types.TY_ERROR;
+            }
+            let hint = if expected != types.TY_NONE { expected } else { types.TY_F32 };
+            let xt = try self.check_expr_rvalue(arena, args[0_usize].node_id, hint);
+            if xt == types.TY_ERROR { return types.TY_ERROR; }
+            if xt == types.TY_COMPTIME_FLOAT { return types.TY_F32; }
+            return xt;
+        }
+        if self.sym_eq(name.sym, "gpu_subgroup_ballot") {
+            if args.len != 1_usize || args[0_usize].kind != .Expr {
+                try self.emit_err(diag.E0230, sp, "`@gpu_subgroup_ballot` expects 1 bool argument");
+                return types.TY_ERROR;
+            }
+            let pt = try self.check_expr_rvalue(arena, args[0_usize].node_id, types.TY_BOOL);
+            try self.expect_assignable(pt, types.TY_BOOL, args[0_usize].span);
+            return try self.env.intern_vec(self.alloc, types.TY_U32, 4_u8);
+        }
+        if self.sym_eq(name.sym, "gpu_subgroup_ballot_bit_count") {
+            if args.len != 1_usize || args[0_usize].kind != .Expr {
+                try self.emit_err(diag.E0230, sp, "`@gpu_subgroup_ballot_bit_count` expects 1 u32x4 argument");
+                return types.TY_ERROR;
+            }
+            let bty = try self.env.intern_vec(self.alloc, types.TY_U32, 4_u8);
+            let at = try self.check_expr_rvalue(arena, args[0_usize].node_id, bty);
+            try self.expect_assignable(at, bty, args[0_usize].span);
+            return types.TY_U32;
+        }
+        if self.sym_eq(name.sym, "gpu_subgroup_exclusive_add")
+            || self.sym_eq(name.sym, "gpu_subgroup_broadcast_first")
+        {
+            if args.len != 1_usize || args[0_usize].kind != .Expr {
+                try self.emit_err_sym2(diag.E0230, sp, "`@", name.sym, "` expects 1 u32 argument");
+                return types.TY_ERROR;
+            }
+            let at = try self.check_expr_rvalue(arena, args[0_usize].node_id, types.TY_U32);
+            try self.expect_assignable(at, types.TY_U32, args[0_usize].span);
+            return types.TY_U32;
+        }
+        if self.sym_eq(name.sym, "gpu_spec_const") {
+            if args.len != 2_usize || args[0_usize].kind != .Expr || args[1_usize].kind != .Expr {
+                try self.emit_err(diag.E0230, sp, "`@gpu_spec_const` expects (spec_id: u32, default_val)");
+                return types.TY_ERROR;
+            }
+            let id_t = try self.check_expr_rvalue(arena, args[0_usize].node_id, types.TY_U32);
+            try self.expect_assignable(id_t, types.TY_U32, args[0_usize].span);
+            let dh = if expected != types.TY_NONE { expected } else { types.TY_NONE };
+            let vt = try self.check_expr_rvalue(arena, args[1_usize].node_id, dh);
+            if vt == types.TY_ERROR { return types.TY_ERROR; }
+            if vt == types.TY_COMPTIME_INT {
+                if expected == types.TY_I32 || expected == types.TY_U32 {
+                    return expected;
+                }
+                return types.TY_U32;
+            }
+            if vt == types.TY_COMPTIME_FLOAT { return types.TY_F32; }
+            return vt;
         }
         if self.sym_eq(name.sym, "embed_gpu_spirv") || self.sym_eq(name.sym, "embed_gpu_msl") {
             if args.len != 1_usize {
@@ -5711,6 +5903,7 @@ impl Checker {
         arena: *ast.AstArena,
         base_id: u32,
         field: ast.IdentSpan,
+        expected: types.TyId,
         sp: span.Span,
     ) -> types.TyId ! OutOfMemory {
         var segs = try col.DynBuf.[ast.IdentSpan].init(self.alloc, 4_usize);
@@ -5760,12 +5953,12 @@ impl Checker {
                                 return ety;
                             }
                         }
-                        let res = try self.resolve_value_path(full, sp);
+                        let res = try self.resolve_value_path(full, expected, sp);
                         segs.destroy(self.alloc);
                         return res;
                     }
                 } else {
-                    let res = try self.resolve_value_path(full, sp);
+                    let res = try self.resolve_value_path(full, expected, sp);
                     segs.destroy(self.alloc);
                     return res;
                 }
@@ -6257,7 +6450,7 @@ impl Checker {
         arena: *ast.AstArena,
         base_id: u32,
         args_range: ast.IdRange,
-        _sp: span.Span,
+        sp: span.Span,
     ) -> types.TyId ! OutOfMemory {
         var segs = try col.DynBuf.[ast.IdentSpan].init(self.alloc, 4_usize);
         errdefer segs.destroy(self.alloc);
@@ -6267,10 +6460,12 @@ impl Checker {
             ) {
                 if target.kind == .Def {
                     var has_sig = false;
+                    var s_is_view = false;
                     var pr = ast.range_empty();
                     var sret = types.TY_ERROR;
                     if let sig = self.env.get_fn(target.target_id) {
                         has_sig = true;
+                        s_is_view = sig.is_view;
                         pr = sig.params;
                         sret = sig.ret;
                     }
@@ -6298,10 +6493,26 @@ impl Checker {
                                 raw_pt = ps[pi].ty;
                             }
                             let sub_pt = try subst_ty(self.alloc, self.env, raw_pt, gvals.as_slice());
+                            if sub_pt != raw_pt {
+                                try types.validate_instantiated_ty(
+                                    self.alloc, self.env, sub_pt, sp, self.interner, self.diags,
+                                );
+                            }
                             try ptys.push(self.alloc, sub_pt);
                             pi = pi +% 1_usize;
                         }
                         let ret = try subst_ty(self.alloc, self.env, sret, gvals.as_slice());
+                        if ret != sret {
+                            let pre_ret = self.diags.count();
+                            try types.validate_instantiated_ty(
+                                self.alloc, self.env, ret, sp, self.interner, self.diags,
+                            );
+                            if self.diags.count() == pre_ret {
+                                try types.validate_fn_ret_ty(
+                                    self.alloc, self.env, s_is_view, ret, sp, self.diags,
+                                );
+                            }
+                        }
                         let fty = try self.env.intern_fn_ptr(self.alloc, ptys.as_slice(), ret);
                         ptys.destroy(self.alloc);
                         gvals.destroy(self.alloc);
@@ -6336,6 +6547,11 @@ impl Checker {
                 try exp_params.push_slice(self.alloc, self.env.node_ty_list(&en));
             }
         }
+        let closure_base_local = self.st.locals.len().trunc.[u32]();
+        try self.st.closure_frames.push(
+            self.alloc,
+            ClosureFrame.{ base_local: closure_base_local, captured: false },
+        );
         try self.push_scope();
         let params = arena.params_range(params_range);
         var p_tys = try col.DynBuf.[types.TyId].init(self.alloc, params.len +% 1_usize);
@@ -6364,9 +6580,22 @@ impl Checker {
         let body_res = try self.check_block_expr(arena, body_id, exp_ret);
         self.sig.ret = saved_ret;
         try self.pop_scope();
+        let cframe = self.st.closure_frames.pop() orelse ClosureFrame.{ base_local: 0_u32, captured: false };
 
         var inferred_ret = body_res.ty;
         if has_exp {
+            if body_res.ty != types.TY_NEVER && body_res.ty != types.TY_ERROR {
+                let bsp = if let blk = arena.get_block(body_id) {
+                    if blk.tail_expr != ast.NONE_ID {
+                        expr_span(arena, blk.tail_expr)
+                    } else {
+                        blk.span
+                    }
+                } else {
+                    span.span_dummy()
+                };
+                try self.expect_assignable(body_res.ty, exp_ret, bsp);
+            }
             inferred_ret = exp_ret;
         } else if body_res.ty == types.TY_NEVER {
             var found_ret = types.TY_VOID;
@@ -6391,7 +6620,12 @@ impl Checker {
             }
             inferred_ret = found_ret;
         }
-        let res = try self.env.intern_fn_ptr(self.alloc, p_tys.as_slice(), inferred_ret);
+        let exp_is_closure = has_exp && self.env.get(expected).flag0;
+        let res = if cframe.captured || exp_is_closure {
+            try self.env.intern_closure_ty(self.alloc, p_tys.as_slice(), inferred_ret)
+        } else {
+            try self.env.intern_fn_ptr(self.alloc, p_tys.as_slice(), inferred_ret)
+        };
         p_tys.destroy(self.alloc);
         exp_params.destroy(self.alloc);
         return res;
@@ -7685,11 +7919,14 @@ impl Checker {
         }
         if self.sym_eq(mname_sym, "drain") {
             let ps: [1]types.TyId = [elem_ty];
-            let cb_ty = try self.env.intern_fn_ptr(self.alloc, ps[0_usize..1_usize], types.TY_VOID);
+            let cb_ty = try self.env.intern_closure_ty(self.alloc, ps[0_usize..1_usize], types.TY_VOID);
             var i: usize = 0_usize;
             while i < args.len {
                 let hint = if i +% 1_usize == args.len { cb_ty } else { types.TY_NONE };
-                _ = try self.check_expr_rvalue(arena, args[i], hint);
+                let at = try self.check_expr_rvalue(arena, args[i], hint);
+                if hint != types.TY_NONE {
+                    try self.expect_assignable(at, hint, expr_span(arena, args[i]));
+                }
                 i = i +% 1_usize;
             }
             return types.TY_VOID;
@@ -7707,9 +7944,14 @@ impl Checker {
         sp: span.Span,
     ) -> ?types.TyId ! OutOfMemory {
         if self.sym_eq(mname_sym, "push") {
+            let val_idx = if args.len == 2_usize { 1_usize } else { 0_usize };
             var i: usize = 0_usize;
             while i < args.len {
-                _ = try self.check_expr_rvalue(arena, args[i], types.TY_NONE);
+                let exp = if i == val_idx { elem_ty } else { types.TY_NONE };
+                let at = try self.check_expr_rvalue(arena, args[i], exp);
+                if exp != types.TY_NONE {
+                    try self.expect_assignable(at, exp, expr_span(arena, args[i]));
+                }
                 i = i +% 1_usize;
             }
             let errs: [1]types.ErrorSource = [types.err_src_builtin(.OutOfMemory)];
@@ -7762,11 +8004,14 @@ impl Checker {
         }
         if self.sym_eq(mname_sym, "drain") {
             let ps: [1]types.TyId = [elem_ty];
-            let cb_ty = try self.env.intern_fn_ptr(self.alloc, ps[0_usize..1_usize], types.TY_VOID);
+            let cb_ty = try self.env.intern_closure_ty(self.alloc, ps[0_usize..1_usize], types.TY_VOID);
             var i: usize = 0_usize;
             while i < args.len {
                 let hint = if i +% 1_usize == args.len { cb_ty } else { types.TY_NONE };
-                _ = try self.check_expr_rvalue(arena, args[i], hint);
+                let at = try self.check_expr_rvalue(arena, args[i], hint);
+                if hint != types.TY_NONE {
+                    try self.expect_assignable(at, hint, expr_span(arena, args[i]));
+                }
                 i = i +% 1_usize;
             }
             return types.TY_VOID;
@@ -7908,6 +8153,185 @@ impl Checker {
                 }
                 return try self.env.intern_vec(self.alloc, types.TY_F32, 4_u8);
             }
+            if self.sym_eq(mname_sym, "sample_lod") {
+                if args.len != 2_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImage2D.sample_lod expects (uv: f32x2, lod: f32)");
+                } else {
+                    let uv_ty = try self.env.intern_vec(self.alloc, types.TY_F32, 2_u8);
+                    let at = try self.check_expr_rvalue(arena, args[0_usize], uv_ty);
+                    try self.expect_assignable(at, uv_ty, expr_span(arena, args[0_usize]));
+                    let lt = try self.check_expr_rvalue(arena, args[1_usize], types.TY_F32);
+                    try self.expect_assignable(lt, types.TY_F32, expr_span(arena, args[1_usize]));
+                }
+                return try self.env.intern_vec(self.alloc, types.TY_F32, 4_u8);
+            }
+            if self.sym_eq(mname_sym, "sample_grad") {
+                if args.len != 3_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImage2D.sample_grad expects (uv: f32x2, ddx: f32x2, ddy: f32x2)");
+                } else {
+                    let v2_ty = try self.env.intern_vec(self.alloc, types.TY_F32, 2_u8);
+                    let a0 = try self.check_expr_rvalue(arena, args[0_usize], v2_ty);
+                    try self.expect_assignable(a0, v2_ty, expr_span(arena, args[0_usize]));
+                    let a1 = try self.check_expr_rvalue(arena, args[1_usize], v2_ty);
+                    try self.expect_assignable(a1, v2_ty, expr_span(arena, args[1_usize]));
+                    let a2 = try self.check_expr_rvalue(arena, args[2_usize], v2_ty);
+                    try self.expect_assignable(a2, v2_ty, expr_span(arena, args[2_usize]));
+                }
+                return try self.env.intern_vec(self.alloc, types.TY_F32, 4_u8);
+            }
+            if self.sym_eq(mname_sym, "load_lod") {
+                if args.len != 2_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImage2D.load_lod expects (coord: u32x2, lod: u32)");
+                } else {
+                    let cty = try self.env.intern_vec(self.alloc, types.TY_U32, 2_u8);
+                    let a0 = try self.check_expr_rvalue(arena, args[0_usize], cty);
+                    try self.expect_assignable(a0, cty, expr_span(arena, args[0_usize]));
+                    let a1 = try self.check_expr_rvalue(arena, args[1_usize], types.TY_U32);
+                    try self.expect_assignable(a1, types.TY_U32, expr_span(arena, args[1_usize]));
+                }
+                return elem_ty;
+            }
+        }
+        if bk == .GpuImage2DArray {
+            if self.sym_eq(mname_sym, "load") {
+                if args.len != 2_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImage2DArray.load expects (coord: u32x2, layer: u32)");
+                } else {
+                    let cty = try self.env.intern_vec(self.alloc, types.TY_U32, 2_u8);
+                    let at = try self.check_expr_rvalue(arena, args[0_usize], cty);
+                    try self.expect_assignable(at, cty, expr_span(arena, args[0_usize]));
+                    let lt = try self.check_expr_rvalue(arena, args[1_usize], types.TY_U32);
+                    try self.expect_assignable(lt, types.TY_U32, expr_span(arena, args[1_usize]));
+                }
+                return elem_ty;
+            }
+            if self.sym_eq(mname_sym, "load_lod") {
+                if args.len != 3_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImage2DArray.load_lod expects (coord: u32x2, layer: u32, lod: u32)");
+                } else {
+                    let cty = try self.env.intern_vec(self.alloc, types.TY_U32, 2_u8);
+                    let a0 = try self.check_expr_rvalue(arena, args[0_usize], cty);
+                    try self.expect_assignable(a0, cty, expr_span(arena, args[0_usize]));
+                    let a1 = try self.check_expr_rvalue(arena, args[1_usize], types.TY_U32);
+                    try self.expect_assignable(a1, types.TY_U32, expr_span(arena, args[1_usize]));
+                    let a2 = try self.check_expr_rvalue(arena, args[2_usize], types.TY_U32);
+                    try self.expect_assignable(a2, types.TY_U32, expr_span(arena, args[2_usize]));
+                }
+                return elem_ty;
+            }
+            if self.sym_eq(mname_sym, "sample") {
+                if args.len != 2_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImage2DArray.sample expects (uv: f32x2, layer: u32)");
+                } else {
+                    let uv_ty = try self.env.intern_vec(self.alloc, types.TY_F32, 2_u8);
+                    let at = try self.check_expr_rvalue(arena, args[0_usize], uv_ty);
+                    try self.expect_assignable(at, uv_ty, expr_span(arena, args[0_usize]));
+                    let lt = try self.check_expr_rvalue(arena, args[1_usize], types.TY_U32);
+                    try self.expect_assignable(lt, types.TY_U32, expr_span(arena, args[1_usize]));
+                }
+                return try self.env.intern_vec(self.alloc, types.TY_F32, 4_u8);
+            }
+            if self.sym_eq(mname_sym, "sample_lod") {
+                if args.len != 3_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImage2DArray.sample_lod expects (uv: f32x2, layer: u32, lod: f32)");
+                } else {
+                    let uv_ty = try self.env.intern_vec(self.alloc, types.TY_F32, 2_u8);
+                    let at = try self.check_expr_rvalue(arena, args[0_usize], uv_ty);
+                    try self.expect_assignable(at, uv_ty, expr_span(arena, args[0_usize]));
+                    let lt = try self.check_expr_rvalue(arena, args[1_usize], types.TY_U32);
+                    try self.expect_assignable(lt, types.TY_U32, expr_span(arena, args[1_usize]));
+                    let dt = try self.check_expr_rvalue(arena, args[2_usize], types.TY_F32);
+                    try self.expect_assignable(dt, types.TY_F32, expr_span(arena, args[2_usize]));
+                }
+                return try self.env.intern_vec(self.alloc, types.TY_F32, 4_u8);
+            }
+            if self.sym_eq(mname_sym, "sample_grad") {
+                if args.len != 4_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImage2DArray.sample_grad expects (uv: f32x2, layer: u32, ddx: f32x2, ddy: f32x2)");
+                } else {
+                    let v2_ty = try self.env.intern_vec(self.alloc, types.TY_F32, 2_u8);
+                    let a0 = try self.check_expr_rvalue(arena, args[0_usize], v2_ty);
+                    try self.expect_assignable(a0, v2_ty, expr_span(arena, args[0_usize]));
+                    let a1 = try self.check_expr_rvalue(arena, args[1_usize], types.TY_U32);
+                    try self.expect_assignable(a1, types.TY_U32, expr_span(arena, args[1_usize]));
+                    let a2 = try self.check_expr_rvalue(arena, args[2_usize], v2_ty);
+                    try self.expect_assignable(a2, v2_ty, expr_span(arena, args[2_usize]));
+                    let a3 = try self.check_expr_rvalue(arena, args[3_usize], v2_ty);
+                    try self.expect_assignable(a3, v2_ty, expr_span(arena, args[3_usize]));
+                }
+                return try self.env.intern_vec(self.alloc, types.TY_F32, 4_u8);
+            }
+        }
+        if bk == .GpuImageCube {
+            let v3_ty = try self.env.intern_vec(self.alloc, types.TY_F32, 3_u8);
+            let v4_ty = try self.env.intern_vec(self.alloc, types.TY_F32, 4_u8);
+            if self.sym_eq(mname_sym, "sample") {
+                if args.len != 1_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImageCube.sample expects 1 dir (f32x4 or vec[f32, 3]) argument");
+                } else {
+                    let at = try self.check_expr_rvalue(arena, args[0_usize], v4_ty);
+                    if at != v3_ty {
+                        try self.expect_assignable(at, v4_ty, expr_span(arena, args[0_usize]));
+                    }
+                }
+                return v4_ty;
+            }
+            if self.sym_eq(mname_sym, "sample_lod") {
+                if args.len != 2_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImageCube.sample_lod expects (dir: f32x4, lod: f32)");
+                } else {
+                    let a0 = try self.check_expr_rvalue(arena, args[0_usize], v4_ty);
+                    if a0 != v3_ty {
+                        try self.expect_assignable(a0, v4_ty, expr_span(arena, args[0_usize]));
+                    }
+                    let a1 = try self.check_expr_rvalue(arena, args[1_usize], types.TY_F32);
+                    try self.expect_assignable(a1, types.TY_F32, expr_span(arena, args[1_usize]));
+                }
+                return v4_ty;
+            }
+            if self.sym_eq(mname_sym, "sample_grad") {
+                if args.len != 3_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuImageCube.sample_grad expects (dir: f32x4, ddx: f32x4, ddy: f32x4)");
+                } else {
+                    let a0 = try self.check_expr_rvalue(arena, args[0_usize], v4_ty);
+                    if a0 != v3_ty { try self.expect_assignable(a0, v4_ty, expr_span(arena, args[0_usize])); }
+                    let a1 = try self.check_expr_rvalue(arena, args[1_usize], v4_ty);
+                    if a1 != v3_ty { try self.expect_assignable(a1, v4_ty, expr_span(arena, args[1_usize])); }
+                    let a2 = try self.check_expr_rvalue(arena, args[2_usize], v4_ty);
+                    if a2 != v3_ty { try self.expect_assignable(a2, v4_ty, expr_span(arena, args[2_usize])); }
+                }
+                return v4_ty;
+            }
+        }
+        if bk == .GpuBuf {
+            if self.sym_eq(mname_sym, "atomic_add")
+                || self.sym_eq(mname_sym, "atomic_min")
+                || self.sym_eq(mname_sym, "atomic_max")
+                || self.sym_eq(mname_sym, "atomic_exchange")
+            {
+                if args.len != 2_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuBuf atomic op expects (idx: u32, val: u32)");
+                } else {
+                    let it = try self.check_expr_rvalue(arena, args[0_usize], types.TY_U32);
+                    try self.expect_assignable(it, types.TY_U32, expr_span(arena, args[0_usize]));
+                    let vt = try self.check_expr_rvalue(arena, args[1_usize], types.TY_U32);
+                    try self.expect_assignable(vt, types.TY_U32, expr_span(arena, args[1_usize]));
+                }
+                return types.TY_U32;
+            }
+            if self.sym_eq(mname_sym, "atomic_cas") {
+                if args.len != 3_usize {
+                    try self.emit_err(diag.E0230, sp, "GpuBuf.atomic_cas expects (idx: u32, expected: u32, desired: u32)");
+                } else {
+                    let it = try self.check_expr_rvalue(arena, args[0_usize], types.TY_U32);
+                    try self.expect_assignable(it, types.TY_U32, expr_span(arena, args[0_usize]));
+                    let et = try self.check_expr_rvalue(arena, args[1_usize], types.TY_U32);
+                    try self.expect_assignable(et, types.TY_U32, expr_span(arena, args[1_usize]));
+                    let dt = try self.check_expr_rvalue(arena, args[2_usize], types.TY_U32);
+                    try self.expect_assignable(dt, types.TY_U32, expr_span(arena, args[2_usize]));
+                }
+                return types.TY_U32;
+            }
         }
         return null;
     }
@@ -7946,6 +8370,9 @@ impl Checker {
             || dn.builtin_kind == .Atomic
             || dn.builtin_kind == .MmioReg
             || dn.builtin_kind == .GpuImage2D
+            || dn.builtin_kind == .GpuImage2DArray
+            || dn.builtin_kind == .GpuImageCube
+            || dn.builtin_kind == .GpuBuf
         {
             var gbuf = try col.DynBuf.[types.GenericVal].init(
                 self.alloc, dn.list_len.widen.[usize]() +% 1_usize,
@@ -8113,6 +8540,7 @@ impl Checker {
                 i = i +% 1_usize;
             }
             let gs = gvals.as_slice();
+            try types.validate_atomic_elem(self.alloc, self.env, gs, sp, self.interner, self.diags);
             let elem_ty = if gs.len > 0_usize && gs[0_usize].kind == .Ty { gs[0_usize].id } else { types.TY_ERROR };
             if args.len != 1_usize {
                 try self.emit_err(diag.E0230, sp, "Atomic.new expects 1 initial value argument");
@@ -8178,7 +8606,13 @@ impl Checker {
                 return vty;
             }
         }
-        if self.sym_eq(field.sym, "init") {
+        if self.sym_eq(field.sym, "init")
+            && (binfo.kind == .Arena
+                || binfo.kind == .ArenaPool
+                || binfo.kind == .SlotPool
+                || binfo.kind == .Buf
+                || binfo.kind == .LinearBuf)
+        {
             var i: usize = 0_usize;
             while i < args.len {
                 _ = try self.check_expr_rvalue(arena, args[i], types.TY_NONE);
@@ -8191,6 +8625,11 @@ impl Checker {
                 try gvals.push(self.alloc, try self.eval_generic_arg(arena, &type_gargs[gi]));
                 gi = gi +% 1_usize;
             }
+            if binfo.kind == .Buf || binfo.kind == .LinearBuf {
+                try types.validate_builtin_container_elem(
+                    self.alloc, self.env, binfo.kind, gvals.as_slice(), sp, self.diags,
+                );
+            }
             let err_kind: types.BuiltinErrorKind = if binfo.kind == .Arena || binfo.kind == .ArenaPool {
                 .MemError
             } else {
@@ -8201,6 +8640,53 @@ impl Checker {
             let res = try self.env.intern_error_union(self.alloc, ok, errs[0_usize..1_usize]);
             gvals.destroy(self.alloc);
             return res;
+        }
+        if binfo.kind == .Prim {
+            let pty = try types.prim_to_ty_id_in_env(self.alloc, binfo.prim, binfo.prim_bits, self.env);
+            if binfo.prim == .Str {
+                try self.emit_err_ty_sym(
+                    diag.E0132,
+                    field.span,
+                    "builtin type `",
+                    pty,
+                    "` has no associated function `",
+                    field.sym,
+                    "` (did you forget `import core.str;`?)",
+                );
+            } else {
+                try self.emit_err_ty_sym(
+                    diag.E0132,
+                    field.span,
+                    "builtin type `",
+                    pty,
+                    "` has no associated function `",
+                    field.sym,
+                    "`",
+                );
+            }
+        } else if binfo.kind == .SimdAlias {
+            let el = try types.prim_to_ty_id_in_env(self.alloc, binfo.prim, binfo.prim_bits, self.env);
+            let vty = try self.env.intern_vec(self.alloc, el, binfo.lanes);
+            try self.emit_err_ty_sym(
+                diag.E0132,
+                field.span,
+                "builtin type `",
+                vty,
+                "` has no associated function `",
+                field.sym,
+                "`",
+            );
+        } else {
+            let bty = try self.env.intern_builtin_empty(self.alloc, binfo.kind);
+            try self.emit_err_ty_sym(
+                diag.E0132,
+                field.span,
+                "builtin type `",
+                bty,
+                "` has no associated function `",
+                field.sym,
+                "`",
+            );
         }
         var k: usize = 0_usize;
         while k < args.len {
@@ -8330,11 +8816,58 @@ impl Checker {
                 || (pn.borrow_kind == .Slice && an.borrow_kind == .Slice)
             {
                 try self.unify_generic_arg(pn.primary, an.primary, gvals);
+            } else if pn.borrow_kind == .Slice && an.borrow_kind == .Single {
+                let arr_n = self.env.get(an.primary);
+                if arr_n.kind == .Array {
+                    try self.unify_generic_arg(pn.primary, arr_n.primary, gvals);
+                }
             }
             return;
         }
-        if pn.kind == .Optional && an.kind == .Optional {
+        if (pn.kind == .Optional && an.kind == .Optional)
+            || (pn.kind == .RawPtr && an.kind == .RawPtr)
+            || (pn.kind == .Array && an.kind == .Array)
+            || (pn.kind == .ErrorUnion && an.kind == .ErrorUnion)
+        {
             try self.unify_generic_arg(pn.primary, an.primary, gvals);
+            return;
+        }
+        if (pn.kind == .Struct && an.kind == .Struct && pn.primary == an.primary)
+            || (pn.kind == .Union && an.kind == .Union && pn.primary == an.primary)
+            || (pn.kind == .Pool && an.kind == .Pool && pn.primary == an.primary)
+            || (pn.kind == .Builtin && an.kind == .Builtin && pn.builtin_kind == an.builtin_kind)
+        {
+            let pgs = self.env.node_gval_list(&pn);
+            let ags = self.env.node_gval_list(&an);
+            var gi: usize = 0_usize;
+            while gi < pgs.len && gi < ags.len {
+                if pgs[gi].kind == .Ty && ags[gi].kind == .Ty {
+                    try self.unify_generic_arg(pgs[gi].id, ags[gi].id, gvals);
+                }
+                gi = gi +% 1_usize;
+            }
+            return;
+        }
+        if pn.kind == .Tuple && an.kind == .Tuple && pn.list_len == an.list_len {
+            let pts = self.env.node_ty_list(&pn);
+            let ats = self.env.node_ty_list(&an);
+            var ti: usize = 0_usize;
+            while ti < pts.len && ti < ats.len {
+                try self.unify_generic_arg(pts[ti], ats[ti], gvals);
+                ti = ti +% 1_usize;
+            }
+            return;
+        }
+        if pn.kind == .FnPtr && an.kind == .FnPtr && pn.list_len == an.list_len {
+            let pts = self.env.node_ty_list(&pn);
+            let ats = self.env.node_ty_list(&an);
+            var fi: usize = 0_usize;
+            while fi < pts.len && fi < ats.len {
+                try self.unify_generic_arg(pts[fi], ats[fi], gvals);
+                fi = fi +% 1_usize;
+            }
+            try self.unify_generic_arg(pn.primary, an.primary, gvals);
+            return;
         }
         return;
     }
@@ -8372,6 +8905,16 @@ impl Checker {
             );
             errdefer uargs.destroy(self.alloc);
             try uargs.push_slice(self.alloc, self.env.node_gval_list(&un));
+            let saved_sup = self.suppress_inherited_inst_val;
+            if un.list_len > 0_u32 && !self.suppress_inherited_inst_val {
+                let pre_diag = self.diags.count();
+                try types.validate_instantiated_ty(
+                    self.alloc, self.env, union_target, sp, self.interner, self.diags,
+                );
+                if self.diags.count() > pre_diag {
+                    self.suppress_inherited_inst_val = true;
+                }
+            }
             var found = false;
             var has_payload = false;
             var raw_pt = types.TY_ERROR;
@@ -8398,6 +8941,7 @@ impl Checker {
                     let got = try self.check_expr_rvalue(arena, args[0_usize], pty);
                     try self.expect_assignable(got, pty, expr_span(arena, args[0_usize]));
                 }
+                self.suppress_inherited_inst_val = saved_sup;
                 uargs.destroy(self.alloc);
                 return union_target;
             }
@@ -8405,10 +8949,12 @@ impl Checker {
                 try self.emit_err_sym2(
                     diag.E0230, sp, "variant `.", v.sym, "` takes no payload arguments",
                 );
+                self.suppress_inherited_inst_val = saved_sup;
                 uargs.destroy(self.alloc);
                 return union_target;
             }
             try self.emit_err_sym2(diag.E0132, v.span, "unknown union variant `.", v.sym, "`");
+            self.suppress_inherited_inst_val = saved_sup;
             uargs.destroy(self.alloc);
             return types.TY_ERROR;
         }
@@ -8695,6 +9241,59 @@ impl Checker {
                 );
                 gvals.destroy(self.alloc);
                 return res;
+            }
+        }
+        if method_gargs_range.len == 0_u32 {
+            var has_fn_field = false;
+            var fn_field_ty = types.TY_ERROR;
+            var fn_field_pub = true;
+            var fn_field_mod: u32 = resolve.MODULE_NONE;
+            if dn.kind == .Struct {
+                var sargs = try col.DynBuf.[types.GenericVal].init(
+                    self.alloc, dn.list_len.widen.[usize]() +% 1_usize,
+                );
+                errdefer sargs.destroy(self.alloc);
+                try sargs.push_slice(self.alloc, self.env.node_gval_list(&dn));
+                if let meta = self.env.get_struct(dn.primary) {
+                    fn_field_mod = meta.module_id;
+                    let fs = self.env.struct_fields_range(meta.fields);
+                    var fi: usize = 0_usize;
+                    while fi < fs.len {
+                        if fs[fi].name == mfield.sym {
+                            let sub_ft = try subst_ty(self.alloc, self.env, fs[fi].ty, sargs.as_slice());
+                            if self.env.get(sub_ft).kind == .FnPtr {
+                                has_fn_field = true;
+                                fn_field_ty = sub_ft;
+                                fn_field_pub = fs[fi].is_pub;
+                            }
+                            break;
+                        }
+                        fi = fi +% 1_usize;
+                    }
+                }
+                sargs.destroy(self.alloc);
+            } else if dn.kind == .AnonStruct {
+                let fs = self.env.node_anon_fields(&dn);
+                var fi: usize = 0_usize;
+                while fi < fs.len {
+                    if fs[fi].name == mfield.sym && self.env.get(fs[fi].ty).kind == .FnPtr {
+                        has_fn_field = true;
+                        fn_field_ty = fs[fi].ty;
+                        break;
+                    }
+                    fi = fi +% 1_usize;
+                }
+            }
+            if has_fn_field {
+                if !fn_field_pub && fn_field_mod != self.mod_id {
+                    try self.emit_err_sym2(
+                        diag.E0133, mfield.span, "field `", mfield.sym, "` is private",
+                    );
+                }
+                if let ce = arena.get_expr(call_expr_id) {
+                    try self.table.set_expr_and_span_ty(self.alloc, ce.a, expr_span(arena, ce.a), fn_field_ty);
+                }
+                return try self.check_fn_ptr_call_args(arena, fn_field_ty, args, sp);
             }
         }
         try self.emit_err_ty_sym(
@@ -9062,6 +9661,45 @@ impl Checker {
     }
 
     @recursive
+    fn check_fn_ptr_call_args(
+        self: *mut Self,
+        arena: *ast.AstArena,
+        ct: types.TyId,
+        args: *[u32],
+        sp: span.Span,
+    ) -> types.TyId ! OutOfMemory {
+        let cn = self.env.get(ct);
+        var params = try col.DynBuf.[types.TyId].init(
+            self.alloc, cn.list_len.widen.[usize]() +% 1_usize,
+        );
+        errdefer params.destroy(self.alloc);
+        try params.push_slice(self.alloc, self.env.node_ty_list(&cn));
+        let ret = cn.primary;
+        let ps = params.as_slice();
+        if args.len != ps.len {
+            var msg = try str.StrBuf.init(self.alloc, 64_usize);
+            errdefer msg.destroy(self.alloc);
+            try msg.push_str_grow(self.alloc, "expected ");
+            try msg.push_u64_grow(self.alloc, ps.len.widen.[u64]());
+            try msg.push_str_grow(self.alloc, " arguments, found ");
+            try msg.push_u64_grow(self.alloc, args.len.widen.[u64]());
+            try self.emit_err_buf(diag.E0230, sp, &msg);
+            msg.destroy(self.alloc);
+        }
+        var i: usize = 0_usize;
+        while i < args.len {
+            let exp = if i < ps.len { ps[i] } else { types.TY_NONE };
+            let at = try self.check_expr_rvalue(arena, args[i], exp);
+            if exp != types.TY_NONE {
+                try self.expect_assignable(at, exp, expr_span(arena, args[i]));
+            }
+            i = i +% 1_usize;
+        }
+        params.destroy(self.alloc);
+        return ret;
+    }
+
+    @recursive
     fn check_indirect_call(
         self: *mut Self,
         arena: *ast.AstArena,
@@ -9072,34 +9710,7 @@ impl Checker {
         let ct = try self.check_expr(arena, callee_id, types.TY_NONE);
         let cn = self.env.get(ct);
         if cn.kind == .FnPtr {
-            var params = try col.DynBuf.[types.TyId].init(
-                self.alloc, cn.list_len.widen.[usize]() +% 1_usize,
-            );
-            errdefer params.destroy(self.alloc);
-            try params.push_slice(self.alloc, self.env.node_ty_list(&cn));
-            let ret = cn.primary;
-            let ps = params.as_slice();
-            if args.len != ps.len {
-                var msg = try str.StrBuf.init(self.alloc, 64_usize);
-                errdefer msg.destroy(self.alloc);
-                try msg.push_str_grow(self.alloc, "expected ");
-                try msg.push_u64_grow(self.alloc, ps.len.widen.[u64]());
-                try msg.push_str_grow(self.alloc, " arguments, found ");
-                try msg.push_u64_grow(self.alloc, args.len.widen.[u64]());
-                try self.emit_err_buf(diag.E0230, sp, &msg);
-                msg.destroy(self.alloc);
-            }
-            var i: usize = 0_usize;
-            while i < args.len {
-                let exp = if i < ps.len { ps[i] } else { types.TY_NONE };
-                let at = try self.check_expr_rvalue(arena, args[i], exp);
-                if exp != types.TY_NONE {
-                    try self.expect_assignable(at, exp, expr_span(arena, args[i]));
-                }
-                i = i +% 1_usize;
-            }
-            params.destroy(self.alloc);
-            return ret;
+            return try self.check_fn_ptr_call_args(arena, ct, args, sp);
         }
         if cn.kind != .Error {
             try self.emit_err_ty2(
@@ -9244,11 +9855,15 @@ impl Checker {
 
         var param_start: usize = 0_usize;
         if self_recv_ty != types.TY_NONE && aps.len > 0_usize && aps[0_usize].is_self {
-            var p0_ty = aps[0_usize].ty;
+            let orig_p0_ty = aps[0_usize].ty;
+            var p0_ty = orig_p0_ty;
             if replace_from != types.TY_NONE {
                 p0_ty = try replace_ty(self.alloc, self.env, p0_ty, replace_from, replace_to);
             }
             let p_ty = try subst_ty(self.alloc, self.env, p0_ty, explicit_gargs);
+            if p_ty != orig_p0_ty {
+                try types.validate_instantiated_ty(self.alloc, self.env, p_ty, sp, self.interner, self.diags);
+            }
             try self.expect_self_compatible(self_recv_ty, p_ty, sp);
             param_start = 1_usize;
         }
@@ -9271,7 +9886,10 @@ impl Checker {
         try inferred.push_slice(self.alloc, explicit_gargs);
         var param_syms = try col.DynBuf.[ParamArgSym].init(self.alloc, args.len +% 1_usize);
         errdefer param_syms.destroy(self.alloc);
+        var arg_had_err = try col.DynBuf.[u8].init(self.alloc, args.len +% 1_usize);
+        errdefer arg_had_err.destroy(self.alloc);
 
+        let saved_sup_call = self.suppress_inherited_inst_val;
         var i: usize = 0_usize;
         while i < args.len {
             let pidx = param_start +% i;
@@ -9290,12 +9908,15 @@ impl Checker {
                 exp_ty = try subst_ty(self.alloc, self.env, raw_p_ty, inferred.as_slice());
                 exp_ty = try self.remap_id_brand_param(exp_ty, param_syms.as_slice());
             }
+            let pre_arg_diags = self.diags.count();
+            self.suppress_inherited_inst_val = false;
             let arg_ty = if is_mut_mod {
                 try self.check_place_mutability(arena, args[i], expr_span(arena, args[i]));
                 try self.check_expr(arena, args[i], exp_ty)
             } else {
                 try self.check_expr_rvalue(arena, args[i], exp_ty)
             };
+            self.suppress_inherited_inst_val = saved_sup_call;
             if has_p {
                 let root_opt = extract_root_ident_sym(arena, args[i]);
                 if let rsym = root_opt {
@@ -9312,36 +9933,65 @@ impl Checker {
                 res_p_ty = try self.remap_id_brand_param(res_p_ty, param_syms.as_slice());
                 try self.expect_assignable(arg_ty, res_p_ty, expr_span(arena, args[i]));
             }
+            let had_e: u8 = if self.diags.count() > pre_arg_diags { 1_u8 } else { 0_u8 };
+            try arg_had_err.push(self.alloc, had_e);
             i = i +% 1_usize;
+        }
+
+        let ahe = arg_had_err.as_slice();
+        var vi: usize = 0_usize;
+        while vi < args.len {
+            let vpidx = param_start +% vi;
+            if vpidx < aps.len && vi < ahe.len && ahe[vi] == 0_u8 {
+                let orig_p_ty = aps[vpidx].ty;
+                var v_ty = orig_p_ty;
+                if replace_from != types.TY_NONE {
+                    v_ty = try replace_ty(self.alloc, self.env, v_ty, replace_from, replace_to);
+                }
+                let v_sub = try subst_ty(self.alloc, self.env, v_ty, inferred.as_slice());
+                if v_sub != orig_p_ty {
+                    try types.validate_instantiated_ty(
+                        self.alloc, self.env, v_sub, expr_span(arena, args[vi]), self.interner, self.diags,
+                    );
+                }
+            }
+            vi = vi +% 1_usize;
         }
 
         try self.check_call_generic_bounds(sig, inferred.as_slice(), sp);
 
         if has_fn_key && !inferred.is_empty() {
-            var all_concrete = true;
+            var all_valid = true;
             let inf_s = inferred.as_slice();
             var ki: usize = 0_usize;
             while ki < inf_s.len {
-                if inf_s[ki].kind == .Ty {
-                    if inf_s[ki].id == types.TY_ERROR || ty_contains_generic_param(inf_s[ki].id, self.env) {
-                        all_concrete = false;
-                        break;
-                    }
+                if inf_s[ki].kind == .Ty && inf_s[ki].id == types.TY_ERROR {
+                    all_valid = false;
+                    break;
                 }
                 ki = ki +% 1_usize;
             }
-            if all_concrete {
+            if all_valid {
                 try self.table.set_call_generic_inst(
                     self.alloc, call_expr_id, sp, fn_key_kind, fn_key_primary, fn_key_secondary, inf_s,
                 );
             }
         }
 
-        var ret_ty = sig.ret;
+        let orig_ret_ty = sig.ret;
+        var ret_ty = orig_ret_ty;
         if replace_from != types.TY_NONE {
             ret_ty = try replace_ty(self.alloc, self.env, ret_ty, replace_from, replace_to);
         }
         let final_ret = try subst_ty(self.alloc, self.env, ret_ty, inferred.as_slice());
+        if final_ret != orig_ret_ty {
+            let ret_diag_before = self.diags.count();
+            try types.validate_instantiated_ty(self.alloc, self.env, final_ret, sp, self.interner, self.diags);
+            if self.diags.count() == ret_diag_before {
+                try types.validate_fn_ret_ty(self.alloc, self.env, sig.is_view, final_ret, sp, self.diags);
+            }
+        }
+        arg_had_err.destroy(self.alloc);
         param_syms.destroy(self.alloc);
         inferred.destroy(self.alloc);
         all_params.destroy(self.alloc);
@@ -9555,6 +10205,34 @@ impl Checker {
             }
         }
 
+        // Bare `fn(...) -> R` <-> capturing `closure(...) -> R`
+        if fn_n.kind == .FnPtr && tn_n.kind == .FnPtr {
+            if fn_n.flag0 && !tn_n.flag0 {
+                try self.emit_err_ty_ty(
+                    diag.E0310,
+                    sp,
+                    "capturing closure `",
+                    from_ty,
+                    "` cannot be converted to bare function pointer `",
+                    to_ty,
+                    "`",
+                );
+                return;
+            }
+            if !fn_n.flag0 && tn_n.flag0 {
+                try self.emit_err_ty_ty(
+                    diag.E0230,
+                    sp,
+                    "bare function pointer `",
+                    from_ty,
+                    "` cannot be implicitly converted to closure `",
+                    to_ty,
+                    "`; wrap it in a closure literal `|...| f(...)`",
+                );
+                return;
+            }
+        }
+
         // Branded `Id[pool]` mismatch -> `E0330`
         if try self.check_id_brand_assign_mismatch(from_ty, to_ty, sp) {
             return;
@@ -9748,6 +10426,7 @@ fn check_top_level_def(
                             sig: sig, in_iface_impl: false, in_comptime: is_ct,
                             has_pool_handle_kind: false,
                             pool_handle_kind: types.PoolHandleKind.{ tag: .SlotPool, brand: span.SYM_EMPTY },
+                            suppress_inherited_inst_val: false,
                         };
                         try ck.check_fn_body(arena, f);
                     }
@@ -9778,6 +10457,7 @@ fn check_top_level_def(
                             sig: sig, in_iface_impl: false, in_comptime: is_ct,
                             has_pool_handle_kind: false,
                             pool_handle_kind: types.PoolHandleKind.{ tag: .SlotPool, brand: span.SYM_EMPTY },
+                            suppress_inherited_inst_val: false,
                         };
                         try ck.check_sys_body(arena, sd);
                     }
@@ -9808,6 +10488,7 @@ fn check_top_level_def(
                             sig: dummy_sig, in_iface_impl: false, in_comptime: true,
                             has_pool_handle_kind: false,
                             pool_handle_kind: types.PoolHandleKind.{ tag: .SlotPool, brand: span.SYM_EMPTY },
+                            suppress_inherited_inst_val: false,
                         };
                         let got = try ck.check_expr(arena, cd.value, cty);
                         try ck.expect_assignable(got, cty, expr_span(arena, cd.value));
@@ -9921,6 +10602,7 @@ fn check_impl_methods(
                                                     pool_handle_kind: types.PoolHandleKind.{
                                                         tag: .SlotPool, brand: span.SYM_EMPTY,
                                                     },
+                                                    suppress_inherited_inst_val: false,
                                                 };
                                                 if im.target_ty != types.TY_ERROR {
                                                     ck.st.generic_ctx.has_self_ty = true;
@@ -10156,6 +10838,7 @@ fn check_single_impl_method(
                                 pool_handle_kind: types.PoolHandleKind.{
                                     tag: .SlotPool, brand: span.SYM_EMPTY,
                                 },
+                                suppress_inherited_inst_val: false,
                             };
                             if im.target_ty != types.TY_ERROR {
                                 ck.st.generic_ctx.has_self_ty = true;

@@ -38,7 +38,7 @@ pub struct LayoutSharedGroup {
     pub member_insts: Vec<(CfgFnKey, Vec<GenericVal>)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct EirProgram {
     pub functions: Vec<EirFunction>,
     pub by_key: BTreeMap<CfgFnKey, usize>,

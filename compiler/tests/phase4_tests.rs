@@ -827,6 +827,7 @@ pub fn main(alloc: *mut AllocCap) -> i32 ! OutOfMemory | ArithError | Utf8Error 
     let parity = compile_and_run_inline(
         "core_all",
         &[
+            core_file("col.eon"),
             core_file("str.eon"),
             core_file("sync.hal.eon"),
             core_file("io.eon"),

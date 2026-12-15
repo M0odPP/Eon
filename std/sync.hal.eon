@@ -1,25 +1,94 @@
 module std.sync @hal;
 
-import core.sync;
+import std.event;
 
-// ---------------------------------------------------------------------------
-// OS blocking synchronization primitives over Linux futex (`std.sync`)
-//   - Mutex + linear MutexGuard
-//   - Condvar (wait / notify_one / notify_all)
-//   - RwLock + linear RwReadGuard / RwWriteGuard
-//   - Channel[T] (bounded heap-backed MPMC ring channel)
-// ---------------------------------------------------------------------------
+// Blocking synchronization primitives built on Linux futexes: `Mutex` with a linear `MutexGuard`,
+// `Condvar`, `RwLock` with linear `RwReadGuard` and `RwWriteGuard`, a bounded MPMC `Channel[T]`
+// backed by a heap buffer, and `NotifyRing[T]`, a bounded ring that signals an `EventFd`.
 
 @inline
-fn sys_nr_futex() -> u64 {
+fn sys_nr_read() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 63_u64;
+    } else {
+        return 0_u64;
+    }
+}
+
+@inline
+fn sys_nr_write() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 64_u64;
+    } else {
+        return 1_u64;
+    }
+}
+
+@inline
+fn sys_nr_futex() -> u64 @noalloc {
     comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
         return 98_u64;
     } else {
         return 202_u64;
     }
 }
+
+@inline
+fn sys_nr_clock_gettime() -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 113_u64;
+    } else {
+        return 228_u64;
+    }
+}
+
 const FUTEX_WAIT_PRIVATE: u64 = 128_u64;
 const FUTEX_WAKE_PRIVATE: u64 = 129_u64;
+const CLOCK_MONOTONIC: u64 = 1_u64;
+const EINTR: i64 = -4_i64;
+const EAGAIN: i64 = -11_i64;
+const ETIMEDOUT: i64 = -110_i64;
+
+extern "C" struct FutexTimespec {
+    tv_sec: i64;
+    tv_nsec: i64;
+}
+
+@naked
+fn syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw {
+            asm("mov x8, x0; mov x0, x1; mov x1, x2; svc #0; ret", options(noreturn));
+        }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw {
+            asm("mv a7, a0; mv a0, a1; mv a1, a2; ecall; ret", options(noreturn));
+        }
+    } else {
+        raw {
+            asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; syscall; ret", options(noreturn));
+        }
+    }
+    return 0_i64;
+}
+
+@naked
+fn syscall3(_nr: u64, _a1: u64, _a2: u64, _a3: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw {
+            asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; svc #0; ret", options(noreturn));
+        }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw {
+            asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; ecall; ret", options(noreturn));
+        }
+    } else {
+        raw {
+            asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; syscall; ret", options(noreturn));
+        }
+    }
+    return 0_i64;
+}
 
 @naked
 fn syscall6(
@@ -30,7 +99,7 @@ fn syscall6(
     _a4: u64,
     _a5: u64,
     _a6: u64,
-) -> i64 {
+) -> i64 @noalloc {
     comptime if @target_arch() == .AArch64 {
         raw {
             asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; mov x4, x5; mov x5, x6; svc #0; ret", options(noreturn));
@@ -48,7 +117,7 @@ fn syscall6(
 }
 
 @naked
-fn atomic_u32_addr(_a: *Atomic[u32]) -> u64 {
+fn atomic_u32_addr(_a: *Atomic[u32]) -> u64 @noalloc {
     comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
         raw {
             asm("ret", options(noreturn));
@@ -61,8 +130,143 @@ fn atomic_u32_addr(_a: *Atomic[u32]) -> u64 {
     return 0_u64;
 }
 
-/// Block the calling thread in the kernel while `word.* == expected`.
-pub fn futex_wait(word: *Atomic[u32], expected: u32) {
+@naked
+fn futex_timespec_addr(_ts: *FutexTimespec) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw {
+            asm("ret", options(noreturn));
+        }
+    } else {
+        raw {
+            asm("mov rax, rdi; ret", options(noreturn));
+        }
+    }
+    return 0_u64;
+}
+
+@naked
+fn futex_timespec_mut_addr(_ts: *mut FutexTimespec) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw {
+            asm("ret", options(noreturn));
+        }
+    } else {
+        raw {
+            asm("mov rax, rdi; ret", options(noreturn));
+        }
+    }
+    return 0_u64;
+}
+
+@naked
+fn slice_ptr_noalloc(_s: *[u8]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn slice_mut_ptr_noalloc(_s: *mut [u8]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@inline
+fn cpu_relax_noalloc() @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("yield"); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("pause"); }
+    } else {
+        raw { asm("pause"); }
+    }
+}
+
+fn efd_signal_raw(fd: i32) @noalloc {
+    if fd < 0_i32 {
+        return;
+    }
+    let val: [8]u8 = [1_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
+    loop {
+        let rc = syscall3(
+            sys_nr_write(),
+            fd.widen.[i64]().bitcast.[u64](),
+            slice_ptr_noalloc(&val),
+            8_u64,
+        );
+        if rc == EINTR {
+            continue;
+        }
+        return;
+    }
+}
+
+fn efd_drain_raw(fd: i32) -> u64 @noalloc {
+    if fd < 0_i32 {
+        return 0_u64;
+    }
+    var val: [8]u8 = [0_u8; 8];
+    loop {
+        let rc = syscall3(
+            sys_nr_read(),
+            fd.widen.[i64]().bitcast.[u64](),
+            slice_mut_ptr_noalloc(&mut val),
+            8_u64,
+        );
+        if rc == EINTR {
+            continue;
+        }
+        if rc == EAGAIN || rc != 8_i64 {
+            return 0_u64;
+        }
+        let lo = val[0_usize].widen.[u64]()
+            | (val[1_usize].widen.[u64]() <<% 8_u64)
+            | (val[2_usize].widen.[u64]() <<% 16_u64)
+            | (val[3_usize].widen.[u64]() <<% 24_u64);
+        let hi = val[4_usize].widen.[u64]()
+            | (val[5_usize].widen.[u64]() <<% 8_u64)
+            | (val[6_usize].widen.[u64]() <<% 16_u64)
+            | (val[7_usize].widen.[u64]() <<% 24_u64);
+        return lo | (hi <<% 32_u64);
+    }
+}
+
+fn sat_add_u64(a: u64, b: u64) -> u64 @noalloc {
+    return (a +? b) catch {
+        return 0xFFFFFFFFFFFFFFFF_u64;
+    };
+}
+
+fn sat_mul_u64(a: u64, b: u64) -> u64 @noalloc {
+    return (a *? b) catch {
+        return 0xFFFFFFFFFFFFFFFF_u64;
+    };
+}
+
+fn monotonic_now_ns() -> u64 @noalloc {
+    var ts = FutexTimespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
+    let rc = syscall2(sys_nr_clock_gettime(), CLOCK_MONOTONIC, futex_timespec_mut_addr(&mut ts));
+    if rc < 0_i64 {
+        return 0_u64;
+    }
+    let sec = if ts.tv_sec > 0_i64 { ts.tv_sec.bitcast.[u64]() } else { 0_u64 };
+    let nsec = if ts.tv_nsec > 0_i64 { ts.tv_nsec.bitcast.[u64]() } else { 0_u64 };
+    return sat_add_u64(sat_mul_u64(sec, 1000000000_u64), nsec);
+}
+
+/// Blocks the calling thread in the kernel until woken, if `word.* == expected` when the call is
+/// made. Returns at once if the value differs. It can also return spuriously, for example after a
+/// signal. It discards the syscall result, so a wakeup cannot be told apart from the other cases,
+/// and callers must re-check their condition in a loop. The futex is process-private
+/// (`FUTEX_WAIT_PRIVATE`).
+pub fn futex_wait(word: *Atomic[u32], expected: u32) @noalloc {
     _ = syscall6(
         sys_nr_futex(),
         atomic_u32_addr(word),
@@ -74,8 +278,43 @@ pub fn futex_wait(word: *Atomic[u32], expected: u32) {
     );
 }
 
-/// Wake at most `count` threads waiting on `word`.
-pub fn futex_wake(word: *Atomic[u32], count: u32) -> i64 {
+/// Like `futex_wait`, but gives up after `timeout_ms` milliseconds. After an `EINTR` interruption
+/// it recomputes the remaining time from `CLOCK_MONOTONIC`, so interruptions do not extend the
+/// timeout.
+/// Returns `false` if the wait timed out (`ETIMEDOUT`, or the deadline passed during an
+/// interruption). Returns `true` otherwise: woken, value already different, or a spurious wakeup.
+pub fn futex_wait_timeout_ms(word: *Atomic[u32], expected: u32, timeout_ms: u64) -> bool @noalloc {
+    let deadline_ns = sat_add_u64(monotonic_now_ns(), sat_mul_u64(timeout_ms, 1000000_u64));
+    var rem_ns = sat_mul_u64(timeout_ms, 1000000_u64);
+    loop {
+        let ts = FutexTimespec.{
+            tv_sec: (rem_ns / 1000000000_u64).bitcast.[i64](),
+            tv_nsec: (rem_ns % 1000000000_u64).bitcast.[i64](),
+        };
+        let rc = syscall6(
+            sys_nr_futex(),
+            atomic_u32_addr(word),
+            FUTEX_WAIT_PRIVATE,
+            expected.widen.[u64](),
+            futex_timespec_addr(&ts),
+            0_u64,
+            0_u64,
+        );
+        if rc == EINTR {
+            let now = monotonic_now_ns();
+            if now >= deadline_ns {
+                return false;
+            }
+            rem_ns = deadline_ns - now;
+            continue;
+        }
+        return rc != ETIMEDOUT;
+    }
+}
+
+/// Wakes at most `count` threads waiting on `word`. Returns the number of threads woken, or a
+/// negative errno.
+pub fn futex_wake(word: *Atomic[u32], count: u32) -> i64 @noalloc {
     return syscall6(
         sys_nr_futex(),
         atomic_u32_addr(word),
@@ -87,9 +326,11 @@ pub fn futex_wake(word: *Atomic[u32], count: u32) -> i64 {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 3-state futex Mutex (0 = unlocked, 1 = locked uncontended, 2 = contended)
-// ---------------------------------------------------------------------------
+// Mutex
+//
+// `state` is 0 when unlocked, 1 when locked with no waiters, and 2 when locked and possibly
+// contended. Locking uses `Acquire` ordering and unlocking uses `Release` ordering, so writes made
+// under the lock are visible to the next holder.
 
 pub linear struct MutexGuard {
     _tag: u8;
@@ -100,23 +341,22 @@ pub struct Mutex {
 }
 
 impl Mutex {
-    pub fn new() -> Mutex {
+    pub fn new() -> Mutex @noalloc {
         return Mutex.{ state: Atomic.[u32].new(0_u32) };
     }
 
-    pub fn try_lock(self: *mut Self) -> ?MutexGuard {
+    pub fn try_lock(self: *mut Self) -> ?MutexGuard @noalloc {
         if self.state.compare_exchange(0_u32, 1_u32, .Acquire, .Relaxed) {
             return MutexGuard.{ _tag: 1_u8 };
         }
         return null;
     }
 
-    pub fn lock(self: *mut Self) -> MutexGuard {
-        // Fast path: uncontended acquire.
+    pub fn lock(self: *mut Self) -> MutexGuard @noalloc {
         if self.state.compare_exchange(0_u32, 1_u32, .Acquire, .Relaxed) {
             return MutexGuard.{ _tag: 1_u8 };
         }
-        // Brief adaptive spin before parking in kernel futex.
+        // Spin up to 40 times before sleeping in the futex.
         var spins: u32 = 0_u32;
         while spins < 40_u32 {
             if self.state.load(.Relaxed) == 0_u32 {
@@ -124,10 +364,11 @@ impl Mutex {
                     return MutexGuard.{ _tag: 1_u8 };
                 }
             }
-            sync.cpu_relax();
+            cpu_relax_noalloc();
             spins = spins +% 1_u32;
         }
-        // Contended slow path: mark state = 2 and sleep in futex.
+        // Contended path: set `state` to 2, so that `unlock` knows to wake a waiter, and sleep in
+        // the futex.
         loop {
             let cur = self.state.load(.Relaxed);
             if cur == 0_u32 {
@@ -143,7 +384,7 @@ impl Mutex {
         }
     }
 
-    pub fn unlock_raw(self: *mut Self) {
+    fn unlock_raw(self: *mut Self) @noalloc {
         let prev = self.state.fetch_sub(1_u32, .Release);
         if prev != 1_u32 {
             self.state.store(0_u32, .Release);
@@ -153,15 +394,24 @@ impl Mutex {
 }
 
 impl MutexGuard {
-    pub fn unlock(self: MutexGuard, m: *mut Mutex) {
+    pub fn unlock(self: MutexGuard, m: *mut Mutex) @noalloc {
         let MutexGuard.{ _tag } = self;
         m.unlock_raw();
     }
 }
 
-// ---------------------------------------------------------------------------
-// Condvar (generation-counter futex condition variable)
-// ---------------------------------------------------------------------------
+// Condvar
+//
+// `seq` is a generation counter. A waiter reads it before releasing the mutex and sleeps in the
+// futex only while it is unchanged. `notify_one` and `notify_all` increment it with `Release`
+// ordering before waking, so a notification sent after the mutex is released is not missed.
+
+/// Result of `Condvar.wait_timeout_ms`. It is linear, so the caller must consume the re-acquired
+/// `MutexGuard` in it. `woken` is `false` if the wait timed out.
+pub linear struct WaitTimeoutResult {
+    pub guard: MutexGuard;
+    pub woken: bool;
+}
 
 pub struct Condvar {
     seq: Atomic[u32];
@@ -172,11 +422,48 @@ impl Condvar {
         return Condvar.{ seq: Atomic.[u32].new(0_u32) };
     }
 
+    /// Releases `guard`, sleeps until notified, and re-acquires `m`. It can return spuriously, so
+    /// callers must re-check their predicate in a loop.
     pub fn wait(self: *mut Self, guard: MutexGuard, m: *mut Mutex) -> MutexGuard {
-        let s = self.seq.load(.Relaxed);
+        let s = self.seq.load(.Acquire);
         guard.unlock(m);
         futex_wait(&self.seq, s);
         return m.lock();
+    }
+
+    /// Releases `guard`, waits up to `timeout_ms` milliseconds, then re-acquires `m`, also after a
+    /// timeout. Returns the guard in a `WaitTimeoutResult` whose `woken` is `false` if the wait
+    /// timed out. A spurious wakeup returns `woken == true`, so callers must re-check their
+    /// predicate in a loop. An `EINTR` interruption does not extend the timeout, because the
+    /// remaining time is recomputed from `CLOCK_MONOTONIC`.
+    pub fn wait_timeout_ms(
+        self: *mut Self,
+        guard: MutexGuard,
+        m: *mut Mutex,
+        timeout_ms: u64,
+    ) -> WaitTimeoutResult {
+        let s = self.seq.load(.Acquire);
+        guard.unlock(m);
+        let woken = futex_wait_timeout_ms(&self.seq, s, timeout_ms);
+        return WaitTimeoutResult.{
+            guard: m.lock(),
+            woken: woken,
+        };
+    }
+
+    /// Like `wait_timeout_ms`, but returns the re-acquired guard directly and stores `true` in
+    /// `*timed_out` if the wait timed out, `false` otherwise. A spurious wakeup leaves it `false`,
+    /// so callers must loop on their predicate.
+    pub fn wait_timeout_guard(
+        self: *mut Self,
+        guard: MutexGuard,
+        m: *mut Mutex,
+        timeout_ms: u64,
+        timed_out: *mut bool,
+    ) -> MutexGuard {
+        let WaitTimeoutResult.{ guard: re_guard, woken } = self.wait_timeout_ms(guard, m, timeout_ms);
+        timed_out.* = !woken;
+        return re_guard;
     }
 
     pub fn notify_one(self: *mut Self) {
@@ -190,9 +477,11 @@ impl Condvar {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RwLock (0 = unlocked, 1..0x7FFFFFFE = readers, 0xFFFFFFFF = writer)
-// ---------------------------------------------------------------------------
+// RwLock
+//
+// `state` is 0 when unlocked, 1 to 0x7FFFFFFE for that many readers, and 0xFFFFFFFF (`RW_WRITER`)
+// when a writer holds the lock. Locking uses `Acquire` ordering and unlocking uses `Release`
+// ordering.
 
 const RW_WRITER: u32 = 0xFFFFFFFF_u32;
 
@@ -281,9 +570,7 @@ impl RwWriteGuard {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bounded MPMC Channel[T] (linear, zero leaks, Mutex + Condvar)
-// ---------------------------------------------------------------------------
+// Bounded MPMC `Channel[T]`, a ring buffer guarded by a `Mutex` and two `Condvar`s.
 
 pub linear struct Channel[T] {
     buf: Buf[T];
@@ -298,6 +585,8 @@ pub linear struct Channel[T] {
 }
 
 impl[T] Channel[T] {
+    /// Creates a channel that holds up to `capacity` values, or one value if `capacity` is `0`. The
+    /// ring buffer is allocated from `alloc`, and `filler` initializes its unused slots.
     pub fn init(alloc: *mut AllocCap, capacity: usize, filler: T) -> Channel[T] ! OutOfMemory {
         let cap = if capacity == 0_usize { 1_usize } else { capacity };
         var buf = try Buf.[T].init(alloc, cap);
@@ -320,6 +609,7 @@ impl[T] Channel[T] {
         };
     }
 
+    /// Appends `val` without waiting for space. Returns `false` if the channel is full or closed.
     pub fn try_send(self: *mut Self, val: T) -> bool {
         let g = self.mu.lock();
         if self.closed || self.count >= self.cap {
@@ -338,6 +628,8 @@ impl[T] Channel[T] {
         return true;
     }
 
+    /// Appends `val`, blocking while the channel is full. Returns `false` if the channel is closed,
+    /// in which case `val` is not stored.
     pub fn send(self: *mut Self, val: T) -> bool {
         var g = self.mu.lock();
         while !self.closed && self.count >= self.cap {
@@ -359,6 +651,7 @@ impl[T] Channel[T] {
         return true;
     }
 
+    /// Removes the oldest value without blocking. Returns `null` if the channel is empty.
     pub fn try_recv(self: *mut Self) -> ?T {
         let g = self.mu.lock();
         if self.count == 0_usize {
@@ -378,6 +671,8 @@ impl[T] Channel[T] {
         return out;
     }
 
+    /// Removes the oldest value, blocking while the channel is empty and open. Returns `null` once
+    /// the channel is closed and empty.
     pub fn recv(self: *mut Self) -> ?T {
         var g = self.mu.lock();
         while self.count == 0_usize && !self.closed {
@@ -400,6 +695,8 @@ impl[T] Channel[T] {
         return out;
     }
 
+    /// Closes the channel and wakes all blocked senders and receivers. Values already queued can
+    /// still be received.
     pub fn close(self: *mut Self) {
         let g = self.mu.lock();
         self.closed = true;
@@ -426,5 +723,155 @@ impl[T] Channel[T] {
         let _ = not_empty;
         let _ = not_full;
         buf.destroy(alloc);
+    }
+}
+
+// `NotifyRing[T]`
+//
+// A bounded MPSC ring that also accepts linear `T`, because it stores values in a `LinearBuf[?T]`.
+// Producers signal an `EventFd` through a `SeqCst` wakeup latch, so a burst of pushes costs one
+// kernel call, and no wakeup is lost on weakly ordered CPUs such as ARM64 and RISC-V 64.
+
+pub linear struct NotifyRing[T] {
+    slots: LinearBuf[?T];
+    cap: usize;
+    head: usize;
+    tail: usize;
+    count: usize;
+    pending_count: Atomic[u64];
+    mu: Mutex;
+    wake_armed: Atomic[u32];
+    efd: event.EventFd;
+}
+
+impl[T] NotifyRing[T] {
+    pub fn init(alloc: *mut AllocCap, capacity: usize) -> NotifyRing[T] ! OutOfMemory | IoError {
+        let cap = if capacity == 0_usize { 1_usize } else { capacity };
+        let efd = try event.EventFd.create();
+        errdefer efd.close();
+        var slots = try LinearBuf.[?T].init(alloc, cap);
+        var i: usize = 0_usize;
+        while i < cap {
+            let empty_slot: ?T = null;
+            _ = slots.push(empty_slot) catch {};
+            i = i +% 1_usize;
+        }
+        let res: NotifyRing[T] = NotifyRing.{
+            slots: slots,
+            cap: cap,
+            head: 0_usize,
+            tail: 0_usize,
+            count: 0_usize,
+            pending_count: Atomic.[u64].new(0_u64),
+            mu: Mutex.new(),
+            wake_armed: Atomic.[u32].new(0_u32),
+            efd: efd,
+        };
+        return res;
+    }
+
+    /// Enqueues `val`. Returns `null` on success, or returns `val` to the caller if the ring is
+    /// full, so a linear value is never lost. Signals the `EventFd` only when the wakeup latch goes
+    /// from disarmed to armed, which happens once per burst until the consumer calls
+    /// `ack_wake_and_try_pop`.
+    pub fn try_push(self: *mut Self, val: T) -> ?T @noalloc {
+        let g = self.mu.lock();
+        if self.count >= self.cap {
+            g.unlock(&mut self.mu);
+            return val;
+        }
+        if let sp = self.slots.get_mut(self.tail) {
+            let prev = sp.*;
+            let wrapped: ?T = val;
+            sp.* = wrapped;
+            let nxt = self.tail +% 1_usize;
+            self.tail = if nxt >= self.cap { 0_usize } else { nxt };
+            self.count = self.count +% 1_usize;
+            self.pending_count.store(self.count.widen.[u64](), .SeqCst);
+            g.unlock(&mut self.mu);
+            if self.wake_armed.swap(1_u32, .SeqCst) == 0_u32 {
+                efd_signal_raw(self.efd.raw_fd());
+            }
+            return prev;
+        }
+        g.unlock(&mut self.mu);
+        return val;
+    }
+
+    /// Pops the oldest queued element, or returns `null` if the ring is empty. Does not touch the
+    /// `EventFd` or the wakeup latch.
+    pub fn try_pop(self: *mut Self) -> ?T @noalloc {
+        let g = self.mu.lock();
+        if self.count == 0_usize {
+            g.unlock(&mut self.mu);
+            return null;
+        }
+        if let sp = self.slots.get_mut(self.head) {
+            let prev = sp.*;
+            let empty: ?T = null;
+            sp.* = empty;
+            let nxt = self.head +% 1_usize;
+            self.head = if nxt >= self.cap { 0_usize } else { nxt };
+            self.count = self.count -% 1_usize;
+            self.pending_count.store(self.count.widen.[u64](), .SeqCst);
+            g.unlock(&mut self.mu);
+            return prev;
+        }
+        g.unlock(&mut self.mu);
+        return null;
+    }
+
+    /// For the consumer to call when `raw_fd()` becomes readable. Drains the `EventFd`, disarms the
+    /// wakeup latch (`wake_armed`) with `SeqCst` ordering, and pops the oldest element, if any.
+    pub fn ack_wake_and_try_pop(self: *mut Self) -> ?T @noalloc {
+        _ = efd_drain_raw(self.efd.raw_fd());
+        self.wake_armed.store(0_u32, .SeqCst);
+        return self.try_pop();
+    }
+
+    /// Returns `true` if items are queued. It reads an atomic counter without taking the lock, and
+    /// is meant for the consumer after a batch of pops stopped at its budget.
+    pub fn has_pending(self: *Self) -> bool @noalloc {
+        return self.pending_count.load(.SeqCst) > 0_u64;
+    }
+
+    /// Signals the `EventFd` again if items remain queued after a partial drain, unless the wakeup
+    /// latch is already armed.
+    pub fn rearm_if_pending(self: *mut Self) @noalloc {
+        if self.has_pending() {
+            if self.wake_armed.swap(1_u32, .SeqCst) == 0_u32 {
+                efd_signal_raw(self.efd.raw_fd());
+            }
+        }
+    }
+
+    pub fn len(self: *Self) -> usize @noalloc {
+        return self.pending_count.load(.Acquire).trunc.[usize]();
+    }
+
+    pub fn cap(self: *Self) -> usize @noalloc {
+        return self.cap;
+    }
+
+    pub fn raw_fd(self: *Self) -> i32 @noalloc {
+        return self.efd.raw_fd();
+    }
+
+    /// Passes each remaining element to `dtor`, frees the slot storage and closes the `EventFd`.
+    pub fn destroy_with(self: NotifyRing[T], alloc: *mut AllocCap, dtor: fn(T, *mut AllocCap)) {
+        let NotifyRing.{ slots, cap, head, tail, count, pending_count, mu, wake_armed, efd } = self;
+        let _ = cap;
+        let _ = head;
+        let _ = tail;
+        let _ = count;
+        let _ = pending_count;
+        let _ = mu;
+        let _ = wake_armed;
+        slots.drain(alloc, |opt_val| {
+            if let v = opt_val {
+                dtor(v, alloc);
+            }
+        });
+        efd.close();
     }
 }

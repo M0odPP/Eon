@@ -476,6 +476,12 @@ fn io_err_code(err: &std::io::Error) -> u32 {
         std::io::ErrorKind::PermissionDenied => 13,
         std::io::ErrorKind::AlreadyExists => 15,
         std::io::ErrorKind::InvalidInput => 16,
+        std::io::ErrorKind::WouldBlock => 18,
+        std::io::ErrorKind::TimedOut => 19,
+        std::io::ErrorKind::ConnectionRefused => 20,
+        std::io::ErrorKind::ConnectionReset => 21,
+        std::io::ErrorKind::BrokenPipe => 22,
+        std::io::ErrorKind::UnexpectedEof => 6,
         _ => 17,
     }
 }
@@ -2093,6 +2099,8 @@ impl<'a> Interp<'a> {
                 self.clock_tick += 100;
                 Ok(IVal::Scalar(self.clock_tick))
             }
+            "eon_rt_live_code_hash" | "eon_rt_expected_code_hash" => Ok(IVal::Scalar(0)),
+            "eon_rt_mt_enter" | "eon_rt_mt_leave" | "eon_rt_tcb_flush_on_exit" => Ok(IVal::Void),
             other => Err(format!("EIR-Interp: unknown extern \"C\" function `{other}`")),
         }
     }
@@ -4165,6 +4173,7 @@ mod tests {
             .expect("repo root")
             .to_path_buf();
         let rt_bytes = fs::read(root.join("std/rt.hal.eon")).expect("read std/rt.hal.eon");
+        let col_bytes = fs::read(root.join("core/col.eon")).expect("read core/col.eon");
         let str_bytes = fs::read(root.join("core/str.eon")).expect("read core/str.eon");
 
         let tmp = std::env::temp_dir().join(format!(
@@ -4225,6 +4234,7 @@ pub fn main(env: *mut Env) -> i32 ! IoError | OutOfMemory | Utf8Error {{
         );
 
         let files = vec![
+            ("core/col.eon".to_owned(), col_bytes),
             ("core/str.eon".to_owned(), str_bytes),
             ("std/rt.hal.eon".to_owned(), rt_bytes),
             ("wave0b_unit.eon".to_owned(), src.into_bytes()),

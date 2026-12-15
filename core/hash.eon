@@ -1,0 +1,1265 @@
+module core.hash;
+
+// Cryptographic and non-cryptographic hash functions: FNV-1a, SplitMix64, xxHash64, CRC32, CRC32C,
+// SHA-1, SHA-256, MD5 and BLAKE3. Every function is `@noalloc`, and the module has no `@hal` code
+// and no `raw` blocks.
+
+// Internal bit and endian helpers
+
+@inline
+fn rotl32(x: u32, n: u32) -> u32 @noalloc {
+    let s = n & 31_u32;
+    return (x <<% s) | (x >> ((32_u32 -% s) & 31_u32));
+}
+
+@inline
+fn rotr32(x: u32, n: u32) -> u32 @noalloc {
+    let s = n & 31_u32;
+    return (x >> s) | (x <<% ((32_u32 -% s) & 31_u32));
+}
+
+@inline
+fn rotl64(x: u64, n: u64) -> u64 @noalloc {
+    let s = n & 63_u64;
+    return (x <<% s) | (x >> ((64_u64 -% s) & 63_u64));
+}
+
+@inline
+fn load_le_u32(buf: *[u8], off: usize) -> u32 @noalloc {
+    if buf.len >= 4_usize && off <= buf.len - 4_usize {
+        return buf[off].widen.[u32]()
+            | (buf[off + 1_usize].widen.[u32]() <<% 8_u32)
+            | (buf[off + 2_usize].widen.[u32]() <<% 16_u32)
+            | (buf[off + 3_usize].widen.[u32]() <<% 24_u32);
+    }
+    return 0_u32;
+}
+
+@inline
+fn load_be_u32(buf: *[u8], off: usize) -> u32 @noalloc {
+    if buf.len >= 4_usize && off <= buf.len - 4_usize {
+        return (buf[off].widen.[u32]() <<% 24_u32)
+            | (buf[off + 1_usize].widen.[u32]() <<% 16_u32)
+            | (buf[off + 2_usize].widen.[u32]() <<% 8_u32)
+            | buf[off + 3_usize].widen.[u32]();
+    }
+    return 0_u32;
+}
+
+@inline
+fn load_le_u64(buf: *[u8], off: usize) -> u64 @noalloc {
+    if buf.len >= 8_usize && off <= buf.len - 8_usize {
+        return buf[off].widen.[u64]()
+            | (buf[off + 1_usize].widen.[u64]() <<% 8_u64)
+            | (buf[off + 2_usize].widen.[u64]() <<% 16_u64)
+            | (buf[off + 3_usize].widen.[u64]() <<% 24_u64)
+            | (buf[off + 4_usize].widen.[u64]() <<% 32_u64)
+            | (buf[off + 5_usize].widen.[u64]() <<% 40_u64)
+            | (buf[off + 6_usize].widen.[u64]() <<% 48_u64)
+            | (buf[off + 7_usize].widen.[u64]() <<% 56_u64);
+    }
+    return 0_u64;
+}
+
+@inline
+fn store_le_u32(out: *mut [u8], off: usize, v: u32) @noalloc {
+    if out.len >= 4_usize && off <= out.len - 4_usize {
+        out[off] = (v & 0xFF_u32).trunc.[u8]();
+        out[off + 1_usize] = ((v >> 8_u32) & 0xFF_u32).trunc.[u8]();
+        out[off + 2_usize] = ((v >> 16_u32) & 0xFF_u32).trunc.[u8]();
+        out[off + 3_usize] = ((v >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    }
+}
+
+@inline
+fn store_be_u32(out: *mut [u8], off: usize, v: u32) @noalloc {
+    if out.len >= 4_usize && off <= out.len - 4_usize {
+        out[off] = ((v >> 24_u32) & 0xFF_u32).trunc.[u8]();
+        out[off + 1_usize] = ((v >> 16_u32) & 0xFF_u32).trunc.[u8]();
+        out[off + 2_usize] = ((v >> 8_u32) & 0xFF_u32).trunc.[u8]();
+        out[off + 3_usize] = (v & 0xFF_u32).trunc.[u8]();
+    }
+}
+
+@inline
+fn store_be_u64(out: *mut [u8], off: usize, v: u64) @noalloc {
+    store_be_u32(out, off, ((v >> 32_u64) & 0xFFFFFFFF_u64).trunc.[u32]());
+    store_be_u32(out, off +% 4_usize, (v & 0xFFFFFFFF_u64).trunc.[u32]());
+}
+
+@inline
+fn store_le_u64(out: *mut [u8], off: usize, v: u64) @noalloc {
+    store_le_u32(out, off, (v & 0xFFFFFFFF_u64).trunc.[u32]());
+    store_le_u32(out, off +% 4_usize, ((v >> 32_u64) & 0xFFFFFFFF_u64).trunc.[u32]());
+}
+
+// Hex encoding
+
+@inline
+fn hex_nibble_lower(n: u8) -> u8 @noalloc {
+    let v = n & 0x0F_u8;
+    return if v < 10_u8 { b'0' +% v } else { b'a' +% (v -% 10_u8) };
+}
+
+/// Writes the lowercase hexadecimal form of `bytes` into `out`, two characters per byte and no
+/// terminator. If `out` is too small, the output is cut off after the last whole pair that fits;
+/// nothing is written when `out.len < 2`.
+pub fn hex_encode_lower(bytes: *[u8], out: *mut [u8]) @noalloc {
+    if out.len < 2_usize {
+        return;
+    }
+    let lim = out.len - 1_usize;
+    var i: usize = 0_usize;
+    var oi: usize = 0_usize;
+    while i < bytes.len && oi < lim {
+        let b = bytes[i];
+        out[oi] = hex_nibble_lower(b >> 4_u8);
+        out[oi + 1_usize] = hex_nibble_lower(b & 0x0F_u8);
+        i = i + 1_usize;
+        oi = oi +% 2_usize;
+    }
+}
+
+// Non-cryptographic hashes: FNV-1a 64, SplitMix64, xxHash64
+
+/// Returns the 64-bit FNV-1a hash of `data`.
+pub fn fnv1a_64(data: *[u8]) -> u64 @noalloc {
+    var h: u64 = 0xCBF29CE484222325_u64;
+    var i: usize = 0_usize;
+    while i < data.len {
+        h = (h ^ data[i].widen.[u64]()) *% 0x00000100000001B3_u64;
+        i = i +% 1_usize;
+    }
+    return h;
+}
+
+/// Returns the same value as `fnv1a_64`.
+pub fn fnv1a64(data: *[u8]) -> u64 @noalloc {
+    return fnv1a_64(data);
+}
+
+/// Mixes `a` and `b` into one 64-bit value with SplitMix64 mixing steps, for example for
+/// `(dev, ino)` or `(seed, key)`. Never returns 0: a zero result is replaced by 1.
+pub fn splitmix64_nonzero(a: u64, b: u64) -> u64 @noalloc {
+    var x = a +% 0x9E3779B97F4A7C15_u64;
+    x = (x ^ (x >> 30_u64)) *% 0xBF58476D1CE4E5B9_u64;
+    x = (x ^ (x >> 27_u64)) *% 0x94D049BB133111EB_u64;
+    x = x ^ (x >> 31_u64);
+    var y = (x ^ (b +% 0x9E3779B97F4A7C15_u64)) +% 0x9E3779B97F4A7C15_u64;
+    y = (y ^ (y >> 30_u64)) *% 0xBF58476D1CE4E5B9_u64;
+    y = (y ^ (y >> 27_u64)) *% 0x94D049BB133111EB_u64;
+    y = y ^ (y >> 31_u64);
+    return if y == 0_u64 { 1_u64 } else { y };
+}
+
+const XXH64_P1: u64 = 0x9E3779B185EBCA87_u64;
+const XXH64_P2: u64 = 0xC2B2AE3D27D4EB4F_u64;
+const XXH64_P3: u64 = 0x165667B19E3779F9_u64;
+const XXH64_P4: u64 = 0x85EBCA77C2B2AE63_u64;
+const XXH64_P5: u64 = 0x27D4EB2F165667C5_u64;
+
+@inline
+fn xxh64_round(acc: u64, inp: u64) -> u64 @noalloc {
+    let a = acc +% (inp *% XXH64_P2);
+    return rotl64(a, 31_u64) *% XXH64_P1;
+}
+
+@inline
+fn xxh64_merge(acc: u64, val: u64) -> u64 @noalloc {
+    let v = xxh64_round(0_u64, val);
+    return ((acc ^ v) *% XXH64_P1) +% XXH64_P4;
+}
+
+/// Returns the xxHash64 (Yann Collet) of `data` for the given `seed`.
+pub fn xxhash64(data: *[u8], seed: u64) -> u64 @noalloc {
+    let n = data.len;
+    var p: usize = 0_usize;
+    var h64: u64 = 0_u64;
+
+    if n >= 32_usize {
+        var v1 = seed +% XXH64_P1 +% XXH64_P2;
+        var v2 = seed +% XXH64_P2;
+        var v3 = seed;
+        var v4 = seed -% XXH64_P1;
+        let limit = n - 32_usize;
+        while p <= limit {
+            v1 = xxh64_round(v1, load_le_u64(data, p));
+            v2 = xxh64_round(v2, load_le_u64(data, p +% 8_usize));
+            v3 = xxh64_round(v3, load_le_u64(data, p +% 16_usize));
+            v4 = xxh64_round(v4, load_le_u64(data, p +% 24_usize));
+            p = p +% 32_usize;
+        }
+        h64 = rotl64(v1, 1_u64) +% rotl64(v2, 7_u64) +% rotl64(v3, 12_u64) +% rotl64(v4, 18_u64);
+        h64 = xxh64_merge(h64, v1);
+        h64 = xxh64_merge(h64, v2);
+        h64 = xxh64_merge(h64, v3);
+        h64 = xxh64_merge(h64, v4);
+    } else {
+        h64 = seed +% XXH64_P5;
+    }
+
+    h64 = h64 +% n.widen.[u64]();
+
+    while p +% 8_usize <= n {
+        let k1 = xxh64_round(0_u64, load_le_u64(data, p));
+        h64 = h64 ^ k1;
+        h64 = (rotl64(h64, 27_u64) *% XXH64_P1) +% XXH64_P4;
+        p = p +% 8_usize;
+    }
+    if p +% 4_usize <= n {
+        h64 = h64 ^ (load_le_u32(data, p).widen.[u64]() *% XXH64_P1);
+        h64 = (rotl64(h64, 23_u64) *% XXH64_P2) +% XXH64_P3;
+        p = p +% 4_usize;
+    }
+    while p < n {
+        h64 = h64 ^ (data[p].widen.[u64]() *% XXH64_P5);
+        h64 = rotl64(h64, 11_u64) *% XXH64_P1;
+        p = p +% 1_usize;
+    }
+
+    h64 = h64 ^ (h64 >> 33_u64);
+    h64 = h64 *% XXH64_P2;
+    h64 = h64 ^ (h64 >> 29_u64);
+    h64 = h64 *% XXH64_P3;
+    h64 = h64 ^ (h64 >> 32_u64);
+    return h64;
+}
+
+/// Returns the same value as `xxhash64`.
+pub fn xxh64(data: *[u8], seed: u64) -> u64 @noalloc {
+    return xxhash64(data, seed);
+}
+
+// CRC32 (IEEE 802.3, reflected polynomial 0xEDB88320) and CRC32C (Castagnoli)
+
+const CRC32_IEEE_LUT: [256]u32 = [
+    0x00000000_u32, 0x77073096_u32, 0xEE0E612C_u32, 0x990951BA_u32,
+    0x076DC419_u32, 0x706AF48F_u32, 0xE963A535_u32, 0x9E6495A3_u32,
+    0x0EDB8832_u32, 0x79DCB8A4_u32, 0xE0D5E91E_u32, 0x97D2D988_u32,
+    0x09B64C2B_u32, 0x7EB17CBD_u32, 0xE7B82D07_u32, 0x90BF1D91_u32,
+    0x1DB71064_u32, 0x6AB020F2_u32, 0xF3B97148_u32, 0x84BE41DE_u32,
+    0x1ADAD47D_u32, 0x6DDDE4EB_u32, 0xF4D4B551_u32, 0x83D385C7_u32,
+    0x136C9856_u32, 0x646BA8C0_u32, 0xFD62F97A_u32, 0x8A65C9EC_u32,
+    0x14015C4F_u32, 0x63066CD9_u32, 0xFA0F3D63_u32, 0x8D080DF5_u32,
+    0x3B6E20C8_u32, 0x4C69105E_u32, 0xD56041E4_u32, 0xA2677172_u32,
+    0x3C03E4D1_u32, 0x4B04D447_u32, 0xD20D85FD_u32, 0xA50AB56B_u32,
+    0x35B5A8FA_u32, 0x42B2986C_u32, 0xDBBBC9D6_u32, 0xACBCF940_u32,
+    0x32D86CE3_u32, 0x45DF5C75_u32, 0xDCD60DCF_u32, 0xABD13D59_u32,
+    0x26D930AC_u32, 0x51DE003A_u32, 0xC8D75180_u32, 0xBFD06116_u32,
+    0x21B4F4B5_u32, 0x56B3C423_u32, 0xCFBA9599_u32, 0xB8BDA50F_u32,
+    0x2802B89E_u32, 0x5F058808_u32, 0xC60CD9B2_u32, 0xB10BE924_u32,
+    0x2F6F7C87_u32, 0x58684C11_u32, 0xC1611DAB_u32, 0xB6662D3D_u32,
+    0x76DC4190_u32, 0x01DB7106_u32, 0x98D220BC_u32, 0xEFD5102A_u32,
+    0x71B18589_u32, 0x06B6B51F_u32, 0x9FBFE4A5_u32, 0xE8B8D433_u32,
+    0x7807C9A2_u32, 0x0F00F934_u32, 0x9609A88E_u32, 0xE10E9818_u32,
+    0x7F6A0DBB_u32, 0x086D3D2D_u32, 0x91646C97_u32, 0xE6635C01_u32,
+    0x6B6B51F4_u32, 0x1C6C6162_u32, 0x856530D8_u32, 0xF262004E_u32,
+    0x6C0695ED_u32, 0x1B01A57B_u32, 0x8208F4C1_u32, 0xF50FC457_u32,
+    0x65B0D9C6_u32, 0x12B7E950_u32, 0x8BBEB8EA_u32, 0xFCB9887C_u32,
+    0x62DD1DDF_u32, 0x15DA2D49_u32, 0x8CD37CF3_u32, 0xFBD44C65_u32,
+    0x4DB26158_u32, 0x3AB551CE_u32, 0xA3BC0074_u32, 0xD4BB30E2_u32,
+    0x4ADFA541_u32, 0x3DD895D7_u32, 0xA4D1C46D_u32, 0xD3D6F4FB_u32,
+    0x4369E96A_u32, 0x346ED9FC_u32, 0xAD678846_u32, 0xDA60B8D0_u32,
+    0x44042D73_u32, 0x33031DE5_u32, 0xAA0A4C5F_u32, 0xDD0D7CC9_u32,
+    0x5005713C_u32, 0x270241AA_u32, 0xBE0B1010_u32, 0xC90C2086_u32,
+    0x5768B525_u32, 0x206F85B3_u32, 0xB966D409_u32, 0xCE61E49F_u32,
+    0x5EDEF90E_u32, 0x29D9C998_u32, 0xB0D09822_u32, 0xC7D7A8B4_u32,
+    0x59B33D17_u32, 0x2EB40D81_u32, 0xB7BD5C3B_u32, 0xC0BA6CAD_u32,
+    0xEDB88320_u32, 0x9ABFB3B6_u32, 0x03B6E20C_u32, 0x74B1D29A_u32,
+    0xEAD54739_u32, 0x9DD277AF_u32, 0x04DB2615_u32, 0x73DC1683_u32,
+    0xE3630B12_u32, 0x94643B84_u32, 0x0D6D6A3E_u32, 0x7A6A5AA8_u32,
+    0xE40ECF0B_u32, 0x9309FF9D_u32, 0x0A00AE27_u32, 0x7D079EB1_u32,
+    0xF00F9344_u32, 0x8708A3D2_u32, 0x1E01F268_u32, 0x6906C2FE_u32,
+    0xF762575D_u32, 0x806567CB_u32, 0x196C3671_u32, 0x6E6B06E7_u32,
+    0xFED41B76_u32, 0x89D32BE0_u32, 0x10DA7A5A_u32, 0x67DD4ACC_u32,
+    0xF9B9DF6F_u32, 0x8EBEEFF9_u32, 0x17B7BE43_u32, 0x60B08ED5_u32,
+    0xD6D6A3E8_u32, 0xA1D1937E_u32, 0x38D8C2C4_u32, 0x4FDFF252_u32,
+    0xD1BB67F1_u32, 0xA6BC5767_u32, 0x3FB506DD_u32, 0x48B2364B_u32,
+    0xD80D2BDA_u32, 0xAF0A1B4C_u32, 0x36034AF6_u32, 0x41047A60_u32,
+    0xDF60EFC3_u32, 0xA867DF55_u32, 0x316E8EEF_u32, 0x4669BE79_u32,
+    0xCB61B38C_u32, 0xBC66831A_u32, 0x256FD2A0_u32, 0x5268E236_u32,
+    0xCC0C7795_u32, 0xBB0B4703_u32, 0x220216B9_u32, 0x5505262F_u32,
+    0xC5BA3BBE_u32, 0xB2BD0B28_u32, 0x2BB45A92_u32, 0x5CB36A04_u32,
+    0xC2D7FFA7_u32, 0xB5D0CF31_u32, 0x2CD99E8B_u32, 0x5BDEAE1D_u32,
+    0x9B64C2B0_u32, 0xEC63F226_u32, 0x756AA39C_u32, 0x026D930A_u32,
+    0x9C0906A9_u32, 0xEB0E363F_u32, 0x72076785_u32, 0x05005713_u32,
+    0x95BF4A82_u32, 0xE2B87A14_u32, 0x7BB12BAE_u32, 0x0CB61B38_u32,
+    0x92D28E9B_u32, 0xE5D5BE0D_u32, 0x7CDCEFB7_u32, 0x0BDBDF21_u32,
+    0x86D3D2D4_u32, 0xF1D4E242_u32, 0x68DDB3F8_u32, 0x1FDA836E_u32,
+    0x81BE16CD_u32, 0xF6B9265B_u32, 0x6FB077E1_u32, 0x18B74777_u32,
+    0x88085AE6_u32, 0xFF0F6A70_u32, 0x66063BCA_u32, 0x11010B5C_u32,
+    0x8F659EFF_u32, 0xF862AE69_u32, 0x616BFFD3_u32, 0x166CCF45_u32,
+    0xA00AE278_u32, 0xD70DD2EE_u32, 0x4E048354_u32, 0x3903B3C2_u32,
+    0xA7672661_u32, 0xD06016F7_u32, 0x4969474D_u32, 0x3E6E77DB_u32,
+    0xAED16A4A_u32, 0xD9D65ADC_u32, 0x40DF0B66_u32, 0x37D83BF0_u32,
+    0xA9BCAE53_u32, 0xDEBB9EC5_u32, 0x47B2CF7F_u32, 0x30B5FFE9_u32,
+    0xBDBDF21C_u32, 0xCABAC28A_u32, 0x53B39330_u32, 0x24B4A3A6_u32,
+    0xBAD03605_u32, 0xCDD70693_u32, 0x54DE5729_u32, 0x23D967BF_u32,
+    0xB3667A2E_u32, 0xC4614AB8_u32, 0x5D681B02_u32, 0x2A6F2B94_u32,
+    0xB40BBE37_u32, 0xC30C8EA1_u32, 0x5A05DF1B_u32, 0x2D02EF8D_u32,
+];
+
+const CRC32C_LUT: [256]u32 = [
+    0x00000000_u32, 0xF26B8303_u32, 0xE13B70F7_u32, 0x1350F3F4_u32,
+    0xC79A971F_u32, 0x35F1141C_u32, 0x26A1E7E8_u32, 0xD4CA64EB_u32,
+    0x8AD958CF_u32, 0x78B2DBCC_u32, 0x6BE22838_u32, 0x9989AB3B_u32,
+    0x4D43CFD0_u32, 0xBF284CD3_u32, 0xAC78BF27_u32, 0x5E133C24_u32,
+    0x105EC76F_u32, 0xE235446C_u32, 0xF165B798_u32, 0x030E349B_u32,
+    0xD7C45070_u32, 0x25AFD373_u32, 0x36FF2087_u32, 0xC494A384_u32,
+    0x9A879FA0_u32, 0x68EC1CA3_u32, 0x7BBCEF57_u32, 0x89D76C54_u32,
+    0x5D1D08BF_u32, 0xAF768BBC_u32, 0xBC267848_u32, 0x4E4DFB4B_u32,
+    0x20BD8EDE_u32, 0xD2D60DDD_u32, 0xC186FE29_u32, 0x33ED7D2A_u32,
+    0xE72719C1_u32, 0x154C9AC2_u32, 0x061C6936_u32, 0xF477EA35_u32,
+    0xAA64D611_u32, 0x580F5512_u32, 0x4B5FA6E6_u32, 0xB93425E5_u32,
+    0x6DFE410E_u32, 0x9F95C20D_u32, 0x8CC531F9_u32, 0x7EAEB2FA_u32,
+    0x30E349B1_u32, 0xC288CAB2_u32, 0xD1D83946_u32, 0x23B3BA45_u32,
+    0xF779DEAE_u32, 0x05125DAD_u32, 0x1642AE59_u32, 0xE4292D5A_u32,
+    0xBA3A117E_u32, 0x4851927D_u32, 0x5B016189_u32, 0xA96AE28A_u32,
+    0x7DA08661_u32, 0x8FCB0562_u32, 0x9C9BF696_u32, 0x6EF07595_u32,
+    0x417B1DBC_u32, 0xB3109EBF_u32, 0xA0406D4B_u32, 0x522BEE48_u32,
+    0x86E18AA3_u32, 0x748A09A0_u32, 0x67DAFA54_u32, 0x95B17957_u32,
+    0xCBA24573_u32, 0x39C9C670_u32, 0x2A993584_u32, 0xD8F2B687_u32,
+    0x0C38D26C_u32, 0xFE53516F_u32, 0xED03A29B_u32, 0x1F682198_u32,
+    0x5125DAD3_u32, 0xA34E59D0_u32, 0xB01EAA24_u32, 0x42752927_u32,
+    0x96BF4DCC_u32, 0x64D4CECF_u32, 0x77843D3B_u32, 0x85EFBE38_u32,
+    0xDBFC821C_u32, 0x2997011F_u32, 0x3AC7F2EB_u32, 0xC8AC71E8_u32,
+    0x1C661503_u32, 0xEE0D9600_u32, 0xFD5D65F4_u32, 0x0F36E6F7_u32,
+    0x61C69362_u32, 0x93AD1061_u32, 0x80FDE395_u32, 0x72966096_u32,
+    0xA65C047D_u32, 0x5437877E_u32, 0x4767748A_u32, 0xB50CF789_u32,
+    0xEB1FCBAD_u32, 0x197448AE_u32, 0x0A24BB5A_u32, 0xF84F3859_u32,
+    0x2C855CB2_u32, 0xDEEEDFB1_u32, 0xCDBE2C45_u32, 0x3FD5AF46_u32,
+    0x7198540D_u32, 0x83F3D70E_u32, 0x90A324FA_u32, 0x62C8A7F9_u32,
+    0xB602C312_u32, 0x44694011_u32, 0x5739B3E5_u32, 0xA55230E6_u32,
+    0xFB410CC2_u32, 0x092A8FC1_u32, 0x1A7A7C35_u32, 0xE811FF36_u32,
+    0x3CDB9BDD_u32, 0xCEB018DE_u32, 0xDDE0EB2A_u32, 0x2F8B6829_u32,
+    0x82F63B78_u32, 0x709DB87B_u32, 0x63CD4B8F_u32, 0x91A6C88C_u32,
+    0x456CAC67_u32, 0xB7072F64_u32, 0xA457DC90_u32, 0x563C5F93_u32,
+    0x082F63B7_u32, 0xFA44E0B4_u32, 0xE9141340_u32, 0x1B7F9043_u32,
+    0xCFB5F4A8_u32, 0x3DDE77AB_u32, 0x2E8E845F_u32, 0xDCE5075C_u32,
+    0x92A8FC17_u32, 0x60C37F14_u32, 0x73938CE0_u32, 0x81F80FE3_u32,
+    0x55326B08_u32, 0xA759E80B_u32, 0xB4091BFF_u32, 0x466298FC_u32,
+    0x1871A4D8_u32, 0xEA1A27DB_u32, 0xF94AD42F_u32, 0x0B21572C_u32,
+    0xDFEB33C7_u32, 0x2D80B0C4_u32, 0x3ED04330_u32, 0xCCBBC033_u32,
+    0xA24BB5A6_u32, 0x502036A5_u32, 0x4370C551_u32, 0xB11B4652_u32,
+    0x65D122B9_u32, 0x97BAA1BA_u32, 0x84EA524E_u32, 0x7681D14D_u32,
+    0x2892ED69_u32, 0xDAF96E6A_u32, 0xC9A99D9E_u32, 0x3BC21E9D_u32,
+    0xEF087A76_u32, 0x1D63F975_u32, 0x0E330A81_u32, 0xFC588982_u32,
+    0xB21572C9_u32, 0x407EF1CA_u32, 0x532E023E_u32, 0xA145813D_u32,
+    0x758FE5D6_u32, 0x87E466D5_u32, 0x94B49521_u32, 0x66DF1622_u32,
+    0x38CC2A06_u32, 0xCAA7A905_u32, 0xD9F75AF1_u32, 0x2B9CD9F2_u32,
+    0xFF56BD19_u32, 0x0D3D3E1A_u32, 0x1E6DCDEE_u32, 0xEC064EED_u32,
+    0xC38D26C4_u32, 0x31E6A5C7_u32, 0x22B65633_u32, 0xD0DDD530_u32,
+    0x0417B1DB_u32, 0xF67C32D8_u32, 0xE52CC12C_u32, 0x1747422F_u32,
+    0x49547E0B_u32, 0xBB3FFD08_u32, 0xA86F0EFC_u32, 0x5A048DFF_u32,
+    0x8ECEE914_u32, 0x7CA56A17_u32, 0x6FF599E3_u32, 0x9D9E1AE0_u32,
+    0xD3D3E1AB_u32, 0x21B862A8_u32, 0x32E8915C_u32, 0xC083125F_u32,
+    0x144976B4_u32, 0xE622F5B7_u32, 0xF5720643_u32, 0x07198540_u32,
+    0x590AB964_u32, 0xAB613A67_u32, 0xB831C993_u32, 0x4A5A4A90_u32,
+    0x9E902E7B_u32, 0x6CFBAD78_u32, 0x7FAB5E8C_u32, 0x8DC0DD8F_u32,
+    0xE330A81A_u32, 0x115B2B19_u32, 0x020BD8ED_u32, 0xF0605BEE_u32,
+    0x24AA3F05_u32, 0xD6C1BC06_u32, 0xC5914FF2_u32, 0x37FACCF1_u32,
+    0x69E9F0D5_u32, 0x9B8273D6_u32, 0x88D28022_u32, 0x7AB90321_u32,
+    0xAE7367CA_u32, 0x5C18E4C9_u32, 0x4F48173D_u32, 0xBD23943E_u32,
+    0xF36E6F75_u32, 0x0105EC76_u32, 0x12551F82_u32, 0xE03E9C81_u32,
+    0x34F4F86A_u32, 0xC69F7B69_u32, 0xD5CF889D_u32, 0x27A40B9E_u32,
+    0x79B737BA_u32, 0x8BDCB4B9_u32, 0x988C474D_u32, 0x6AE7C44E_u32,
+    0xBE2DA0A5_u32, 0x4C4623A6_u32, 0x5F16D052_u32, 0xAD7D5351_u32,
+];
+
+/// Streaming CRC32 hasher for the IEEE 802.3 polynomial, as used by ZIP, gzip and PNG.
+pub struct Crc32 {
+    crc: u32;
+}
+
+impl Crc32 {
+    pub fn new() -> Crc32 @noalloc {
+        return Crc32.{ crc: 0xFFFFFFFF_u32 };
+    }
+
+    pub fn update(self: *mut Self, data: *[u8]) @noalloc {
+        var c = self.crc;
+        var i: usize = 0_usize;
+        while i < data.len {
+            let idx = ((c ^ data[i].widen.[u32]()) & 0xFF_u32).widen.[usize]();
+            c = CRC32_IEEE_LUT[idx] ^ (c >> 8_u32);
+            i = i +% 1_usize;
+        }
+        self.crc = c;
+    }
+
+    pub fn finish(self: *Self) -> u32 @noalloc {
+        return self.crc ^ 0xFFFFFFFF_u32;
+    }
+}
+
+/// Returns the CRC32 (IEEE 802.3) of `data`.
+pub fn crc32_ieee(data: *[u8]) -> u32 @noalloc {
+    var h = Crc32.new();
+    h.update(data);
+    return h.finish();
+}
+
+/// Returns the same value as `crc32_ieee`.
+pub fn crc32(data: *[u8]) -> u32 @noalloc {
+    return crc32_ieee(data);
+}
+
+/// Streaming CRC32C (Castagnoli) hasher.
+pub struct Crc32c {
+    crc: u32;
+}
+
+impl Crc32c {
+    pub fn new() -> Crc32c @noalloc {
+        return Crc32c.{ crc: 0xFFFFFFFF_u32 };
+    }
+
+    pub fn update(self: *mut Self, data: *[u8]) @noalloc {
+        var c = self.crc;
+        var i: usize = 0_usize;
+        while i < data.len {
+            let idx = ((c ^ data[i].widen.[u32]()) & 0xFF_u32).widen.[usize]();
+            c = CRC32C_LUT[idx] ^ (c >> 8_u32);
+            i = i +% 1_usize;
+        }
+        self.crc = c;
+    }
+
+    pub fn finish(self: *Self) -> u32 @noalloc {
+        return self.crc ^ 0xFFFFFFFF_u32;
+    }
+}
+
+/// Returns the CRC32C (Castagnoli) of `data`.
+pub fn crc32c(data: *[u8]) -> u32 @noalloc {
+    var h = Crc32c.new();
+    h.update(data);
+    return h.finish();
+}
+
+// SHA-1 (FIPS 180-4)
+
+fn sha1_compress(state: *mut [5]u32, block: *[u8], off: usize) @noalloc {
+    var w: [80]u32 = [0_u32; 80];
+    var i: usize = 0_usize;
+    while i < 16_usize {
+        w[i] = load_be_u32(block, off +% (i *% 4_usize));
+        i = i +% 1_usize;
+    }
+    while i < 80_usize {
+        let x = w[i - 3_usize] ^ w[i - 8_usize] ^ w[i - 14_usize] ^ w[i - 16_usize];
+        w[i] = rotl32(x, 1_u32);
+        i = i +% 1_usize;
+    }
+
+    var a = state[0_usize];
+    var b = state[1_usize];
+    var c = state[2_usize];
+    var d = state[3_usize];
+    var e = state[4_usize];
+
+    var r: usize = 0_usize;
+    while r < 80_usize {
+        var f: u32 = 0_u32;
+        var k: u32 = 0_u32;
+        if r < 20_usize {
+            f = (b & c) | ((~b) & d);
+            k = 0x5A827999_u32;
+        } else if r < 40_usize {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1_u32;
+        } else if r < 60_usize {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDC_u32;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6_u32;
+        }
+        let temp = rotl32(a, 5_u32) +% f +% e +% k +% w[r];
+        e = d;
+        d = c;
+        c = rotl32(b, 30_u32);
+        b = a;
+        a = temp;
+        r = r +% 1_usize;
+    }
+
+    state[0_usize] = state[0_usize] +% a;
+    state[1_usize] = state[1_usize] +% b;
+    state[2_usize] = state[2_usize] +% c;
+    state[3_usize] = state[3_usize] +% d;
+    state[4_usize] = state[4_usize] +% e;
+}
+
+/// Streaming SHA-1 hasher (FIPS 180-4) for Git object ids and legacy checksums.
+pub struct Sha1 {
+    state: [5]u32;
+    buf: [64]u8;
+    buf_len: usize;
+    total_len: u64;
+}
+
+impl Sha1 {
+    pub fn new() -> Sha1 @noalloc {
+        return Sha1.{
+            state: [0x67452301_u32, 0xEFCDAB89_u32, 0x98BADCFE_u32, 0x10325476_u32, 0xC3D2E1F0_u32],
+            buf: [0_u8; 64],
+            buf_len: 0_usize,
+            total_len: 0_u64,
+        };
+    }
+
+    pub fn update(self: *mut Self, data: *[u8]) @noalloc {
+        if data.len == 0_usize {
+            return;
+        }
+        self.total_len = self.total_len +% data.len.widen.[u64]();
+        var pos: usize = 0_usize;
+
+        if self.buf_len > 0_usize && self.buf_len < 64_usize {
+            let need = 64_usize - self.buf_len;
+            let take = if data.len < need { data.len } else { need };
+            var k: usize = 0_usize;
+            while k < take {
+                let di = self.buf_len +% k;
+                if di < 64_usize && k < data.len {
+                    self.buf[di] = data[k];
+                }
+                k = k +% 1_usize;
+            }
+            self.buf_len = self.buf_len +% take;
+            pos = take;
+            if self.buf_len == 64_usize {
+                sha1_compress(&mut self.state, &self.buf, 0_usize);
+                self.buf_len = 0_usize;
+            }
+        }
+
+        while pos +% 64_usize <= data.len {
+            sha1_compress(&mut self.state, data, pos);
+            pos = pos +% 64_usize;
+        }
+
+        while pos < data.len && self.buf_len < 64_usize {
+            self.buf[self.buf_len] = data[pos];
+            self.buf_len = self.buf_len +% 1_usize;
+            pos = pos +% 1_usize;
+        }
+    }
+
+    pub fn finish(self: *Self) -> [20]u8 @noalloc {
+        var st = self.state;
+        var pad: [128]u8 = [0_u8; 128];
+        let bl = if self.buf_len <= 64_usize { self.buf_len } else { 64_usize };
+        var i: usize = 0_usize;
+        while i < bl {
+            pad[i] = self.buf[i];
+            i = i +% 1_usize;
+        }
+        pad[bl] = 0x80_u8;
+        let pad_blocks_len: usize = if bl < 56_usize { 64_usize } else { 128_usize };
+        let bit_len = self.total_len *% 8_u64;
+        store_be_u64(&mut pad, pad_blocks_len - 8_usize, bit_len);
+
+        sha1_compress(&mut st, &pad, 0_usize);
+        if pad_blocks_len == 128_usize {
+            sha1_compress(&mut st, &pad, 64_usize);
+        }
+
+        var out: [20]u8 = [0_u8; 20];
+        var wi: usize = 0_usize;
+        while wi < 5_usize {
+            store_be_u32(&mut out, wi *% 4_usize, st[wi]);
+            wi = wi +% 1_usize;
+        }
+        return out;
+    }
+}
+
+/// Returns the 20-byte SHA-1 digest of `data`.
+pub fn sha1(data: *[u8]) -> [20]u8 @noalloc {
+    var h = Sha1.new();
+    h.update(data);
+    return h.finish();
+}
+
+// SHA-256 (FIPS 180-4)
+
+const SHA256_K: [64]u32 = [
+    0x428A2F98_u32, 0x71374491_u32, 0xB5C0FBCF_u32, 0xE9B5DBA5_u32,
+    0x3956C25B_u32, 0x59F111F1_u32, 0x923F82A4_u32, 0xAB1C5ED5_u32,
+    0xD807AA98_u32, 0x12835B01_u32, 0x243185BE_u32, 0x550C7DC3_u32,
+    0x72BE5D74_u32, 0x80DEB1FE_u32, 0x9BDC06A7_u32, 0xC19BF174_u32,
+    0xE49B69C1_u32, 0xEFBE4786_u32, 0x0FC19DC6_u32, 0x240CA1CC_u32,
+    0x2DE92C6F_u32, 0x4A7484AA_u32, 0x5CB0A9DC_u32, 0x76F988DA_u32,
+    0x983E5152_u32, 0xA831C66D_u32, 0xB00327C8_u32, 0xBF597FC7_u32,
+    0xC6E00BF3_u32, 0xD5A79147_u32, 0x06CA6351_u32, 0x14292967_u32,
+    0x27B70A85_u32, 0x2E1B2138_u32, 0x4D2C6DFC_u32, 0x53380D13_u32,
+    0x650A7354_u32, 0x766A0ABB_u32, 0x81C2C92E_u32, 0x92722C85_u32,
+    0xA2BFE8A1_u32, 0xA81A664B_u32, 0xC24B8B70_u32, 0xC76C51A3_u32,
+    0xD192E819_u32, 0xD6990624_u32, 0xF40E3585_u32, 0x106AA070_u32,
+    0x19A4C116_u32, 0x1E376C08_u32, 0x2748774C_u32, 0x34B0BCB5_u32,
+    0x391C0CB3_u32, 0x4ED8AA4A_u32, 0x5B9CCA4F_u32, 0x682E6FF3_u32,
+    0x748F82EE_u32, 0x78A5636F_u32, 0x84C87814_u32, 0x8CC70208_u32,
+    0x90BEFFFA_u32, 0xA4506CEB_u32, 0xBEF9A3F7_u32, 0xC67178F2_u32,
+];
+
+fn sha256_compress(state: *mut [8]u32, block: *[u8], off: usize) @noalloc {
+    var w: [64]u32 = [0_u32; 64];
+    var i: usize = 0_usize;
+    while i < 16_usize {
+        w[i] = load_be_u32(block, off +% (i *% 4_usize));
+        i = i +% 1_usize;
+    }
+    while i < 64_usize {
+        let s0 = rotr32(w[i - 15_usize], 7_u32) ^ rotr32(w[i - 15_usize], 18_u32) ^ (w[i - 15_usize] >> 3_u32);
+        let s1 = rotr32(w[i - 2_usize], 17_u32) ^ rotr32(w[i - 2_usize], 19_u32) ^ (w[i - 2_usize] >> 10_u32);
+        w[i] = w[i - 16_usize] +% s0 +% w[i - 7_usize] +% s1;
+        i = i +% 1_usize;
+    }
+
+    var a = state[0_usize];
+    var b = state[1_usize];
+    var c = state[2_usize];
+    var d = state[3_usize];
+    var e = state[4_usize];
+    var f = state[5_usize];
+    var g = state[6_usize];
+    var h = state[7_usize];
+
+    var r: usize = 0_usize;
+    while r < 64_usize {
+        let sum1 = rotr32(e, 6_u32) ^ rotr32(e, 11_u32) ^ rotr32(e, 25_u32);
+        let ch = (e & f) ^ ((~e) & g);
+        let t1 = h +% sum1 +% ch +% SHA256_K[r] +% w[r];
+        let sum0 = rotr32(a, 2_u32) ^ rotr32(a, 13_u32) ^ rotr32(a, 22_u32);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = sum0 +% maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d +% t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 +% t2;
+        r = r +% 1_usize;
+    }
+
+    state[0_usize] = state[0_usize] +% a;
+    state[1_usize] = state[1_usize] +% b;
+    state[2_usize] = state[2_usize] +% c;
+    state[3_usize] = state[3_usize] +% d;
+    state[4_usize] = state[4_usize] +% e;
+    state[5_usize] = state[5_usize] +% f;
+    state[6_usize] = state[6_usize] +% g;
+    state[7_usize] = state[7_usize] +% h;
+}
+
+/// Streaming SHA-256 hasher (FIPS 180-4).
+pub struct Sha256 {
+    state: [8]u32;
+    buf: [64]u8;
+    buf_len: usize;
+    total_len: u64;
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256 @noalloc {
+        return Sha256.{
+            state: [
+                0x6A09E667_u32, 0xBB67AE85_u32, 0x3C6EF372_u32, 0xA54FF53A_u32,
+                0x510E527F_u32, 0x9B05688C_u32, 0x1F83D9AB_u32, 0x5BE0CD19_u32,
+            ],
+            buf: [0_u8; 64],
+            buf_len: 0_usize,
+            total_len: 0_u64,
+        };
+    }
+
+    pub fn update(self: *mut Self, data: *[u8]) @noalloc {
+        if data.len == 0_usize {
+            return;
+        }
+        self.total_len = self.total_len +% data.len.widen.[u64]();
+        var pos: usize = 0_usize;
+
+        if self.buf_len > 0_usize && self.buf_len < 64_usize {
+            let need = 64_usize - self.buf_len;
+            let take = if data.len < need { data.len } else { need };
+            var k: usize = 0_usize;
+            while k < take {
+                let di = self.buf_len +% k;
+                if di < 64_usize && k < data.len {
+                    self.buf[di] = data[k];
+                }
+                k = k +% 1_usize;
+            }
+            self.buf_len = self.buf_len +% take;
+            pos = take;
+            if self.buf_len == 64_usize {
+                sha256_compress(&mut self.state, &self.buf, 0_usize);
+                self.buf_len = 0_usize;
+            }
+        }
+
+        while pos +% 64_usize <= data.len {
+            sha256_compress(&mut self.state, data, pos);
+            pos = pos +% 64_usize;
+        }
+
+        while pos < data.len && self.buf_len < 64_usize {
+            self.buf[self.buf_len] = data[pos];
+            self.buf_len = self.buf_len +% 1_usize;
+            pos = pos +% 1_usize;
+        }
+    }
+
+    pub fn finish(self: *Self) -> [32]u8 @noalloc {
+        var st = self.state;
+        var pad: [128]u8 = [0_u8; 128];
+        let bl = if self.buf_len <= 64_usize { self.buf_len } else { 64_usize };
+        var i: usize = 0_usize;
+        while i < bl {
+            pad[i] = self.buf[i];
+            i = i +% 1_usize;
+        }
+        pad[bl] = 0x80_u8;
+        let pad_blocks_len: usize = if bl < 56_usize { 64_usize } else { 128_usize };
+        let bit_len = self.total_len *% 8_u64;
+        store_be_u64(&mut pad, pad_blocks_len - 8_usize, bit_len);
+
+        sha256_compress(&mut st, &pad, 0_usize);
+        if pad_blocks_len == 128_usize {
+            sha256_compress(&mut st, &pad, 64_usize);
+        }
+
+        var out: [32]u8 = [0_u8; 32];
+        var wi: usize = 0_usize;
+        while wi < 8_usize {
+            store_be_u32(&mut out, wi *% 4_usize, st[wi]);
+            wi = wi +% 1_usize;
+        }
+        return out;
+    }
+}
+
+/// Returns the 32-byte SHA-256 digest of `data`.
+pub fn sha256(data: *[u8]) -> [32]u8 @noalloc {
+    var h = Sha256.new();
+    h.update(data);
+    return h.finish();
+}
+
+// MD5 (RFC 1321)
+//
+// MD5 is cryptographically broken. Use it only for legacy protocol compatibility (for example
+// Freedesktop Thumbnail v0.8.0 URI hashing) and display checksums, never for authentication,
+// integrity or security.
+
+const MD5_K: [64]u32 = [
+    0xD76AA478_u32, 0xE8C7B756_u32, 0x242070DB_u32, 0xC1BDCEEE_u32,
+    0xF57C0FAF_u32, 0x4787C62A_u32, 0xA8304613_u32, 0xFD469501_u32,
+    0x698098D8_u32, 0x8B44F7AF_u32, 0xFFFF5BB1_u32, 0x895CD7BE_u32,
+    0x6B901122_u32, 0xFD987193_u32, 0xA679438E_u32, 0x49B40821_u32,
+    0xF61E2562_u32, 0xC040B340_u32, 0x265E5A51_u32, 0xE9B6C7AA_u32,
+    0xD62F105D_u32, 0x02441453_u32, 0xD8A1E681_u32, 0xE7D3FBC8_u32,
+    0x21E1CDE6_u32, 0xC33707D6_u32, 0xF4D50D87_u32, 0x455A14ED_u32,
+    0xA9E3E905_u32, 0xFCEFA3F8_u32, 0x676F02D9_u32, 0x8D2A4C8A_u32,
+    0xFFFA3942_u32, 0x8771F681_u32, 0x6D9D6122_u32, 0xFDE5380C_u32,
+    0xA4BEEA44_u32, 0x4BDECFA9_u32, 0xF6BB4B60_u32, 0xBEBFBC70_u32,
+    0x289B7EC6_u32, 0xEAA127FA_u32, 0xD4EF3085_u32, 0x04881D05_u32,
+    0xD9D4D039_u32, 0xE6DB99E5_u32, 0x1FA27CF8_u32, 0xC4AC5665_u32,
+    0xF4292244_u32, 0x432AFF97_u32, 0xAB9423A7_u32, 0xFC93A039_u32,
+    0x655B59C3_u32, 0x8F0CCC92_u32, 0xFFEFF47D_u32, 0x85845DD1_u32,
+    0x6FA87E4F_u32, 0xFE2CE6E0_u32, 0xA3014314_u32, 0x4E0811A1_u32,
+    0xF7537E82_u32, 0xBD3AF235_u32, 0x2AD7D2BB_u32, 0xEB86D391_u32,
+];
+
+const MD5_S: [64]u32 = [
+    7_u32, 12_u32, 17_u32, 22_u32, 7_u32, 12_u32, 17_u32, 22_u32,
+    7_u32, 12_u32, 17_u32, 22_u32, 7_u32, 12_u32, 17_u32, 22_u32,
+    5_u32,  9_u32, 14_u32, 20_u32, 5_u32,  9_u32, 14_u32, 20_u32,
+    5_u32,  9_u32, 14_u32, 20_u32, 5_u32,  9_u32, 14_u32, 20_u32,
+    4_u32, 11_u32, 16_u32, 23_u32, 4_u32, 11_u32, 16_u32, 23_u32,
+    4_u32, 11_u32, 16_u32, 23_u32, 4_u32, 11_u32, 16_u32, 23_u32,
+    6_u32, 10_u32, 15_u32, 21_u32, 6_u32, 10_u32, 15_u32, 21_u32,
+    6_u32, 10_u32, 15_u32, 21_u32, 6_u32, 10_u32, 15_u32, 21_u32,
+];
+
+fn md5_compress(state: *mut [4]u32, block: *[u8], off: usize) @noalloc {
+    var m: [16]u32 = [0_u32; 16];
+    var i: usize = 0_usize;
+    while i < 16_usize {
+        m[i] = load_le_u32(block, off +% (i *% 4_usize));
+        i = i +% 1_usize;
+    }
+
+    var a = state[0_usize];
+    var b = state[1_usize];
+    var c = state[2_usize];
+    var d = state[3_usize];
+
+    var r: usize = 0_usize;
+    while r < 64_usize {
+        var f: u32 = 0_u32;
+        var g: usize = 0_usize;
+        if r < 16_usize {
+            f = (b & c) | ((~b) & d);
+            g = r;
+        } else if r < 32_usize {
+            f = (d & b) | ((~d) & c);
+            g = ((5_usize *% r) +% 1_usize) & 15_usize;
+        } else if r < 48_usize {
+            f = b ^ c ^ d;
+            g = ((3_usize *% r) +% 5_usize) & 15_usize;
+        } else {
+            f = c ^ (b | (~d));
+            g = (7_usize *% r) & 15_usize;
+        }
+        let temp = d;
+        d = c;
+        c = b;
+        b = b +% rotl32(a +% f +% MD5_K[r] +% m[g], MD5_S[r]);
+        a = temp;
+        r = r +% 1_usize;
+    }
+
+    state[0_usize] = state[0_usize] +% a;
+    state[1_usize] = state[1_usize] +% b;
+    state[2_usize] = state[2_usize] +% c;
+    state[3_usize] = state[3_usize] +% d;
+}
+
+/// Streaming MD5 hasher (RFC 1321). Use it only for legacy checksums and Freedesktop thumbnails,
+/// never for security.
+pub struct Md5 {
+    state: [4]u32;
+    buf: [64]u8;
+    buf_len: usize;
+    total_len: u64;
+}
+
+impl Md5 {
+    pub fn new() -> Md5 @noalloc {
+        return Md5.{
+            state: [0x67452301_u32, 0xEFCDAB89_u32, 0x98BADCFE_u32, 0x10325476_u32],
+            buf: [0_u8; 64],
+            buf_len: 0_usize,
+            total_len: 0_u64,
+        };
+    }
+
+    pub fn update(self: *mut Self, data: *[u8]) @noalloc {
+        if data.len == 0_usize {
+            return;
+        }
+        self.total_len = self.total_len +% data.len.widen.[u64]();
+        var pos: usize = 0_usize;
+
+        if self.buf_len > 0_usize && self.buf_len < 64_usize {
+            let need = 64_usize - self.buf_len;
+            let take = if data.len < need { data.len } else { need };
+            var k: usize = 0_usize;
+            while k < take {
+                let di = self.buf_len +% k;
+                if di < 64_usize && k < data.len {
+                    self.buf[di] = data[k];
+                }
+                k = k +% 1_usize;
+            }
+            self.buf_len = self.buf_len +% take;
+            pos = take;
+            if self.buf_len == 64_usize {
+                md5_compress(&mut self.state, &self.buf, 0_usize);
+                self.buf_len = 0_usize;
+            }
+        }
+
+        while pos +% 64_usize <= data.len {
+            md5_compress(&mut self.state, data, pos);
+            pos = pos +% 64_usize;
+        }
+
+        while pos < data.len && self.buf_len < 64_usize {
+            self.buf[self.buf_len] = data[pos];
+            self.buf_len = self.buf_len +% 1_usize;
+            pos = pos +% 1_usize;
+        }
+    }
+
+    pub fn finish(self: *Self) -> [16]u8 @noalloc {
+        var st = self.state;
+        var pad: [128]u8 = [0_u8; 128];
+        let bl = if self.buf_len <= 64_usize { self.buf_len } else { 64_usize };
+        var i: usize = 0_usize;
+        while i < bl {
+            pad[i] = self.buf[i];
+            i = i +% 1_usize;
+        }
+        pad[bl] = 0x80_u8;
+        let pad_blocks_len: usize = if bl < 56_usize { 64_usize } else { 128_usize };
+        let bit_len = self.total_len *% 8_u64;
+        store_le_u64(&mut pad, pad_blocks_len - 8_usize, bit_len);
+
+        md5_compress(&mut st, &pad, 0_usize);
+        if pad_blocks_len == 128_usize {
+            md5_compress(&mut st, &pad, 64_usize);
+        }
+
+        var out: [16]u8 = [0_u8; 16];
+        var wi: usize = 0_usize;
+        while wi < 4_usize {
+            store_le_u32(&mut out, wi *% 4_usize, st[wi]);
+            wi = wi +% 1_usize;
+        }
+        return out;
+    }
+}
+
+/// Returns the 16-byte MD5 digest of `data`. Use it only for legacy checksums and Freedesktop
+/// thumbnails, never for security.
+pub fn md5(data: *[u8]) -> [16]u8 @noalloc {
+    var h = Md5.new();
+    h.update(data);
+    return h.finish();
+}
+
+// BLAKE3
+
+const B3_IV: [8]u32 = [
+    0x6A09E667_u32, 0xBB67AE85_u32, 0x3C6EF372_u32, 0xA54FF53A_u32,
+    0x510E527F_u32, 0x9B05688C_u32, 0x1F83D9AB_u32, 0x5BE0CD19_u32,
+];
+
+const B3_CHUNK_START: u32 = 1_u32;
+const B3_CHUNK_END: u32   = 2_u32;
+const B3_PARENT: u32      = 4_u32;
+const B3_ROOT: u32        = 8_u32;
+
+@inline
+fn b3_g(s: *mut [16]u32, a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) @noalloc
+    where a < 16_usize && b < 16_usize && c < 16_usize && d < 16_usize
+{
+    s[a] = s[a] +% s[b] +% mx;
+    s[d] = rotr32(s[d] ^ s[a], 16_u32);
+    s[c] = s[c] +% s[d];
+    s[b] = rotr32(s[b] ^ s[c], 12_u32);
+    s[a] = s[a] +% s[b] +% my;
+    s[d] = rotr32(s[d] ^ s[a], 8_u32);
+    s[c] = s[c] +% s[d];
+    s[b] = rotr32(s[b] ^ s[c], 7_u32);
+}
+
+@inline
+fn b3_round(s: *mut [16]u32, m: *[16]u32) @noalloc {
+    b3_g(s, 0_usize, 4_usize,  8_usize, 12_usize, m[0_usize],  m[1_usize]);
+    b3_g(s, 1_usize, 5_usize,  9_usize, 13_usize, m[2_usize],  m[3_usize]);
+    b3_g(s, 2_usize, 6_usize, 10_usize, 14_usize, m[4_usize],  m[5_usize]);
+    b3_g(s, 3_usize, 7_usize, 11_usize, 15_usize, m[6_usize],  m[7_usize]);
+    b3_g(s, 0_usize, 5_usize, 10_usize, 15_usize, m[8_usize],  m[9_usize]);
+    b3_g(s, 1_usize, 6_usize, 11_usize, 12_usize, m[10_usize], m[11_usize]);
+    b3_g(s, 2_usize, 7_usize,  8_usize, 13_usize, m[12_usize], m[13_usize]);
+    b3_g(s, 3_usize, 4_usize,  9_usize, 14_usize, m[14_usize], m[15_usize]);
+}
+
+@inline
+fn b3_permute(m: *mut [16]u32) @noalloc {
+    let p0  = m[2_usize];
+    let p1  = m[6_usize];
+    let p2  = m[3_usize];
+    let p3  = m[10_usize];
+    let p4  = m[7_usize];
+    let p5  = m[0_usize];
+    let p6  = m[4_usize];
+    let p7  = m[13_usize];
+    let p8  = m[1_usize];
+    let p9  = m[11_usize];
+    let p10 = m[12_usize];
+    let p11 = m[5_usize];
+    let p12 = m[9_usize];
+    let p13 = m[14_usize];
+    let p14 = m[15_usize];
+    let p15 = m[8_usize];
+    m[0_usize] = p0;   m[1_usize] = p1;   m[2_usize] = p2;   m[3_usize] = p3;
+    m[4_usize] = p4;   m[5_usize] = p5;   m[6_usize] = p6;   m[7_usize] = p7;
+    m[8_usize] = p8;   m[9_usize] = p9;   m[10_usize] = p10; m[11_usize] = p11;
+    m[12_usize] = p12; m[13_usize] = p13; m[14_usize] = p14; m[15_usize] = p15;
+}
+
+fn b3_compress(
+    cv: *[8]u32,
+    block_words: *[16]u32,
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [16]u32 @noalloc {
+    var s: [16]u32 = [
+        cv[0_usize], cv[1_usize], cv[2_usize], cv[3_usize],
+        cv[4_usize], cv[5_usize], cv[6_usize], cv[7_usize],
+        B3_IV[0_usize], B3_IV[1_usize], B3_IV[2_usize], B3_IV[3_usize],
+        (counter & 0xFFFFFFFF_u64).trunc.[u32](),
+        ((counter >> 32_u64) & 0xFFFFFFFF_u64).trunc.[u32](),
+        block_len,
+        flags,
+    ];
+    var m = block_words.*;
+
+    b3_round(&mut s, &m);
+    b3_permute(&mut m);
+    b3_round(&mut s, &m);
+    b3_permute(&mut m);
+    b3_round(&mut s, &m);
+    b3_permute(&mut m);
+    b3_round(&mut s, &m);
+    b3_permute(&mut m);
+    b3_round(&mut s, &m);
+    b3_permute(&mut m);
+    b3_round(&mut s, &m);
+    b3_permute(&mut m);
+    b3_round(&mut s, &m);
+
+    var i: usize = 0_usize;
+    while i < 8_usize {
+        s[i] = s[i] ^ s[i +% 8_usize];
+        s[i +% 8_usize] = s[i +% 8_usize] ^ cv[i];
+        i = i +% 1_usize;
+    }
+    return s;
+}
+
+fn b3_first8(out16: *[16]u32) -> [8]u32 @noalloc {
+    return [
+        out16[0_usize], out16[1_usize], out16[2_usize], out16[3_usize],
+        out16[4_usize], out16[5_usize], out16[6_usize], out16[7_usize],
+    ];
+}
+
+struct B3Output {
+    input_cv: [8]u32;
+    block_words: [16]u32;
+    counter: u64;
+    block_len: u32;
+    flags: u32;
+}
+
+fn b3_output_cv(out: *B3Output) -> [8]u32 @noalloc {
+    let full = b3_compress(&out.input_cv, &out.block_words, out.counter, out.block_len, out.flags);
+    return b3_first8(&full);
+}
+
+fn b3_parent_output(left_cv: *[8]u32, right_cv: *[8]u32) -> B3Output @noalloc {
+    let bw: [16]u32 = [
+        left_cv[0_usize],  left_cv[1_usize],  left_cv[2_usize],  left_cv[3_usize],
+        left_cv[4_usize],  left_cv[5_usize],  left_cv[6_usize],  left_cv[7_usize],
+        right_cv[0_usize], right_cv[1_usize], right_cv[2_usize], right_cv[3_usize],
+        right_cv[4_usize], right_cv[5_usize], right_cv[6_usize], right_cv[7_usize],
+    ];
+    return B3Output.{
+        input_cv: B3_IV,
+        block_words: bw,
+        counter: 0_u64,
+        block_len: 64_u32,
+        flags: B3_PARENT,
+    };
+}
+
+fn b3_words_from_partial(buf: *[64]u8, len: usize) -> [16]u32 @noalloc {
+    var tmp: [64]u8 = [0_u8; 64];
+    let n = if len <= 64_usize { len } else { 64_usize };
+    var i: usize = 0_usize;
+    while i < n {
+        tmp[i] = buf[i];
+        i = i +% 1_usize;
+    }
+    var words: [16]u32 = [0_u32; 16];
+    var wi: usize = 0_usize;
+    while wi < 16_usize {
+        words[wi] = load_le_u32(&tmp, wi *% 4_usize);
+        wi = wi +% 1_usize;
+    }
+    return words;
+}
+
+/// Streaming BLAKE3 hasher that produces a 32-byte digest. It implements the unkeyed hash mode,
+/// including the multi-chunk Merkle tree, for inputs of up to 2^64-1 bytes.
+pub struct Blake3 {
+    chunk_cv: [8]u32;
+    chunk_counter: u64;
+    chunk_buf: [64]u8;
+    chunk_buf_len: u8;
+    blocks_compressed: u8;
+    // 54 Merkle tree levels * 8 u32 words = 432 u32 words, enough for inputs of up to 2^64 bytes.
+    cv_stack: [432]u32;
+    cv_stack_len: u8;
+}
+
+impl Blake3 {
+    pub fn new() -> Blake3 @noalloc {
+        return Blake3.{
+            chunk_cv: B3_IV,
+            chunk_counter: 0_u64,
+            chunk_buf: [0_u8; 64],
+            chunk_buf_len: 0_u8,
+            blocks_compressed: 0_u8,
+            cv_stack: [0_u32; 432],
+            cv_stack_len: 0_u8,
+        };
+    }
+
+    @inline
+    fn chunk_len(self: *Self) -> usize @noalloc {
+        return (self.blocks_compressed.widen.[usize]() *% 64_usize) +% self.chunk_buf_len.widen.[usize]();
+    }
+
+    fn chunk_output(self: *Self) -> B3Output @noalloc {
+        let bl = self.chunk_buf_len.widen.[usize]();
+        let words = b3_words_from_partial(&self.chunk_buf, bl);
+        let start_flag = if self.blocks_compressed == 0_u8 { B3_CHUNK_START } else { 0_u32 };
+        return B3Output.{
+            input_cv: self.chunk_cv,
+            block_words: words,
+            counter: self.chunk_counter,
+            block_len: bl.trunc.[u32](),
+            flags: start_flag | B3_CHUNK_END,
+        };
+    }
+
+    fn push_cv(self: *mut Self, cv: *[8]u32) @noalloc {
+        let lvl = self.cv_stack_len.widen.[usize]();
+        if lvl < 54_usize {
+            let base = lvl *% 8_usize;
+            var i: usize = 0_usize;
+            while i < 8_usize {
+                let idx = base +% i;
+                if idx < 432_usize {
+                    self.cv_stack[idx] = cv[i];
+                }
+                i = i +% 1_usize;
+            }
+            self.cv_stack_len = self.cv_stack_len +% 1_u8;
+        }
+    }
+
+    fn pop_cv(self: *mut Self) -> [8]u32 @noalloc {
+        var out: [8]u32 = [0_u32; 8];
+        if self.cv_stack_len > 0_u8 {
+            self.cv_stack_len = self.cv_stack_len -% 1_u8;
+            let base = self.cv_stack_len.widen.[usize]() *% 8_usize;
+            var i: usize = 0_usize;
+            while i < 8_usize {
+                let idx = base +% i;
+                if idx < 432_usize {
+                    out[i] = self.cv_stack[idx];
+                }
+                i = i +% 1_usize;
+            }
+        }
+        return out;
+    }
+
+    fn read_stack_cv(self: *Self, level: usize) -> [8]u32 @noalloc {
+        var out: [8]u32 = [0_u32; 8];
+        let base = level *% 8_usize;
+        var i: usize = 0_usize;
+        while i < 8_usize {
+            let idx = base +% i;
+            if idx < 432_usize {
+                out[i] = self.cv_stack[idx];
+            }
+            i = i +% 1_usize;
+        }
+        return out;
+    }
+
+    fn add_chunk_cv(self: *mut Self, new_cv_in: [8]u32, total_chunks_in: u64) @noalloc {
+        var new_cv = new_cv_in;
+        var total_chunks = total_chunks_in;
+        while (total_chunks & 1_u64) == 0_u64 && self.cv_stack_len > 0_u8 {
+            let left_cv = self.pop_cv();
+            let pout = b3_parent_output(&left_cv, &new_cv);
+            new_cv = b3_output_cv(&pout);
+            total_chunks = total_chunks >> 1_u64;
+        }
+        self.push_cv(&new_cv);
+    }
+
+    pub fn update(self: *mut Self, data: *[u8]) @noalloc {
+        var pos: usize = 0_usize;
+        while pos < data.len {
+            // A full chunk is merged into the CV stack only once more input follows, because
+            // `finish` needs the last chunk uncompressed: it becomes the root or the right child
+            // of a parent node.
+            if self.chunk_len() == 1024_usize {
+                let cout = self.chunk_output();
+                let cv = b3_output_cv(&cout);
+                let next_counter = self.chunk_counter +% 1_u64;
+                self.add_chunk_cv(cv, next_counter);
+                self.chunk_cv = B3_IV;
+                self.chunk_counter = next_counter;
+                self.chunk_buf_len = 0_u8;
+                self.blocks_compressed = 0_u8;
+            }
+
+            // Likewise, a full block is compressed only once more input follows, because the last
+            // block of a chunk is compressed later with the end-of-chunk flag.
+            if self.chunk_buf_len == 64_u8 {
+                let words = b3_words_from_partial(&self.chunk_buf, 64_usize);
+                let fl = if self.blocks_compressed == 0_u8 { B3_CHUNK_START } else { 0_u32 };
+                let full = b3_compress(&self.chunk_cv, &words, self.chunk_counter, 64_u32, fl);
+                self.chunk_cv = b3_first8(&full);
+                self.blocks_compressed = self.blocks_compressed +% 1_u8;
+                self.chunk_buf_len = 0_u8;
+            }
+
+            let cur_len = self.chunk_buf_len.widen.[usize]();
+            let want = if cur_len < 64_usize { 64_usize - cur_len } else { 0_usize };
+            let avail = data.len - pos;
+            let take = if avail < want { avail } else { want };
+            var k: usize = 0_usize;
+            while k < take {
+                let di = cur_len +% k;
+                let si = pos +% k;
+                if di < 64_usize && si < data.len {
+                    self.chunk_buf[di] = data[si];
+                }
+                k = k +% 1_usize;
+            }
+            self.chunk_buf_len = (cur_len +% take).trunc.[u8]();
+            pos = pos +% take;
+        }
+    }
+
+    pub fn finish(self: *Self) -> [32]u8 @noalloc {
+        var output = self.chunk_output();
+        var stack_rem = self.cv_stack_len.widen.[usize]();
+        while stack_rem > 0_usize {
+            stack_rem = stack_rem - 1_usize;
+            let left_cv = self.read_stack_cv(stack_rem);
+            let right_cv = b3_output_cv(&output);
+            output = b3_parent_output(&left_cv, &right_cv);
+        }
+        let root16 = b3_compress(
+            &output.input_cv,
+            &output.block_words,
+            0_u64,
+            output.block_len,
+            output.flags | B3_ROOT,
+        );
+        var digest: [32]u8 = [0_u8; 32];
+        var wi: usize = 0_usize;
+        while wi < 8_usize {
+            store_le_u32(&mut digest, wi *% 4_usize, root16[wi]);
+            wi = wi +% 1_usize;
+        }
+        return digest;
+    }
+}
+
+/// Returns the 32-byte BLAKE3 digest of `data`.
+pub fn blake3(data: *[u8]) -> [32]u8 @noalloc {
+    var h = Blake3.new();
+    h.update(data);
+    return h.finish();
+}

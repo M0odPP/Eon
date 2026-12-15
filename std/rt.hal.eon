@@ -10,6 +10,9 @@ extern "C" fn eon_rt_print_nl();
 extern "C" fn eon_rt_eprint_str(s: *str);
 extern "C" fn eon_rt_eprint_bytes(b: *[u8]);
 extern "C" fn eon_rt_eprint_nl();
+extern "C" fn eon_rt_dso_slots() -> u64;
+extern "C" fn eon_rt_live_code_hash() -> u64;
+extern "C" fn eon_rt_expected_code_hash() -> u64;
 
 @naked
 fn rt_syscall3(_nr: u64, _a1: u64, _a2: u64, _a3: u64) -> i64 {
@@ -30,7 +33,7 @@ fn rt_syscall3(_nr: u64, _a1: u64, _a2: u64, _a3: u64) -> i64 {
 }
 
 @naked
-fn rt_slice_mut_ptr(_s: *mut [u8]) -> u64 {
+fn rt_slice_ptr(_s: *[u8]) -> u64 {
     comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
         raw {
             asm("ret", options(noreturn));
@@ -52,13 +55,95 @@ fn sys_nr_read() -> u64 {
     }
 }
 
-/// Read up to `buf.len` bytes from standard input (fd 0); returns `0` on EOF or error.
+/// Writes `data` to `path` as an executable file. On x86_64 Linux it writes a sibling file named
+/// `.eon-tmp-<pid>-<attempt>` with mode 0755 and renames it over `path`, because a running
+/// executable cannot be truncated but its directory entry can be replaced. The sibling file is
+/// removed if writing or renaming fails. Fails with `.InvalidInput` if `path` contains a NUL byte,
+/// has no file name or is 4096 bytes or longer, and with `.Other` for other system call failures.
+/// On other targets it calls `fs.write_executable`. The Linux path uses raw syscalls and does not
+/// import `std.fs`, so that the bootstrap seed can use it.
+pub fn publish_executable(alloc: *mut AllocCap, fs: *FsCap, path: *str, data: *[u8]) -> !OutOfMemory | IoError {
+    comptime if @target_os() == .Linux && @target_arch() == .X86_64 {
+        _ = fs;
+        let bytes = path.as_bytes();
+        var leaf = 0_usize;
+        var i = 0_usize;
+        while i < bytes.len {
+            if bytes[i] == 0_u8 {
+                return .InvalidInput;
+            }
+            if bytes[i] == b'/' {
+                leaf = i +% 1_usize;
+            }
+            i = i +% 1_usize;
+        }
+        if leaf >= bytes.len || bytes.len >= 4096_usize {
+            return .InvalidInput;
+        }
+        var dst = try str.StrBuf.init(alloc, bytes.len +% 1_usize);
+        errdefer dst.destroy(alloc);
+        try dst.push_bytes(bytes);
+        try dst.push_byte(0_u8);
+        var tmp = try str.StrBuf.init(alloc, leaf +% 48_usize);
+        errdefer tmp.destroy(alloc);
+        // x86_64 syscall numbers used below: 39 getpid, 2 open, 1 write, 3 close, 82 rename,
+        // 87 unlink.
+        let pid = rt_syscall3(39_u64, 0_u64, 0_u64, 0_u64).bitcast.[u64]();
+        var attempt = 0_u64;
+        loop {
+            tmp.clear();
+            try tmp.push_bytes(bytes[0_usize..leaf]);
+            try tmp.push_str(".eon-tmp-");
+            try tmp.push_u64(pid);
+            try tmp.push_byte(b'-');
+            try tmp.push_u64(attempt);
+            try tmp.push_byte(0_u8);
+            let name = rt_slice_ptr(tmp.as_bytes());
+            // open(O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755).
+            let opened = rt_syscall3(2_u64, name, 0x800C1_u64, 0x1ED_u64);
+            if opened == -17_i64 && attempt < 16_u64 {
+                attempt = attempt +% 1_u64;
+                continue;
+            }
+            if opened < 0_i64 {
+                return .Other;
+            }
+            let fd = opened.bitcast.[u64]();
+            var pos = 0_u64;
+            let size = data.len.widen.[u64]();
+            while pos < size {
+                let n = rt_syscall3(1_u64, fd, rt_slice_ptr(data) +% pos, size - pos);
+                if n == -4_i64 {
+                    continue;
+                }
+                if n <= 0_i64 {
+                    break;
+                }
+                pos = pos +% n.bitcast.[u64]();
+            }
+            let closed = rt_syscall3(3_u64, fd, 0_u64, 0_u64);
+            if pos != size || closed != 0_i64 || rt_syscall3(82_u64, name, rt_slice_ptr(dst.as_bytes()), 0_u64) != 0_i64 {
+                _ = rt_syscall3(87_u64, name, 0_u64, 0_u64);
+                return .Other;
+            }
+            break;
+        }
+        tmp.destroy(alloc);
+        dst.destroy(alloc);
+    } else {
+        _ = alloc;
+        try fs.write_executable(path, data);
+    }
+}
+
+/// Reads up to `buf.len` bytes from standard input (fd 0) with a single `read`, retrying on
+/// `EINTR`. Returns the number of bytes read, or `0` on EOF, on error or if `buf` is empty.
 pub fn read_stdin(buf: *mut [u8]) -> usize {
     if buf.len == 0_usize {
         return 0_usize;
     }
     loop {
-        let rc = rt_syscall3(sys_nr_read(), 0_u64, rt_slice_mut_ptr(buf), buf.len.widen.[u64]());
+        let rc = rt_syscall3(sys_nr_read(), 0_u64, rt_slice_ptr(buf), buf.len.widen.[u64]());
         if rc == -4_i64 {
             continue;
         }
@@ -69,68 +154,70 @@ pub fn read_stdin(buf: *mut [u8]) -> usize {
     }
 }
 
-/// Print a UTF-8 string slice to standard output.
+/// Prints a UTF-8 string slice to standard output.
 pub fn print_str(s: *str) {
     raw {
         eon_rt_print_str(s);
     }
 }
 
-/// Print a raw byte slice to standard output.
+/// Prints a byte slice to standard output.
 pub fn print_bytes(b: *[u8]) {
     raw {
         eon_rt_print_bytes(b);
     }
 }
 
-/// Print an unsigned 64-bit integer in decimal to standard output.
+/// Prints an unsigned 64-bit integer in decimal to standard output.
 pub fn print_u64(v: u64) {
     raw {
         eon_rt_print_u64(v);
     }
 }
 
-/// Print a signed 64-bit integer in decimal to standard output.
+/// Prints a signed 64-bit integer in decimal to standard output.
 pub fn print_i64(v: i64) {
     raw {
         eon_rt_print_i64(v);
     }
 }
 
-/// Print a newline to standard output.
+/// Prints a newline to standard output.
 pub fn print_nl() {
     raw {
         eon_rt_print_nl();
     }
 }
 
-/// Print a UTF-8 string slice to standard error.
+/// Prints a UTF-8 string slice to standard error.
 pub fn eprint_str(s: *str) {
     raw {
         eon_rt_eprint_str(s);
     }
 }
 
-/// Print a raw byte slice to standard error.
+/// Prints a byte slice to standard error.
 pub fn eprint_bytes(b: *[u8]) {
     raw {
         eon_rt_eprint_bytes(b);
     }
 }
 
-/// Print a newline to standard error.
+/// Prints a newline to standard error.
 pub fn eprint_nl() {
     raw {
         eon_rt_eprint_nl();
     }
 }
 
-/// Read the monotonic clock timestamp in nanoseconds (via Linux vDSO on native x86_64).
+/// Returns the monotonic clock reading of `clock` in nanoseconds. On native x86_64 Linux the clock
+/// is read through the vDSO.
 pub fn now_ns(clock: *ClockCap) -> u64 {
     return clock.now_ns();
 }
 
-/// Return elapsed monotonic nanoseconds since `start_ns` (saturating at `0`).
+/// Returns the monotonic nanoseconds elapsed since `start_ns`, or `0` if the clock reads less than
+/// `start_ns`.
 pub fn elapsed_since(clock: *ClockCap, start_ns: u64) -> u64 {
     let end = clock.now_ns();
     if end >= start_ns {
@@ -139,33 +226,135 @@ pub fn elapsed_since(clock: *ClockCap, start_ns: u64) -> u64 {
     return 0_u64;
 }
 
-/// Return the number of command-line arguments in `args`.
+/// Returns the number of command-line arguments in `args`.
 pub fn arg_count(args: *ArgsCap) -> usize {
     return args.len();
 }
 
-/// Return a borrowed view of argument `i`, or `null` if out of bounds.
+/// Returns a borrowed view of argument `i`, or `null` if `i` is out of bounds.
 pub view fn arg_at(args: *ArgsCap, i: usize) -> ?*str {
     return args.get(i);
 }
 
-/// Open a confined directory capability rooted at `path` under `fs`.
+/// Opens a directory capability rooted at `path` under `fs`. Access through it is confined to that
+/// directory.
 pub fn open_dir_confined(fs: *FsCap, path: *str) -> DirCap ! IoError {
     return try fs.sub_dir(path);
 }
 
-/// Read the contents of `rel` inside confined directory capability `dir`.
+/// Reads the contents of `rel` inside the confined directory capability `dir` into a buffer
+/// allocated from `alloc`.
 pub fn read_confined(dir: *DirCap, alloc: *mut AllocCap, rel: *str) -> Buf[u8] ! OutOfMemory | IoError {
     return try dir.read_file(alloc, rel);
 }
 
-/// Validate strict RFC 3629 UTF-8 over a byte slice.
+/// Checks that `bytes` is valid UTF-8 as defined by RFC 3629, and fails with `Utf8Error` if not.
 pub fn validate_utf8(bytes: *[u8]) -> !Utf8Error {
     try str.validate_utf8(bytes);
     return;
 }
 
-/// Compare two string slices for byte-wise equality.
+/// Returns `true` if the two string slices have the same bytes.
 pub fn str_eq(a: *str, b: *str) -> bool {
     return str.bytes_eq(a.as_bytes(), b.as_bytes());
+}
+
+// Per-DSO atomic state slots
+//
+// The runtime provides 64 `u64` slots in zero-initialised `.bss`. They let `--shared` libraries and
+// C-ABI callbacks keep state without a global `var`.
+
+/// Returns the address of per-DSO slot `idx`, or `0` if `idx` is 64 or more.
+pub fn dso_slot_addr(idx: usize) -> u64 @noalloc @noblock {
+    if idx >= 64_usize {
+        return 0_u64;
+    }
+    var base: u64 = 0_u64;
+    raw {
+        base = eon_rt_dso_slots();
+    }
+    return base +% (idx *% 8_usize).widen.[u64]();
+}
+
+/// Atomically loads per-DSO slot `idx` with `Acquire` ordering. Returns `0` if `idx` is 64 or more.
+pub fn dso_slot_load(idx: usize) -> u64 @noalloc @noblock {
+    let addr = dso_slot_addr(idx);
+    if addr == 0_u64 {
+        return 0_u64;
+    }
+    var out: u64 = 0_u64;
+    raw {
+        let p = rawptr.[Atomic[u64]].from_usize(addr.trunc.[usize]());
+        out = p.*.load(.Acquire);
+    }
+    return out;
+}
+
+/// Atomically stores `val` into per-DSO slot `idx` with `Release` ordering. Does nothing if `idx`
+/// is 64 or more.
+pub fn dso_slot_store(idx: usize, val: u64) @noalloc @noblock {
+    let addr = dso_slot_addr(idx);
+    if addr != 0_u64 {
+        raw {
+            let p = rawptr_mut.[Atomic[u64]].from_usize(addr.trunc.[usize]());
+            p.*.store(val, .Release);
+        }
+    }
+}
+
+/// Atomically adds `delta` to per-DSO slot `idx` with `AcqRel` ordering and returns the previous
+/// value, or `0` if `idx` is 64 or more.
+pub fn dso_slot_fetch_add(idx: usize, delta: u64) -> u64 @noalloc @noblock {
+    let addr = dso_slot_addr(idx);
+    if addr == 0_u64 {
+        return 0_u64;
+    }
+    var out: u64 = 0_u64;
+    raw {
+        let p = rawptr_mut.[Atomic[u64]].from_usize(addr.trunc.[usize]());
+        out = p.*.fetch_add(delta, .AcqRel);
+    }
+    return out;
+}
+
+/// Atomically stores `desired` into per-DSO slot `idx` if it holds `expected`, with `AcqRel`
+/// ordering on success and `Acquire` on failure. Returns `true` if the value was stored, and
+/// `false` if the slot held another value or `idx` is 64 or more.
+pub fn dso_slot_cas(idx: usize, expected: u64, desired: u64) -> bool @noalloc @noblock {
+    let addr = dso_slot_addr(idx);
+    if addr == 0_u64 {
+        return false;
+    }
+    var ok = false;
+    raw {
+        let p = rawptr_mut.[Atomic[u64]].from_usize(addr.trunc.[usize]());
+        ok = p.*.compare_exchange(expected, desired, .AcqRel, .Acquire);
+    }
+    return ok;
+}
+
+// Code integrity hashing
+
+/// Computes the 64-bit integrity hash of the `.text` section as currently mapped.
+pub fn live_code_hash() -> u64 @noalloc @noblock {
+    var h: u64 = 0_u64;
+    raw {
+        h = eon_rt_live_code_hash();
+    }
+    return h;
+}
+
+/// Returns the 64-bit integrity hash that the `.text` section is expected to have, as recorded at
+/// link time.
+pub fn expected_code_hash() -> u64 @noalloc @noblock {
+    var h: u64 = 0_u64;
+    raw {
+        h = eon_rt_expected_code_hash();
+    }
+    return h;
+}
+
+/// Returns `true` if the live `.text` hash equals the hash recorded at link time.
+pub fn code_integrity_ok() -> bool @noalloc @noblock {
+    return live_code_hash() == expected_code_hash();
 }

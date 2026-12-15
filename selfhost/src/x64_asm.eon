@@ -2430,6 +2430,30 @@ impl X64Buf {
         return;
     }
 
+    pub fn blsr(
+        self: *mut Self,
+        alloc: *mut AllocCap,
+        is_64: bool,
+        dst: Reg,
+        src: Reg,
+    ) -> !OutOfMemory {
+        // BMI1 VEX.LZ.0F38.W0/W1 F3 /1: BLSR dst(vvvv), src(rm) -> dst = src & (src - 1)
+        try self.emit_vex3(
+            alloc,
+            false,
+            false,
+            src.hi(),
+            VEX_MAP_0F38,
+            is_64,
+            dst.id(),
+            false,
+            VEX_PP_NONE,
+        );
+        try self.emit_u8(alloc, 0xF3_u8);
+        try self.emit_u8(alloc, modrm_byte(3_u8, 1_u8, src.low()));
+        return;
+    }
+
     pub fn cmovcc32(
         self: *mut Self,
         alloc: *mut AllocCap,
@@ -3843,6 +3867,12 @@ fn encode_inline_asm_no_ops(
     if eq_ascii_ci(mnem, "stc") { try b.stc(alloc); return 1_u8; }
     if eq_ascii_ci(mnem, "cpuid") { try b.cpuid(alloc); return 1_u8; }
     if eq_ascii_ci(mnem, "rdtsc") { try b.rdtsc(alloc); return 1_u8; }
+    if eq_ascii_ci(mnem, "rdtscp") {
+        try b.emit_u8(alloc, 0x0F_u8);
+        try b.emit_u8(alloc, 0x01_u8);
+        try b.emit_u8(alloc, 0xF9_u8);
+        return 1_u8;
+    }
     if eq_ascii_ci(mnem, "rdmsr") {
         try b.emit_u8(alloc, 0x0F_u8);
         try b.emit_u8(alloc, 0x32_u8);
@@ -4018,6 +4048,27 @@ fn encode_inline_asm_line(
     if eq_ascii_ci(mnem, "invlpg") {
         if let r = parse_mem_reg64(ops) {
             try emit_0f01_mem(alloc, b, 7_u8, r);
+            return true;
+        }
+        return false;
+    }
+    if eq_ascii_ci(mnem, "prefetcht0") {
+        if let r = parse_mem_reg64(ops) {
+            if r.hi() {
+                try b.emit_u8(alloc, 0x41_u8);
+            }
+            try b.emit_u8(alloc, 0x0F_u8);
+            try b.emit_u8(alloc, 0x18_u8);
+            let lo = r.low();
+            if lo == 5_u8 {
+                try b.emit_u8(alloc, 0x48_u8 | 5_u8);
+                try b.emit_u8(alloc, 0_u8);
+            } else if lo == 4_u8 {
+                try b.emit_u8(alloc, 0x08_u8 | 4_u8);
+                try b.emit_u8(alloc, 0x24_u8);
+            } else {
+                try b.emit_u8(alloc, 0x08_u8 | lo);
+            }
             return true;
         }
         return false;
@@ -4224,6 +4275,11 @@ pub fn emit_rt_bss_symbols(
     try push_bss_sym(alloc, interner, out, "__eon_san_altstack", 16384_u64, 16_u64);
     try push_bss_sym(alloc, interner, out, "__eon_sched_state", 12288_u64, 64_u64);
     try push_bss_sym(alloc, interner, out, "__eon_cpu_affinity_mask", 128_u64, 8_u64);
+    try push_bss_sym(alloc, interner, out, "__eon_ext_threads_active", 8_u64, 8_u64);
+    try push_bss_sym(alloc, interner, out, "__eon_dso_slots", 512_u64, 64_u64);
+    try push_bss_sym(alloc, interner, out, "__eon_dso_alloc_cap", 48_u64, 8_u64);
+    try push_bss_sym(alloc, interner, out, "__eon_slab_orphan_lock", 8_u64, 8_u64);
+    try push_bss_sym(alloc, interner, out, "__eon_slab_orphan_free", 64_u64, 8_u64);
     return;
 }
 
@@ -4515,6 +4571,7 @@ fn emit_alloc_cap_charge_fast(
     l_fail: u32,
 ) -> !OutOfMemory {
     let s_sched = try interner.intern_str(alloc, "__eon_sched_state");
+    let s_ext = try interner.intern_str(alloc, "__eon_ext_threads_active");
     let l_mt = try b.new_label(alloc);
     let l_mt_exact = try b.new_label(alloc);
     let l_cap_ok = try b.new_label(alloc);
@@ -4525,6 +4582,9 @@ fn emit_alloc_cap_charge_fast(
 
     try b.lea_rip_sym(alloc, .R10, s_sched, 0_i64);
     try b.cmp_mi32(alloc, .R10, SCHED_OFF_CALL_LOCK, 0_i32, 8_usize);
+    try b.jcc_label(alloc, .Ne, l_mt);
+    try b.lea_rip_sym(alloc, .R10, s_ext, 0_i64);
+    try b.cmp_mi32(alloc, .R10, 0_i32, 0_i32, 8_usize);
     try b.jcc_label(alloc, .Ne, l_mt);
 
     // Single-threaded fast path: ZERO LOCK instructions, branchless peak update!
@@ -4597,6 +4657,7 @@ fn emit_alloc_cap_release_fast(
     b: *mut X64Buf,
 ) -> !OutOfMemory {
     let s_sched = try interner.intern_str(alloc, "__eon_sched_state");
+    let s_ext = try interner.intern_str(alloc, "__eon_ext_threads_active");
     let l_mt = try b.new_label(alloc);
     let l_mt_exact = try b.new_label(alloc);
     let l_cap_ok = try b.new_label(alloc);
@@ -4605,6 +4666,9 @@ fn emit_alloc_cap_release_fast(
 
     try b.lea_rip_sym(alloc, .R10, s_sched, 0_i64);
     try b.cmp_mi32(alloc, .R10, SCHED_OFF_CALL_LOCK, 0_i32, 8_usize);
+    try b.jcc_label(alloc, .Ne, l_mt);
+    try b.lea_rip_sym(alloc, .R10, s_ext, 0_i64);
+    try b.cmp_mi32(alloc, .R10, 0_i32, 0_i32, 8_usize);
     try b.jcc_label(alloc, .Ne, l_mt);
 
     // Single-threaded fast path: ZERO LOCK instructions, branchless saturating dec/sub!
@@ -4696,9 +4760,47 @@ fn emit_alloc_raw_slab_refill(
     interner: *mut span.SymInterner,
     l_done: u32,
     l_mmap_fail: u32,
+    zero_fill: bool,
 ) -> !OutOfMemory {
     let s_fb = try interner.intern_str(alloc, "__eon_alloc_tls_fallback");
-    try b.mov_rr(alloc, .R9, .R8);
+    let s_orphan = try interner.intern_str(alloc, "__eon_slab_orphan_free");
+
+    // First try stealing recycled slab blocks flushed by exited OS threads (zero syscalls, zero leak!).
+    let l_orphan_empty = try b.new_label(alloc);
+    try emit_spin_lock(alloc, b, interner, "__eon_slab_orphan_lock");
+    try b.lea_rip_sym(alloc, .R9, s_orphan, 0_i64);
+    try b.mov_rr(alloc, .Rcx, .Rbx);
+    try b.shl_imm(alloc, .Rcx, 3_u8);
+    try b.add_rr(alloc, .R9, .Rcx);
+    try b.load_mem(alloc, .R10, .R9, 0_i32, 8_usize, false);
+    try b.test_rr(alloc, .R10, .R10);
+    try b.jcc_label(alloc, .E, l_orphan_empty);
+    try b.xor_rr32(alloc, .Rax, .Rax);
+    try b.store_mem(alloc, .R9, 0_i32, .Rax, 8_usize);
+    try emit_spin_unlock(alloc, b, interner, "__eon_slab_orphan_lock");
+    try b.load_mem(alloc, .R11, .R10, 0_i32, 8_usize, false);
+    try emit_load_tcb(alloc, b, interner, .R9);
+    try b.lea_mem(alloc, .R8, .R9, 16_i32);
+    try b.mov_rr(alloc, .Rcx, .Rbx);
+    try b.shl_imm(alloc, .Rcx, 3_u8);
+    try b.add_rr(alloc, .R8, .Rcx);
+    try b.store_mem(alloc, .R8, 0_i32, .R11, 8_usize);
+    if zero_fill {
+        try b.mov_rr(alloc, .Rdi, .R10);
+        try b.xor_rr32(alloc, .Rax, .Rax);
+        try b.mov_rr(alloc, .Rcx, .R15);
+        try b.shr_imm(alloc, .Rcx, 3_u8);
+        try b.rep_stosq(alloc);
+    } else {
+        try b.xor_rr32(alloc, .Rax, .Rax);
+        try b.store_mem(alloc, .R10, 0_i32, .Rax, 8_usize);
+    }
+    try b.mov_rr(alloc, .Rax, .R10);
+    try b.jmp_label(alloc, l_done);
+
+    b.bind_label(l_orphan_empty);
+    try emit_spin_unlock(alloc, b, interner, "__eon_slab_orphan_lock");
+
     try b.mov_ri64(alloc, .Rax, 9_u64);
     try b.xor_rr32(alloc, .Rdi, .Rdi);
     try b.mov_ri64(alloc, .Rsi, 65536_u64);
@@ -4762,6 +4864,7 @@ fn emit_alloc_raw_slab(
     l_done: u32,
     l_mmap_fail: u32,
     zero_fill: bool,
+    is_shared: bool,
 ) -> !OutOfMemory {
     try b.cmp_ri32(alloc, .R13, 2048_i32);
     try b.jcc_label(alloc, .A, l_medium);
@@ -4782,6 +4885,93 @@ fn emit_alloc_raw_slab(
     try b.mov_ri64(alloc, .R15, 16_u64);
     try b.mov_rr(alloc, .Rcx, .Rbx);
     try b.shl_cl(alloc, .R15);
+
+    if is_shared {
+        let s_orphan = try interner.intern_str(alloc, "__eon_slab_orphan_free");
+        let l_sh_refill = try b.new_label(alloc);
+        try emit_spin_lock(alloc, b, interner, "__eon_slab_orphan_lock");
+        try b.lea_rip_sym(alloc, .R9, s_orphan, 0_i64);
+        try b.mov_rr(alloc, .Rcx, .Rbx);
+        try b.shl_imm(alloc, .Rcx, 3_u8);
+        try b.add_rr(alloc, .R9, .Rcx);
+        try b.load_mem(alloc, .R10, .R9, 0_i32, 8_usize, false);
+        try b.test_rr(alloc, .R10, .R10);
+        try b.jcc_label(alloc, .E, l_sh_refill);
+        try b.load_mem(alloc, .R11, .R10, 0_i32, 8_usize, false);
+        try b.store_mem(alloc, .R9, 0_i32, .R11, 8_usize);
+        try emit_spin_unlock(alloc, b, interner, "__eon_slab_orphan_lock");
+        if zero_fill {
+            try b.mov_rr(alloc, .Rdi, .R10);
+            try b.xor_rr32(alloc, .Rax, .Rax);
+            try b.mov_rr(alloc, .Rcx, .R15);
+            try b.shr_imm(alloc, .Rcx, 3_u8);
+            try b.rep_stosq(alloc);
+        } else {
+            try b.xor_rr32(alloc, .Rax, .Rax);
+            try b.store_mem(alloc, .R10, 0_i32, .Rax, 8_usize);
+        }
+        try b.mov_rr(alloc, .Rax, .R10);
+        try b.jmp_label(alloc, l_done);
+
+        b.bind_label(l_sh_refill);
+        try emit_spin_unlock(alloc, b, interner, "__eon_slab_orphan_lock");
+
+        try b.mov_ri64(alloc, .Rax, 9_u64);
+        try b.xor_rr32(alloc, .Rdi, .Rdi);
+        try b.mov_ri64(alloc, .Rsi, 65536_u64);
+        try b.mov_ri64(alloc, .Rdx, 3_u64);
+        try b.mov_ri64(alloc, .R10, 0x22_u64);
+        try b.mov_ri64(alloc, .R8, U64_NEG1);
+        try b.xor_rr32(alloc, .R9, .R9);
+        try b.syscall(alloc);
+        try b.mov_ri64(alloc, .Rcx, U64_NEG4096);
+        try b.cmp_rr(alloc, .Rax, .Rcx);
+        try b.jcc_label(alloc, .Ae, l_mmap_fail);
+
+        try b.mov_rr(alloc, .Rsi, .Rax);
+        try b.xor_rr32(alloc, .Rdx, .Rdx);
+        try b.xor_rr32(alloc, .R9, .R9);
+        try b.mov_ri64(alloc, .Rcx, 16_u64);
+        try b.mov_ri64(alloc, .R10, SLAB_MAGIC);
+        let l_sp_lp = try b.new_label(alloc);
+        let l_sb_lp = try b.new_label(alloc);
+        let l_sb_end = try b.new_label(alloc);
+        b.bind_label(l_sp_lp);
+        try b.store_mem(alloc, .Rsi, 0_i32, .R10, 8_usize);
+        try b.store_mem(alloc, .Rsi, 8_i32, .Rbx, 8_usize);
+        try b.mov_rr(alloc, .Rdi, .Rsi);
+        try b.add_rr(alloc, .Rdi, .R15);
+        try b.lea_mem(alloc, .R11, .Rsi, 4096_i32);
+        b.bind_label(l_sb_lp);
+        try b.cmp_rr(alloc, .Rdi, .R11);
+        try b.jcc_label(alloc, .Ae, l_sb_end);
+        try b.store_mem(alloc, .Rdi, 0_i32, .Rdx, 8_usize);
+        try b.test_rr(alloc, .Rdx, .Rdx);
+        try b.cmovcc(alloc, .E, .R9, .Rdi);
+        try b.mov_rr(alloc, .Rdx, .Rdi);
+        try b.add_rr(alloc, .Rdi, .R15);
+        try b.jmp_label(alloc, l_sb_lp);
+        b.bind_label(l_sb_end);
+        try b.add_ri32(alloc, .Rsi, 4096_i32);
+        try b.sub_ri32(alloc, .Rcx, 1_i32);
+        try b.jcc_label(alloc, .Ne, l_sp_lp);
+
+        try b.load_mem(alloc, .R10, .Rdx, 0_i32, 8_usize, false);
+        try b.xor_rr32(alloc, .Rax, .Rax);
+        try b.store_mem(alloc, .Rdx, 0_i32, .Rax, 8_usize);
+        try emit_spin_lock(alloc, b, interner, "__eon_slab_orphan_lock");
+        try b.lea_rip_sym(alloc, .R11, s_orphan, 0_i64);
+        try b.mov_rr(alloc, .Rcx, .Rbx);
+        try b.shl_imm(alloc, .Rcx, 3_u8);
+        try b.add_rr(alloc, .R11, .Rcx);
+        try b.load_mem(alloc, .Rax, .R11, 0_i32, 8_usize, false);
+        try b.store_mem(alloc, .R9, 0_i32, .Rax, 8_usize);
+        try b.store_mem(alloc, .R11, 0_i32, .R10, 8_usize);
+        try emit_spin_unlock(alloc, b, interner, "__eon_slab_orphan_lock");
+        try b.mov_rr(alloc, .Rax, .Rdx);
+        try b.jmp_label(alloc, l_done);
+        return;
+    }
 
     try emit_load_tcb(alloc, b, interner, .R9);
     try b.lea_mem(alloc, .R8, .R9, 16_i32);
@@ -4808,7 +4998,7 @@ fn emit_alloc_raw_slab(
     try b.jmp_label(alloc, l_done);
 
     b.bind_label(l_slab_refill);
-    try emit_alloc_raw_slab_refill(alloc, b, interner, l_done, l_mmap_fail);
+    try emit_alloc_raw_slab_refill(alloc, b, interner, l_done, l_mmap_fail, zero_fill);
     return;
 }
 
@@ -4875,6 +5065,7 @@ fn emit_alloc_raw_medium(
     l_done: u32,
     l_mmap_fail: u32,
     zero_fill: bool,
+    is_shared: bool,
 ) -> !OutOfMemory {
     let s_chunks = try interner.intern_str(alloc, "__eon_med_chunks");
     try b.cmp_ri32(alloc, .R13, 262144_i32);
@@ -4897,33 +5088,35 @@ fn emit_alloc_raw_medium(
     try b.mov_rr(alloc, .Rcx, .Rdx);
     try b.shl_cl(alloc, .Rbx);
 
-    // Lock-free per-thread TLS medium page freelist fast path!
-    try emit_load_tcb(alloc, b, interner, .R9);
-    try b.lea_mem(alloc, .R8, .R9, TCB_OFF_MED_FREE);
-    try b.mov_rr(alloc, .Rcx, .Rdx);
-    try b.shl_imm(alloc, .Rcx, 3_u8);
-    try b.add_rr(alloc, .R8, .Rcx);
-    try b.load_mem(alloc, .Rax, .R8, 0_i32, 8_usize, false);
-    let l_med_tls_miss = try b.new_label(alloc);
-    try b.test_rr(alloc, .Rax, .Rax);
-    try b.jcc_label(alloc, .E, l_med_tls_miss);
-    try b.load_mem(alloc, .Rcx, .Rax, 0_i32, 8_usize, false);
-    try b.store_mem(alloc, .R8, 0_i32, .Rcx, 8_usize);
-    try b.load_mem(alloc, .Rcx, .R8, 56_i32, 8_usize, false);
-    try b.sub_ri32(alloc, .Rcx, 1_i32);
-    try b.store_mem(alloc, .R8, 56_i32, .Rcx, 8_usize);
-    if zero_fill {
-        try b.mov_rr(alloc, .R15, .Rax);
-        try b.mov_rr(alloc, .Rdi, .Rax);
-        try b.xor_rr32(alloc, .Rax, .Rax);
-        try b.mov_rr(alloc, .Rcx, .Rbx);
-        try b.shl_imm(alloc, .Rcx, 9_u8);
-        try b.rep_stosq(alloc);
-        try b.mov_rr(alloc, .Rax, .R15);
-    }
-    try b.jmp_label(alloc, l_done);
+    if !is_shared {
+        // Lock-free per-thread TLS medium page freelist fast path!
+        try emit_load_tcb(alloc, b, interner, .R9);
+        try b.lea_mem(alloc, .R8, .R9, TCB_OFF_MED_FREE);
+        try b.mov_rr(alloc, .Rcx, .Rdx);
+        try b.shl_imm(alloc, .Rcx, 3_u8);
+        try b.add_rr(alloc, .R8, .Rcx);
+        try b.load_mem(alloc, .Rax, .R8, 0_i32, 8_usize, false);
+        let l_med_tls_miss = try b.new_label(alloc);
+        try b.test_rr(alloc, .Rax, .Rax);
+        try b.jcc_label(alloc, .E, l_med_tls_miss);
+        try b.load_mem(alloc, .Rcx, .Rax, 0_i32, 8_usize, false);
+        try b.store_mem(alloc, .R8, 0_i32, .Rcx, 8_usize);
+        try b.load_mem(alloc, .Rcx, .R8, 56_i32, 8_usize, false);
+        try b.sub_ri32(alloc, .Rcx, 1_i32);
+        try b.store_mem(alloc, .R8, 56_i32, .Rcx, 8_usize);
+        if zero_fill {
+            try b.mov_rr(alloc, .R15, .Rax);
+            try b.mov_rr(alloc, .Rdi, .Rax);
+            try b.xor_rr32(alloc, .Rax, .Rax);
+            try b.mov_rr(alloc, .Rcx, .Rbx);
+            try b.shl_imm(alloc, .Rcx, 9_u8);
+            try b.rep_stosq(alloc);
+            try b.mov_rr(alloc, .Rax, .R15);
+        }
+        try b.jmp_label(alloc, l_done);
 
-    b.bind_label(l_med_tls_miss);
+        b.bind_label(l_med_tls_miss);
+    }
     try emit_spin_lock(alloc, b, interner, "__eon_med_span_lock");
     try b.lea_rip_sym(alloc, .R9, s_chunks, 0_i64);
     try b.xor_rr32(alloc, .R10, .R10);
@@ -5091,10 +5284,11 @@ fn emit_rt_alloc_raw_impl(
     interner: *mut span.SymInterner,
     b: *mut X64Buf,
     zero_fill: bool,
+    is_shared: bool,
 ) -> !OutOfMemory {
     // Zero-push leaf single-threaded slab fast path (eliminates 10 callee-save pushes/pops
     // + fs:0x0 + AllocCap parent walk loop on 99.9% of small uninit allocations!).
-    if !zero_fill {
+    if !zero_fill && !is_shared {
         let l_slow = try b.new_label(alloc);
         let s_tcb = try interner.intern_str(alloc, "__eon_main_tcb");
         // Single-branch range check: 1 <= size <= 2048
@@ -5166,11 +5360,15 @@ fn emit_rt_alloc_raw_impl(
     let l_mmap_fail = try b.new_label(alloc);
     let l_done = try b.new_label(alloc);
 
-    try emit_alloc_cap_charge_fast(alloc, interner, b, l_rollback_fail);
-    try emit_alloc_raw_slab(alloc, b, interner, l_medium, l_done, l_mmap_fail, zero_fill);
+    if is_shared {
+        try emit_alloc_cap_charge(alloc, b, l_rollback_fail);
+    } else {
+        try emit_alloc_cap_charge_fast(alloc, interner, b, l_rollback_fail);
+    }
+    try emit_alloc_raw_slab(alloc, b, interner, l_medium, l_done, l_mmap_fail, zero_fill, is_shared);
 
     b.bind_label(l_medium);
-    try emit_alloc_raw_medium(alloc, b, interner, l_large, l_done, l_mmap_fail, zero_fill);
+    try emit_alloc_raw_medium(alloc, b, interner, l_large, l_done, l_mmap_fail, zero_fill, is_shared);
 
     b.bind_label(l_large);
     try emit_alloc_raw_large(alloc, b, l_done, l_mmap_fail);
@@ -5195,8 +5393,9 @@ fn emit_rt_alloc_raw(
     alloc: *mut AllocCap,
     interner: *mut span.SymInterner,
     b: *mut X64Buf,
+    is_shared: bool,
 ) -> !OutOfMemory {
-    try emit_rt_alloc_raw_impl(alloc, interner, b, true);
+    try emit_rt_alloc_raw_impl(alloc, interner, b, true, is_shared);
     return;
 }
 
@@ -5204,8 +5403,9 @@ fn emit_rt_alloc_raw_uninit(
     alloc: *mut AllocCap,
     interner: *mut span.SymInterner,
     b: *mut X64Buf,
+    is_shared: bool,
 ) -> !OutOfMemory {
-    try emit_rt_alloc_raw_impl(alloc, interner, b, false);
+    try emit_rt_alloc_raw_impl(alloc, interner, b, false, is_shared);
     return;
 }
 
@@ -5214,6 +5414,7 @@ fn emit_free_raw_medium(
     b: *mut X64Buf,
     interner: *mut span.SymInterner,
     l_update_cap: u32,
+    is_shared: bool,
 ) -> !OutOfMemory {
     let s_chunks = try interner.intern_str(alloc, "__eon_med_chunks");
     try b.lea_mem(alloc, .Rbx, .R14, 4095_i32);
@@ -5235,30 +5436,32 @@ fn emit_free_raw_medium(
     try b.mov_rr(alloc, .Rcx, .Rdx);
     try b.shl_cl(alloc, .Rbx);
 
-    // Lock-free per-thread TLS medium page freelist cache scaled inversely by class size:
-    // cls 0..1 (4K, 8K) -> 8, cls 2..3 (16K, 32K) -> 4, cls 4..5 (64K, 128K) -> 2, cls 6 (256K) -> 1.
-    // Caps max per-thread idle medium cache to ~0.94 MiB (down from 4.06 MiB), cutting MT RSS cleanly.
-    try emit_load_tcb(alloc, b, interner, .R9);
-    try b.lea_mem(alloc, .R8, .R9, TCB_OFF_MED_FREE);
-    try b.mov_rr(alloc, .Rcx, .Rdx);
-    try b.shl_imm(alloc, .Rcx, 3_u8);
-    try b.add_rr(alloc, .R8, .Rcx);
-    try b.mov_rr(alloc, .Rcx, .Rdx);
-    try b.shr_imm(alloc, .Rcx, 1_u8);
-    try b.mov_ri64(alloc, .R11, TCB_MED_MAX_CACHED.bitcast.[u32]().widen.[u64]());
-    try b.shr_cl(alloc, .R11);
-    try b.load_mem(alloc, .Rcx, .R8, 56_i32, 8_usize, false);
-    let l_med_tls_full = try b.new_label(alloc);
-    try b.cmp_rr(alloc, .Rcx, .R11);
-    try b.jcc_label(alloc, .Ae, l_med_tls_full);
-    try b.add_ri32(alloc, .Rcx, 1_i32);
-    try b.store_mem(alloc, .R8, 56_i32, .Rcx, 8_usize);
-    try b.load_mem(alloc, .Rax, .R8, 0_i32, 8_usize, false);
-    try b.store_mem(alloc, .R13, 0_i32, .Rax, 8_usize);
-    try b.store_mem(alloc, .R8, 0_i32, .R13, 8_usize);
-    try b.jmp_label(alloc, l_update_cap);
+    if !is_shared {
+        // Lock-free per-thread TLS medium page freelist cache scaled inversely by class size:
+        // cls 0..1 (4K, 8K) -> 8, cls 2..3 (16K, 32K) -> 4, cls 4..5 (64K, 128K) -> 2, cls 6 (256K) -> 1.
+        // Caps max per-thread idle medium cache to ~0.94 MiB (down from 4.06 MiB), cutting MT RSS cleanly.
+        try emit_load_tcb(alloc, b, interner, .R9);
+        try b.lea_mem(alloc, .R8, .R9, TCB_OFF_MED_FREE);
+        try b.mov_rr(alloc, .Rcx, .Rdx);
+        try b.shl_imm(alloc, .Rcx, 3_u8);
+        try b.add_rr(alloc, .R8, .Rcx);
+        try b.mov_rr(alloc, .Rcx, .Rdx);
+        try b.shr_imm(alloc, .Rcx, 1_u8);
+        try b.mov_ri64(alloc, .R11, TCB_MED_MAX_CACHED.bitcast.[u32]().widen.[u64]());
+        try b.shr_cl(alloc, .R11);
+        try b.load_mem(alloc, .Rcx, .R8, 56_i32, 8_usize, false);
+        let l_med_tls_full = try b.new_label(alloc);
+        try b.cmp_rr(alloc, .Rcx, .R11);
+        try b.jcc_label(alloc, .Ae, l_med_tls_full);
+        try b.add_ri32(alloc, .Rcx, 1_i32);
+        try b.store_mem(alloc, .R8, 56_i32, .Rcx, 8_usize);
+        try b.load_mem(alloc, .Rax, .R8, 0_i32, 8_usize, false);
+        try b.store_mem(alloc, .R13, 0_i32, .Rax, 8_usize);
+        try b.store_mem(alloc, .R8, 0_i32, .R13, 8_usize);
+        try b.jmp_label(alloc, l_update_cap);
 
-    b.bind_label(l_med_tls_full);
+        b.bind_label(l_med_tls_full);
+    }
     try emit_spin_lock(alloc, b, interner, "__eon_med_span_lock");
     try b.lea_rip_sym(alloc, .R9, s_chunks, 0_i64);
     try b.xor_rr32(alloc, .R8, .R8);
@@ -5302,60 +5505,209 @@ fn emit_free_raw_medium(
     return;
 }
 
+fn emit_rt_tcb_flush_on_exit(
+    alloc: *mut AllocCap,
+    interner: *mut span.SymInterner,
+    b: *mut X64Buf,
+) -> !OutOfMemory {
+    let s_orphan = try interner.intern_str(alloc, "__eon_slab_orphan_free");
+    let s_chunks = try interner.intern_str(alloc, "__eon_med_chunks");
+
+    try b.push(alloc, .Rbx);
+    try b.push(alloc, .R12);
+    try b.push(alloc, .R13);
+    try b.push(alloc, .R14);
+    try b.push(alloc, .R15);
+
+    // 1. Flush batched AllocCap counters back to root AllocCap and clear cap ptr.
+    try emit_flush_tcb_alloc_cap(alloc, interner, b);
+    try emit_load_tcb(alloc, b, interner, .R12);
+    try b.xor_rr32(alloc, .Rax, .Rax);
+    try b.store_mem(alloc, .R12, TCB_OFF_CAP_PTR, .Rax, 8_usize);
+
+    // 2. Drain all 8 per-thread small-slab freelists (`tcb + 16 + cls*8`) into `__eon_slab_orphan_free[cls]`.
+    try b.xor_rr32(alloc, .R13, .R13);
+    let l_slab_cls = try b.new_label(alloc);
+    let l_slab_next = try b.new_label(alloc);
+    let l_tail = try b.new_label(alloc);
+    let l_tail_done = try b.new_label(alloc);
+    let l_med_init = try b.new_label(alloc);
+
+    b.bind_label(l_slab_cls);
+    try b.cmp_ri32(alloc, .R13, 8_i32);
+    try b.jcc_label(alloc, .Ae, l_med_init);
+    try b.lea_mem(alloc, .R9, .R12, 16_i32);
+    try b.mov_rr(alloc, .Rcx, .R13);
+    try b.shl_imm(alloc, .Rcx, 3_u8);
+    try b.add_rr(alloc, .R9, .Rcx);
+    try b.load_mem(alloc, .R14, .R9, 0_i32, 8_usize, false);
+    try b.test_rr(alloc, .R14, .R14);
+    try b.jcc_label(alloc, .E, l_slab_next);
+    try b.xor_rr32(alloc, .Rax, .Rax);
+    try b.store_mem(alloc, .R9, 0_i32, .Rax, 8_usize);
+    try b.mov_rr(alloc, .R15, .R14);
+    b.bind_label(l_tail);
+    try b.load_mem(alloc, .Rax, .R15, 0_i32, 8_usize, false);
+    try b.test_rr(alloc, .Rax, .Rax);
+    try b.jcc_label(alloc, .E, l_tail_done);
+    try b.mov_rr(alloc, .R15, .Rax);
+    try b.jmp_label(alloc, l_tail);
+    b.bind_label(l_tail_done);
+    try emit_spin_lock(alloc, b, interner, "__eon_slab_orphan_lock");
+    try b.lea_rip_sym(alloc, .R9, s_orphan, 0_i64);
+    try b.mov_rr(alloc, .Rcx, .R13);
+    try b.shl_imm(alloc, .Rcx, 3_u8);
+    try b.add_rr(alloc, .R9, .Rcx);
+    try b.load_mem(alloc, .Rax, .R9, 0_i32, 8_usize, false);
+    try b.store_mem(alloc, .R15, 0_i32, .Rax, 8_usize);
+    try b.store_mem(alloc, .R9, 0_i32, .R14, 8_usize);
+    try emit_spin_unlock(alloc, b, interner, "__eon_slab_orphan_lock");
+    b.bind_label(l_slab_next);
+    try b.add_ri32(alloc, .R13, 1_i32);
+    try b.jmp_label(alloc, l_slab_cls);
+
+    // 3. Drain all 7 per-thread medium page-span freelists (`TCB_OFF_MED_FREE[0..6]`) back to `__eon_med_chunks`.
+    let l_med_cls = try b.new_label(alloc);
+    let l_med_next_cls = try b.new_label(alloc);
+    let l_med_item = try b.new_label(alloc);
+    let l_med_item_next = try b.new_label(alloc);
+    let l_mscan = try b.new_label(alloc);
+    let l_mnext = try b.new_label(alloc);
+    let l_mnot_found = try b.new_label(alloc);
+    let l_exit = try b.new_label(alloc);
+
+    b.bind_label(l_med_init);
+    try b.xor_rr32(alloc, .R15, .R15);
+    b.bind_label(l_med_cls);
+    try b.cmp_ri32(alloc, .R15, 7_i32);
+    try b.jcc_label(alloc, .Ae, l_exit);
+    try b.lea_mem(alloc, .R9, .R12, TCB_OFF_MED_FREE);
+    try b.mov_rr(alloc, .Rcx, .R15);
+    try b.shl_imm(alloc, .Rcx, 3_u8);
+    try b.add_rr(alloc, .R9, .Rcx);
+    try b.load_mem(alloc, .R13, .R9, 0_i32, 8_usize, false);
+    try b.test_rr(alloc, .R13, .R13);
+    try b.jcc_label(alloc, .E, l_med_next_cls);
+    try b.xor_rr32(alloc, .Rax, .Rax);
+    try b.store_mem(alloc, .R9, 0_i32, .Rax, 8_usize);
+    try b.store_mem(alloc, .R9, 56_i32, .Rax, 8_usize);
+    try b.mov_ri64(alloc, .Rbx, 1_u64);
+    try b.mov_rr(alloc, .Rcx, .R15);
+    try b.shl_cl(alloc, .Rbx);
+
+    b.bind_label(l_med_item);
+    try b.test_rr(alloc, .R13, .R13);
+    try b.jcc_label(alloc, .E, l_med_next_cls);
+    try b.load_mem(alloc, .R14, .R13, 0_i32, 8_usize, false);
+    try emit_spin_lock(alloc, b, interner, "__eon_med_span_lock");
+    try b.lea_rip_sym(alloc, .R9, s_chunks, 0_i64);
+    try b.xor_rr32(alloc, .R8, .R8);
+    b.bind_label(l_mscan);
+    try b.cmp_ri32(alloc, .R8, MED_CHUNK_COUNT_I32);
+    try b.jcc_label(alloc, .Ae, l_mnot_found);
+    try b.load_mem(alloc, .R11, .R9, 0_i32, 8_usize, false);
+    try b.test_rr(alloc, .R11, .R11);
+    try b.jcc_label(alloc, .E, l_mnext);
+    try b.cmp_rr(alloc, .R13, .R11);
+    try b.jcc_label(alloc, .B, l_mnext);
+    try b.mov_ri64(alloc, .Rax, MED_CHUNK_BYTES);
+    try b.add_rr(alloc, .Rax, .R11);
+    try b.cmp_rr(alloc, .R13, .Rax);
+    try b.jcc_label(alloc, .Ae, l_mnext);
+    try b.mov_rr(alloc, .Rdi, .R13);
+    try b.sub_rr(alloc, .Rdi, .R11);
+    try b.shr_imm(alloc, .Rdi, 12_u8);
+    try emit_med_bitmap_update(alloc, b, false);
+    try emit_spin_unlock(alloc, b, interner, "__eon_med_span_lock");
+    try b.jmp_label(alloc, l_med_item_next);
+    b.bind_label(l_mnext);
+    try b.add_ri32(alloc, .R9, MED_CHUNK_STRIDE);
+    try b.add_ri32(alloc, .R8, 1_i32);
+    try b.jmp_label(alloc, l_mscan);
+
+    b.bind_label(l_mnot_found);
+    try emit_spin_unlock(alloc, b, interner, "__eon_med_span_lock");
+    try b.mov_rr(alloc, .Rdi, .R13);
+    try b.mov_rr(alloc, .Rsi, .Rbx);
+    try b.shl_imm(alloc, .Rsi, 12_u8);
+    try b.mov_ri64(alloc, .Rax, 11_u64);
+    try b.syscall(alloc);
+
+    b.bind_label(l_med_item_next);
+    try b.mov_rr(alloc, .R13, .R14);
+    try b.jmp_label(alloc, l_med_item);
+
+    b.bind_label(l_med_next_cls);
+    try b.add_ri32(alloc, .R15, 1_i32);
+    try b.jmp_label(alloc, l_med_cls);
+
+    b.bind_label(l_exit);
+    try b.pop(alloc, .R15);
+    try b.pop(alloc, .R14);
+    try b.pop(alloc, .R13);
+    try b.pop(alloc, .R12);
+    try b.pop(alloc, .Rbx);
+    try b.ret(alloc);
+    return;
+}
+
 fn emit_rt_free_raw(
     alloc: *mut AllocCap,
     interner: *mut span.SymInterner,
     b: *mut X64Buf,
+    is_shared: bool,
 ) -> !OutOfMemory {
     let l_ret = try b.new_label(alloc);
     try b.test_rr(alloc, .Rsi, .Rsi);
     try b.jcc_label(alloc, .E, l_ret);
 
-    // Zero-push leaf single-threaded slab free fast path!
-    let l_slow = try b.new_label(alloc);
-    let s_tcb = try interner.intern_str(alloc, "__eon_main_tcb");
-    try b.test_ri32(alloc, .Rsi, 4095_i32);
-    try b.jcc_label(alloc, .E, l_slow);
-    try b.test_rr(alloc, .Rdi, .Rdi);
-    try b.jcc_label(alloc, .E, l_slow);
-    try b.cmp_mi32(alloc, .Rdi, 32_i32, 0_i32, 8_usize);
-    try b.jcc_label(alloc, .Ne, l_slow);
-    try b.lea_rip_sym(alloc, .R9, s_tcb, 0_i64);
-    try b.cmp_mi32(alloc, .R9, TCB_OFF_ST_FAST, 0_i32, 8_usize);
-    try b.jcc_label(alloc, .E, l_slow);
-    try b.mov_rr(alloc, .R8, .Rsi);
-    try b.and_ri32(alloc, .R8, -4096_i32);
-    try b.load_mem(alloc, .Rax, .R8, 0_i32, 8_usize, false);
-    try b.mov_ri64(alloc, .Rcx, SLAB_MAGIC);
-    try b.cmp_rr(alloc, .Rax, .Rcx);
-    try b.jcc_label(alloc, .Ne, l_slow);
-    try b.load_mem(alloc, .Rcx, .R8, 8_i32, 8_usize, false);
-    try b.cmp_ri32(alloc, .Rcx, 8_i32);
-    try b.jcc_label(alloc, .Ae, l_slow);
+    if !is_shared {
+        // Zero-push leaf single-threaded slab free fast path!
+        let l_slow = try b.new_label(alloc);
+        let s_tcb = try interner.intern_str(alloc, "__eon_main_tcb");
+        try b.test_ri32(alloc, .Rsi, 4095_i32);
+        try b.jcc_label(alloc, .E, l_slow);
+        try b.test_rr(alloc, .Rdi, .Rdi);
+        try b.jcc_label(alloc, .E, l_slow);
+        try b.cmp_mi32(alloc, .Rdi, 32_i32, 0_i32, 8_usize);
+        try b.jcc_label(alloc, .Ne, l_slow);
+        try b.lea_rip_sym(alloc, .R9, s_tcb, 0_i64);
+        try b.cmp_mi32(alloc, .R9, TCB_OFF_ST_FAST, 0_i32, 8_usize);
+        try b.jcc_label(alloc, .E, l_slow);
+        try b.mov_rr(alloc, .R8, .Rsi);
+        try b.and_ri32(alloc, .R8, -4096_i32);
+        try b.load_mem(alloc, .Rax, .R8, 0_i32, 8_usize, false);
+        try b.mov_ri64(alloc, .Rcx, SLAB_MAGIC);
+        try b.cmp_rr(alloc, .Rax, .Rcx);
+        try b.jcc_label(alloc, .Ne, l_slow);
+        try b.load_mem(alloc, .Rcx, .R8, 8_i32, 8_usize, false);
+        try b.cmp_ri32(alloc, .Rcx, 8_i32);
+        try b.jcc_label(alloc, .Ae, l_slow);
 
-    try b.lea_sib(alloc, .R10, .R9, .Rcx, 8_u8, 16_i32);
-    try b.load_mem(alloc, .Rax, .R10, 0_i32, 8_usize, false);
-    try b.store_mem(alloc, .Rsi, 0_i32, .Rax, 8_usize);
-    try b.store_mem(alloc, .R10, 0_i32, .Rsi, 8_usize);
+        try b.lea_sib(alloc, .R10, .R9, .Rcx, 8_u8, 16_i32);
+        try b.load_mem(alloc, .Rax, .R10, 0_i32, 8_usize, false);
+        try b.store_mem(alloc, .Rsi, 0_i32, .Rax, 8_usize);
+        try b.store_mem(alloc, .R10, 0_i32, .Rsi, 8_usize);
 
-    try b.mov_ri64(alloc, .R8, 1_u64);
-    try b.test_rr(alloc, .Rdx, .Rdx);
-    try b.cmovcc(alloc, .E, .Rdx, .R8);
-    try b.load_mem(alloc, .Rax, .Rdi, 0_i32, 8_usize, false);
-    try b.lea_mem(alloc, .Rcx, .Rax, -1_i32);
-    try b.test_rr(alloc, .Rax, .Rax);
-    try b.cmovcc(alloc, .Ne, .Rax, .Rcx);
-    try b.store_mem(alloc, .Rdi, 0_i32, .Rax, 8_usize);
-    try b.load_mem(alloc, .Rax, .Rdi, 8_i32, 8_usize, false);
-    try b.xor_rr32(alloc, .Rcx, .Rcx);
-    try b.mov_rr(alloc, .R8, .Rax);
-    try b.sub_rr(alloc, .R8, .Rdx);
-    try b.cmp_rr(alloc, .Rax, .Rdx);
-    try b.cmovcc(alloc, .Ae, .Rcx, .R8);
-    try b.store_mem(alloc, .Rdi, 8_i32, .Rcx, 8_usize);
-    try b.ret(alloc);
+        try b.mov_ri64(alloc, .R8, 1_u64);
+        try b.test_rr(alloc, .Rdx, .Rdx);
+        try b.cmovcc(alloc, .E, .Rdx, .R8);
+        try b.load_mem(alloc, .Rax, .Rdi, 0_i32, 8_usize, false);
+        try b.lea_mem(alloc, .Rcx, .Rax, -1_i32);
+        try b.test_rr(alloc, .Rax, .Rax);
+        try b.cmovcc(alloc, .Ne, .Rax, .Rcx);
+        try b.store_mem(alloc, .Rdi, 0_i32, .Rax, 8_usize);
+        try b.load_mem(alloc, .Rax, .Rdi, 8_i32, 8_usize, false);
+        try b.xor_rr32(alloc, .Rcx, .Rcx);
+        try b.mov_rr(alloc, .R8, .Rax);
+        try b.sub_rr(alloc, .R8, .Rdx);
+        try b.cmp_rr(alloc, .Rax, .Rdx);
+        try b.cmovcc(alloc, .Ae, .Rcx, .R8);
+        try b.store_mem(alloc, .Rdi, 8_i32, .Rcx, 8_usize);
+        try b.ret(alloc);
 
-    b.bind_label(l_slow);
+        b.bind_label(l_slow);
+    }
     try b.push(alloc, .Rbx);
     try b.push(alloc, .R12);
     try b.push(alloc, .R13);
@@ -5385,20 +5737,38 @@ fn emit_rt_free_raw(
     try b.cmp_ri32(alloc, .Rbx, 8_i32);
     try b.jcc_label(alloc, .Ae, l_update_cap);
 
-    try emit_load_tcb(alloc, b, interner, .R9);
-    try b.lea_mem(alloc, .R10, .R9, 16_i32);
-    try b.shl_imm(alloc, .Rbx, 3_u8);
-    try b.add_rr(alloc, .R10, .Rbx);
-    try b.load_mem(alloc, .Rax, .R10, 0_i32, 8_usize, false);
-    try b.store_mem(alloc, .R13, 0_i32, .Rax, 8_usize);
-    try b.store_mem(alloc, .R10, 0_i32, .R13, 8_usize);
-    try b.jmp_label(alloc, l_update_cap);
+    if is_shared {
+        let s_orphan = try interner.intern_str(alloc, "__eon_slab_orphan_free");
+        try emit_spin_lock(alloc, b, interner, "__eon_slab_orphan_lock");
+        try b.lea_rip_sym(alloc, .R9, s_orphan, 0_i64);
+        try b.mov_rr(alloc, .Rcx, .Rbx);
+        try b.shl_imm(alloc, .Rcx, 3_u8);
+        try b.add_rr(alloc, .R9, .Rcx);
+        try b.load_mem(alloc, .Rax, .R9, 0_i32, 8_usize, false);
+        try b.store_mem(alloc, .R13, 0_i32, .Rax, 8_usize);
+        try b.store_mem(alloc, .R9, 0_i32, .R13, 8_usize);
+        try emit_spin_unlock(alloc, b, interner, "__eon_slab_orphan_lock");
+        try b.jmp_label(alloc, l_update_cap);
+    } else {
+        try emit_load_tcb(alloc, b, interner, .R9);
+        try b.lea_mem(alloc, .R10, .R9, 16_i32);
+        try b.shl_imm(alloc, .Rbx, 3_u8);
+        try b.add_rr(alloc, .R10, .Rbx);
+        try b.load_mem(alloc, .Rax, .R10, 0_i32, 8_usize, false);
+        try b.store_mem(alloc, .R13, 0_i32, .Rax, 8_usize);
+        try b.store_mem(alloc, .R10, 0_i32, .R13, 8_usize);
+        try b.jmp_label(alloc, l_update_cap);
+    }
 
     b.bind_label(l_page_aligned);
-    try emit_free_raw_medium(alloc, b, interner, l_update_cap);
+    try emit_free_raw_medium(alloc, b, interner, l_update_cap, is_shared);
 
     b.bind_label(l_update_cap);
-    try emit_alloc_cap_release_fast(alloc, interner, b);
+    if is_shared {
+        try emit_alloc_cap_release(alloc, b);
+    } else {
+        try emit_alloc_cap_release_fast(alloc, interner, b);
+    }
 
     try b.pop(alloc, .R14);
     try b.pop(alloc, .R13);
@@ -7705,8 +8075,14 @@ fn emit_rt_par_for(
     try b.jmp_label(alloc, l_drain);
     b.bind_label(l_drained);
     try emit_flush_tcb_alloc_cap(alloc, interner, b);
+    let s_ext = try interner.intern_str(alloc, "__eon_ext_threads_active");
+    let l_skip_st_fast = try b.new_label(alloc);
+    try b.lea_rip_sym(alloc, .Rcx, s_ext, 0_i64);
+    try b.cmp_mi32(alloc, .Rcx, 0_i32, 0_i32, 8_usize);
+    try b.jcc_label(alloc, .Ne, l_skip_st_fast);
     try b.lea_rip_sym(alloc, .Rax, s_tcb_pf, 0_i64);
     try b.store_imm64_sext_mem(alloc, .Rax, TCB_OFF_ST_FAST, 1_i32);
+    b.bind_label(l_skip_st_fast);
 
     try b.xor_rr32(alloc, .Rax, .Rax);
     try b.xchg_mem_disp(alloc, .R12, SCHED_OFF_CALL_LOCK, .Rax, 8_usize);
@@ -7879,8 +8255,14 @@ fn emit_rt_sched_run_dag(
     try b.jmp_label(alloc, l_drain);
     b.bind_label(l_drained);
     try emit_flush_tcb_alloc_cap(alloc, interner, b);
+    let s_ext_dag = try interner.intern_str(alloc, "__eon_ext_threads_active");
+    let l_skip_st_fast_dag = try b.new_label(alloc);
+    try b.lea_rip_sym(alloc, .Rcx, s_ext_dag, 0_i64);
+    try b.cmp_mi32(alloc, .Rcx, 0_i32, 0_i32, 8_usize);
+    try b.jcc_label(alloc, .Ne, l_skip_st_fast_dag);
     try b.lea_rip_sym(alloc, .Rax, s_tcb_dag, 0_i64);
     try b.store_imm64_sext_mem(alloc, .Rax, TCB_OFF_ST_FAST, 1_i32);
+    b.bind_label(l_skip_st_fast_dag);
 
     let l_no_unmap = try b.new_label(alloc);
     try b.test_rr(alloc, .Rbx, .Rbx);
@@ -8623,6 +9005,13 @@ pub fn emit_all_rt_helper_names(
     try push_helper_name(alloc, interner, out, "eon_iouring_create");
     try push_helper_name(alloc, interner, out, "eon_iouring_destroy");
     try push_helper_name(alloc, interner, out, "eon_run_fibers_iouring");
+    try push_helper_name(alloc, interner, out, "eon_rt_mt_enter");
+    try push_helper_name(alloc, interner, out, "eon_rt_mt_leave");
+    try push_helper_name(alloc, interner, out, "eon_rt_tcb_flush_on_exit");
+    try push_helper_name(alloc, interner, out, "eon_rt_dso_slots");
+    try push_helper_name(alloc, interner, out, "eon_rt_dso_alloc_cap");
+    try push_helper_name(alloc, interner, out, "eon_rt_live_code_hash");
+    try push_helper_name(alloc, interner, out, "eon_rt_expected_code_hash");
     return;
 }
 
@@ -8630,16 +9019,17 @@ fn dispatch_rt_helper_mem_io(
     alloc: *mut AllocCap,
     name: *[u8],
     interner: *mut span.SymInterner,
+    is_shared: bool,
     out: *mut X64Buf,
 ) -> bool ! OutOfMemory {
     if str.bytes_eq(name, "eon_alloc_raw".as_bytes()) {
-        out.clear(); try emit_rt_alloc_raw(alloc, interner, out); return out.finish();
+        out.clear(); try emit_rt_alloc_raw(alloc, interner, out, is_shared); return out.finish();
     }
     if str.bytes_eq(name, "eon_alloc_raw_uninit".as_bytes()) {
-        out.clear(); try emit_rt_alloc_raw_uninit(alloc, interner, out); return out.finish();
+        out.clear(); try emit_rt_alloc_raw_uninit(alloc, interner, out, is_shared); return out.finish();
     }
     if str.bytes_eq(name, "eon_free_raw".as_bytes()) {
-        out.clear(); try emit_rt_free_raw(alloc, interner, out); return out.finish();
+        out.clear(); try emit_rt_free_raw(alloc, interner, out, is_shared); return out.finish();
     }
     if str.bytes_eq(name, "eon_alloc_raw_san".as_bytes()) {
         out.clear(); try emit_rt_alloc_raw_san(alloc, out); return out.finish();
@@ -8657,7 +9047,13 @@ fn dispatch_rt_helper_mem_io(
         out.clear(); try emit_rt_install_san_handler(alloc, interner, out); return out.finish();
     }
     if str.bytes_eq(name, "eon_rt_tls_init".as_bytes()) {
-        out.clear(); try emit_rt_tls_init(alloc, interner, out); return out.finish();
+        out.clear();
+        if is_shared {
+            try out.ret(alloc);
+        } else {
+            try emit_rt_tls_init(alloc, interner, out);
+        }
+        return out.finish();
     }
     if str.bytes_eq(name, "eon_rt_parse_vdso".as_bytes()) {
         out.clear(); try emit_rt_parse_vdso(alloc, interner, out); return out.finish();
@@ -8702,6 +9098,7 @@ fn dispatch_rt_helper_sys_sched(
     alloc: *mut AllocCap,
     name: *[u8],
     interner: *mut span.SymInterner,
+    is_shared: bool,
     out: *mut X64Buf,
 ) -> bool ! OutOfMemory {
     if str.bytes_eq(name, "eon_rt_eprint_str".as_bytes()) {
@@ -8755,7 +9152,202 @@ fn dispatch_rt_helper_sys_sched(
     if str.bytes_eq(name, "eon_run_fibers_iouring".as_bytes()) {
         out.clear(); try emit_rt_run_fibers_iouring(alloc, interner, out); return out.finish();
     }
+    if str.bytes_eq(name, "eon_rt_mt_enter".as_bytes()) {
+        out.clear();
+        let s_ext = try interner.intern_str(alloc, "__eon_ext_threads_active");
+        let s_tcb = try interner.intern_str(alloc, "__eon_main_tcb");
+        try out.lea_rip_sym(alloc, .Rdx, s_ext, 0_i64);
+        try out.mov_ri64(alloc, .Rax, 1_u64);
+        try out.lock_xadd_disp(alloc, .Rdx, 0_i32, .Rax, 8_usize);
+        try out.lea_rip_sym(alloc, .Rcx, s_tcb, 0_i64);
+        try out.store_imm64_sext_mem(alloc, .Rcx, TCB_OFF_ST_FAST, 0_i32);
+        try out.ret(alloc);
+        return out.finish();
+    }
+    if str.bytes_eq(name, "eon_rt_mt_leave".as_bytes()) {
+        out.clear();
+        let s_ext = try interner.intern_str(alloc, "__eon_ext_threads_active");
+        try out.lea_rip_sym(alloc, .Rdx, s_ext, 0_i64);
+        try out.mov_ri64(alloc, .Rax, U64_NEG1);
+        try out.lock_xadd_disp(alloc, .Rdx, 0_i32, .Rax, 8_usize);
+        if !is_shared {
+            let s_tcb = try interner.intern_str(alloc, "__eon_main_tcb");
+            let l_done = try out.new_label(alloc);
+            try out.cmp_ri32(alloc, .Rax, 1_i32);
+            try out.jcc_label(alloc, .Ne, l_done);
+            try out.lea_rip_sym(alloc, .Rcx, s_tcb, 0_i64);
+            try out.store_imm64_sext_mem(alloc, .Rcx, TCB_OFF_ST_FAST, 1_i32);
+            out.bind_label(l_done);
+        }
+        try out.ret(alloc);
+        return out.finish();
+    }
+    if str.bytes_eq(name, "eon_rt_tcb_flush_on_exit".as_bytes()) {
+        out.clear();
+        if is_shared {
+            try out.ret(alloc);
+        } else {
+            try emit_rt_tcb_flush_on_exit(alloc, interner, out);
+        }
+        return out.finish();
+    }
+    if str.bytes_eq(name, "eon_rt_dso_slots".as_bytes()) {
+        out.clear();
+        let s_slots = try interner.intern_str(alloc, "__eon_dso_slots");
+        try out.lea_rip_sym(alloc, .Rax, s_slots, 0_i64);
+        try out.ret(alloc);
+        return out.finish();
+    }
+    if str.bytes_eq(name, "eon_rt_dso_alloc_cap".as_bytes()) {
+        out.clear();
+        let s_cap = try interner.intern_str(alloc, "__eon_dso_alloc_cap");
+        try out.lea_rip_sym(alloc, .Rax, s_cap, 0_i64);
+        try out.ret(alloc);
+        return out.finish();
+    }
+    if str.bytes_eq(name, "eon_rt_live_code_hash".as_bytes()) {
+        out.clear();
+        try emit_rt_live_code_hash(alloc, interner, out);
+        return out.finish();
+    }
+    if str.bytes_eq(name, "eon_rt_expected_code_hash".as_bytes()) {
+        out.clear();
+        let s_exp = try interner.intern_str(alloc, "__eon_text_expected_hash");
+        try out.lea_rip_sym(alloc, .Rcx, s_exp, 0_i64);
+        try out.load_mem(alloc, .Rax, .Rcx, 0_i32, 8_usize, false);
+        try out.mov_ri64(alloc, .Rdx, 0x517CC1B727220A95_u64);
+        try out.xor_rr(alloc, .Rax, .Rdx);
+        try out.ret(alloc);
+        return out.finish();
+    }
     return false;
+}
+
+fn emit_rt_live_code_hash(
+    alloc: *mut AllocCap,
+    interner: *mut span.SymInterner,
+    b: *mut X64Buf,
+) -> !OutOfMemory {
+    let s_start = try interner.intern_str(alloc, "__eon_text_start");
+    let s_end = try interner.intern_str(alloc, "__eon_text_end");
+    let l_lp = try b.new_label(alloc);
+    let l_done = try b.new_label(alloc);
+
+    try b.lea_rip_sym(alloc, .Rsi, s_start, 0_i64);
+    try b.lea_rip_sym(alloc, .Rdx, s_end, 0_i64);
+    try b.mov_ri64(alloc, .Rax, 0xCBF29CE484222325_u64);
+    try b.mov_ri64(alloc, .R8, 0x00000100000001B3_u64);
+
+    b.bind_label(l_lp);
+    try b.cmp_rr(alloc, .Rsi, .Rdx);
+    try b.jcc_label(alloc, .Ae, l_done);
+    try b.load_mem(alloc, .Rcx, .Rsi, 0_i32, 1_usize, false);
+    try b.xor_rr(alloc, .Rax, .Rcx);
+    try b.imul_rr(alloc, .Rax, .R8);
+    try b.add_ri32(alloc, .Rsi, 1_i32);
+    try b.jmp_label(alloc, l_lp);
+
+    b.bind_label(l_done);
+    try b.mov_rr(alloc, .Rcx, .Rax);
+    try b.shr_imm(alloc, .Rcx, 30_u8);
+    try b.xor_rr(alloc, .Rax, .Rcx);
+    try b.mov_ri64(alloc, .R8, 0xBF58476D1CE4E5B9_u64);
+    try b.imul_rr(alloc, .Rax, .R8);
+    try b.mov_rr(alloc, .Rcx, .Rax);
+    try b.shr_imm(alloc, .Rcx, 27_u8);
+    try b.xor_rr(alloc, .Rax, .Rcx);
+    try b.mov_ri64(alloc, .R8, 0x94D049BB133111EB_u64);
+    try b.imul_rr(alloc, .Rax, .R8);
+    try b.mov_rr(alloc, .Rcx, .Rax);
+    try b.shr_imm(alloc, .Rcx, 31_u8);
+    try b.xor_rr(alloc, .Rax, .Rcx);
+    try b.ret(alloc);
+    return;
+}
+
+/// Emit a C-ABI constructor that decrypts protected `.data` literal spans once and zeroes
+/// the key descriptor table in memory.
+pub fn emit_rt_str_decrypt_init(
+    alloc: *mut AllocCap,
+    interner: *mut span.SymInterner,
+    count: u64,
+    mask64: u64,
+    b: *mut X64Buf,
+) -> bool ! OutOfMemory {
+    b.clear();
+    let s_base = try interner.intern_str(alloc, "__eon_enc_data_base");
+    let s_tab = try interner.intern_str(alloc, "__eon_enc_str_tab");
+    let l_outer = try b.new_label(alloc);
+    let l_inner = try b.new_label(alloc);
+    let l_next = try b.new_label(alloc);
+    let l_ret = try b.new_label(alloc);
+
+    try b.push(alloc, .Rbx);
+    try b.push(alloc, .R12);
+    try b.push(alloc, .R13);
+
+    try b.lea_rip_sym(alloc, .R8, s_base, 0_i64);
+    try b.xor_rr32(alloc, .Rax, .Rax);
+    try b.mov_ri64(alloc, .Rcx, 1_u64);
+    try b.lock_cmpxchg(alloc, .R8, .Rcx, 8_usize);
+    try b.jcc_label(alloc, .Ne, l_ret);
+
+    try b.lea_rip_sym(alloc, .R9, s_tab, 0_i64);
+    try b.mov_ri64(alloc, .R10, count);
+    try b.mov_ri64(alloc, .R11, mask64);
+    try b.mov_ri64(alloc, .Rbx, 0x5851F42D4C957F2D_u64);
+    try b.mov_ri64(alloc, .R12, 0x14057B7EF767814F_u64);
+    try b.xor_rr32(alloc, .R13, .R13);
+
+    b.bind_label(l_outer);
+    try b.test_rr(alloc, .R10, .R10);
+    try b.jcc_label(alloc, .E, l_ret);
+    try b.load_mem(alloc, .Rcx, .R9, 0_i32, 4_usize, false);
+    try b.load_mem(alloc, .Rdx, .R9, 4_i32, 4_usize, false);
+    try b.load_mem(alloc, .Rax, .R9, 8_i32, 8_usize, false);
+    try b.xor_rr(alloc, .Rax, .R11);
+    try b.store_mem(alloc, .R9, 0_i32, .R13, 8_usize);
+    try b.store_mem(alloc, .R9, 8_i32, .R13, 8_usize);
+
+    try b.mov_rr(alloc, .Rsi, .R8);
+    try b.add_rr(alloc, .Rsi, .Rcx);
+
+    b.bind_label(l_inner);
+    try b.test_rr(alloc, .Rdx, .Rdx);
+    try b.jcc_label(alloc, .E, l_next);
+    try b.load_mem(alloc, .Rdi, .Rsi, 0_i32, 1_usize, false);
+    try b.xor_rr(alloc, .Rdi, .Rax);
+    try b.store_mem(alloc, .Rsi, 0_i32, .Rdi, 1_usize);
+    try b.imul_rr(alloc, .Rax, .Rbx);
+    try b.add_rr(alloc, .Rax, .R12);
+    try b.add_ri32(alloc, .Rsi, 1_i32);
+    try b.sub_ri32(alloc, .Rdx, 1_i32);
+    try b.jmp_label(alloc, l_inner);
+
+    b.bind_label(l_next);
+    try b.add_ri32(alloc, .R9, 16_i32);
+    try b.sub_ri32(alloc, .R10, 1_i32);
+    try b.jmp_label(alloc, l_outer);
+
+    b.bind_label(l_ret);
+    try b.pop(alloc, .R13);
+    try b.pop(alloc, .R12);
+    try b.pop(alloc, .Rbx);
+    try b.ret(alloc);
+    return b.finish();
+}
+
+pub fn emit_rt_helper_by_name_ex(
+    alloc: *mut AllocCap,
+    name: *[u8],
+    interner: *mut span.SymInterner,
+    is_shared: bool,
+    out: *mut X64Buf,
+) -> bool ! OutOfMemory {
+    if try dispatch_rt_helper_mem_io(alloc, name, interner, is_shared, out) {
+        return true;
+    }
+    return try dispatch_rt_helper_sys_sched(alloc, name, interner, is_shared, out);
 }
 
 pub fn emit_rt_helper_by_name(
@@ -8764,10 +9356,7 @@ pub fn emit_rt_helper_by_name(
     interner: *mut span.SymInterner,
     out: *mut X64Buf,
 ) -> bool ! OutOfMemory {
-    if try dispatch_rt_helper_mem_io(alloc, name, interner, out) {
-        return true;
-    }
-    return try dispatch_rt_helper_sys_sched(alloc, name, interner, out);
+    return try emit_rt_helper_by_name_ex(alloc, name, interner, false, out);
 }
 
 // ============================================================================

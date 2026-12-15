@@ -245,7 +245,7 @@ pub fn main() -> i32 {{
 module sf.alias;
 pub fn main() -> i32 {{
     var x: u64 = {v}_u64;
-    let f: fn(u64) -> u64 = |a: u64| {{ a +% x }};
+    let f = |a: u64| {{ a +% x }};
     x = {v + 2}_u64;
     let _ = f(1_u64);
     return 0_i32;
@@ -363,13 +363,17 @@ view fn bad(x: *u64) -> *u64 {{
 pub fn main() -> i32 {{ return 0_i32; }}
 """
         return src, {"E0310"}, "return_local_borrow_view_fn"
-    # Regular struct storing closure `fn(...)`
-    src = """
+    # Regular struct storing a capturing closure
+    src = f"""
 module sf.esc;
-pub struct Bad { pub cb: fn(u64) -> u64; }
-pub fn main() -> i32 { return 0_i32; }
+pub struct Holder {{ pub cb: fn(u64) -> u64; }}
+pub fn main() -> i32 {{
+    let k: u64 = {v}_u64;
+    let _h = Holder.{{ cb: |a: u64| {{ a +% k }} }};
+    return 0_i32;
+}}
 """
-    return src, {"E0310"}, "fnptr_in_regular_struct"
+    return src, {"E0310"}, "capturing_closure_in_regular_struct"
 
 
 def gen_stale_pool_mutation(r: random.Random) -> tuple[str, set[str], str]:

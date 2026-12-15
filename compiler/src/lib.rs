@@ -335,7 +335,7 @@ pub fn compile_files_to_x64_elf(
     opts: &codegen_x64::X64Options,
     emi_cache_dir: Option<&Path>,
 ) -> Result<EmitNativeResult, String> {
-    let check = check_files_in_mem(files, sm, interner, diags);
+    let mut check = check_files_in_mem(files, sm, interner, diags);
     if diags.has_errors() {
         return Err(diags.render_all(sm));
     }
@@ -354,7 +354,7 @@ pub fn compile_files_to_x64_elf(
     if diags.has_errors() {
         return Err(diags.render_all(sm));
     }
-    let eir = check.eir.clone();
+    let eir = std::mem::take(&mut check.eir);
     eir::lint_eir(&eir, &check.env)?;
     let (elf, stats) = if let Some(cdir) = emi_cache_dir {
         let (linked, st) = emi::compile_x64_incremental(

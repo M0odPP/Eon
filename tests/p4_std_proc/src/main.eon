@@ -1,0 +1,960 @@
+module p4_std_proc.main;
+
+import std.fs;
+import std.net;
+import std.process;
+import std.pty;
+import std.rt;
+import std.sandbox;
+import std.time;
+
+fn fail(msg: *str) -> i32 {
+    rt.eprint_str("FAIL [p4_std_proc]: ");
+    rt.eprint_str(msg);
+    rt.eprint_nl();
+    return 1_i32;
+}
+
+fn bytes_eq(a: *[u8], b: *[u8]) -> bool @noalloc {
+    if a.len != b.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn contains_sub(hay: *[u8], needle: *[u8]) -> bool @noalloc {
+    if needle.len == 0_usize {
+        return true;
+    }
+    if hay.len < needle.len {
+        return false;
+    }
+    let last = hay.len - needle.len;
+    var i: usize = 0_usize;
+    while i <= last {
+        var j: usize = 0_usize;
+        var ok = true;
+        while j < needle.len {
+            let idx = i +% j;
+            if idx >= hay.len || hay[idx] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j +% 1_usize;
+        }
+        if ok {
+            return true;
+        }
+        i = i +% 1_usize;
+    }
+    return false;
+}
+
+fn append_u32_dec(out: *mut [u8], pos: usize, val: u32) -> usize @noalloc {
+    var digits: [12]u8 = [0_u8; 12];
+    var dlen: usize = 0_usize;
+    var v = val;
+    if v == 0_u32 {
+        digits[0_usize] = b'0';
+        dlen = 1_usize;
+    } else {
+        while v > 0_u32 && dlen < 12_usize {
+            digits[dlen] = (b'0'.widen.[u32]() +% (v % 10_u32)).trunc.[u8]();
+            dlen = dlen +% 1_usize;
+            v = v / 10_u32;
+        }
+    }
+    var p = pos;
+    while dlen > 0_usize && p < out.len {
+        let di = dlen - 1_usize;
+        dlen = di;
+        if di < 12_usize {
+            out[p] = digits[di];
+        }
+        p = p +% 1_usize;
+    }
+    return p;
+}
+
+fn append_bytes(out: *mut [u8], pos: usize, src: *[u8]) -> usize @noalloc {
+    var p = pos;
+    var i: usize = 0_usize;
+    while i < src.len && p < out.len {
+        out[p] = src[i];
+        p = p +% 1_usize;
+        i = i +% 1_usize;
+    }
+    return p;
+}
+
+fn count_open_fds(fs_cap: *FsCap, alloc: *mut AllocCap) -> usize {
+    var ds = fs.DirStream.open_bytes(fs_cap, alloc, "/proc/self/fd".as_bytes()) catch {
+        return 0_usize;
+    };
+    var count: usize = 0_usize;
+    var ent = fs.RawDirEntry.empty();
+    loop {
+        let has = ds.next(&mut ent) catch {
+            break;
+        };
+        if !has {
+            break;
+        }
+        if ent.name_len == 1_u16 && ent.name_buf[0_usize] == b'.' {
+            continue;
+        }
+        if ent.name_len == 2_u16 && ent.name_buf[0_usize] == b'.' && ent.name_buf[1_usize] == b'.' {
+            continue;
+        }
+        count = count +% 1_usize;
+    }
+    ds.close(alloc);
+    return count;
+}
+
+fn test_identity_entropy_signals() -> bool {
+    let uid = process.getuid();
+    let euid = process.geteuid();
+    let gid = process.getgid();
+    let pid = process.getpid();
+    _ = uid;
+    _ = euid;
+    _ = gid;
+    if pid <= 0_i32 || !process.process_alive(pid) {
+        return false;
+    }
+
+    var host: [128]u8 = [0_u8; 128];
+    let hlen = process.gethostname(&mut host);
+    if hlen == 0_usize || hlen > 64_usize {
+        return false;
+    }
+
+    let old_mask = process.umask(0o027_u32);
+    let check_mask = process.umask(old_mask);
+    if check_mask != 0o027_u32 {
+        return false;
+    }
+
+    var rnd: [32]u8 = [0_u8; 32];
+    let rn = process.getrandom(&mut rnd) catch {
+        return false;
+    };
+    if rn == 0_usize {
+        return false;
+    }
+    var any_nz = false;
+    var i: usize = 0_usize;
+    while i < rn && i < 32_usize {
+        if rnd[i] != 0_u8 {
+            any_nz = true;
+            break;
+        }
+        i = i +% 1_usize;
+    }
+    if !any_nz {
+        return false;
+    }
+
+    let n1 = process.getrandom_u64();
+    let n2 = process.getrandom_u64();
+    if (n1 == 0_u64 && n2 == 0_u64) || n1 == n2 {
+        return false;
+    }
+
+    if !process.ignore_signal(process.SIGPIPE) {
+        return false;
+    }
+
+    // Real SignalFd delivery test: block SIGCHLD, spawn /bin/true, receive signo == 17 via signalfd4!
+    var sfd = process.SignalFd.init_for_sig(process.sig_mask(process.SIGCHLD)) catch {
+        return false;
+    };
+    if sfd.raw_fd() < 0_i32 {
+        sfd.close();
+        _ = process.unblock_all_signals();
+        return false;
+    }
+    let ch = process.spawn_with_inherit_fd("/bin/true".as_bytes(), "".as_bytes(), -1_i32, -1_i32) catch {
+        sfd.close();
+        _ = process.unblock_all_signals();
+        return false;
+    };
+    let st = ch.wait();
+    if !st.exited || st.code != 0_i32 {
+        sfd.close();
+        _ = process.unblock_all_signals();
+        return false;
+    }
+    var pfd: [1]net.PollFd = [net.PollFd.{ fd: sfd.raw_fd(), events: net.POLLIN, revents: 0_i16 }];
+    let prc = net.poll_fds(&mut pfd, 1000_i32) catch {
+        sfd.close();
+        _ = process.unblock_all_signals();
+        return false;
+    };
+    var got_sigchld = false;
+    if prc > 0_usize {
+        if let signo = sfd.read_signo() {
+            if signo == process.SIGCHLD.bitcast.[u32]() {
+                got_sigchld = true;
+            }
+        }
+    }
+    sfd.close();
+    _ = process.unblock_all_signals();
+    if !got_sigchld {
+        return false;
+    }
+    return true;
+}
+
+fn test_child_spawn_and_detached() -> bool {
+    // 1. Prove spawn_with_inherit_fd clears FD_CLOEXEC and routes output through inherited FD!
+    let pr = process.pipe2_nonblock() catch {
+        return false;
+    };
+    let (rfd, wfd) = pr;
+    let child_res = process.spawn_with_inherit_fd(
+        "/bin/echo".as_bytes(),
+        "INHERIT_FD_WORKS".as_bytes(),
+        wfd,
+        1_i32,
+    );
+    process.close_fd(wfd);
+    let child = child_res catch {
+        process.close_fd(rfd);
+        return false;
+    };
+    if !child.is_valid() || child.pid <= 0_i32 || child.pidfd < 0_i32 {
+        _ = child.wait();
+        process.close_fd(rfd);
+        return false;
+    }
+    let st = child.wait();
+    var rf = fs.File.from_inherited_fd(rfd) catch {
+        process.close_fd(rfd);
+        return false;
+    };
+    var out_buf: [64]u8 = [0_u8; 64];
+    let n = rf.read(&mut out_buf) catch {
+        rf.close();
+        return false;
+    };
+    rf.close();
+    if !st.exited || st.code != 0_i32 {
+        return false;
+    }
+    let out_s = out_buf.sub(0_usize, n) catch {
+        return false;
+    };
+    if !bytes_eq(out_s, "INHERIT_FD_WORKS\n".as_bytes()) {
+        return false;
+    }
+
+    // 2. Also test target_fd == 3 (rix_media_worker IPC FD slot)
+    let p3 = process.pipe2_nonblock() catch {
+        return false;
+    };
+    let (r3, w3) = p3;
+    let c3 = process.spawn_with_inherit_fd("/bin/true".as_bytes(), "".as_bytes(), w3, 3_i32) catch {
+        process.close_fd(r3);
+        process.close_fd(w3);
+        return false;
+    };
+    process.close_fd(r3);
+    process.close_fd(w3);
+    let st3 = c3.wait();
+    if !st3.exited || st3.code != 0_i32 {
+        return false;
+    }
+
+    // 3. Nonexistent executable reports error cleanly with 0 zombies
+    var got_err = false;
+    let bad = process.spawn_with_inherit_fd(
+        "/nonexistent_eon_p4_binary_xyz".as_bytes(),
+        "".as_bytes(),
+        -1_i32,
+        -1_i32,
+    ) catch {
+        got_err = true;
+        process.ChildProcess.empty()
+    };
+    bad.close_handles();
+    if !got_err {
+        return false;
+    }
+
+    // 4. spawn_argv_detached succeeds for /bin/true and fails cleanly for missing exe
+    let detached_ok = process.spawn_argv_detached(
+        "/bin/true".as_bytes(),
+        "true\0".as_bytes(),
+        1_usize,
+        "/tmp".as_bytes(),
+    );
+    if !detached_ok {
+        return false;
+    }
+    let detached_bad = process.spawn_argv_detached(
+        "/nonexistent_eon_p4_detached_xyz".as_bytes(),
+        "".as_bytes(),
+        0_usize,
+        "".as_bytes(),
+    );
+    if detached_bad {
+        return false;
+    }
+    return true;
+}
+
+fn write_all_pty(master: *mut pty.PtyMaster, data: *[u8]) -> bool {
+    var off: usize = 0_usize;
+    let deadline = time.Instant.now_monotonic().nanos +% 2_000_000_000_u64;
+    while off < data.len {
+        if time.Instant.now_monotonic().nanos > deadline {
+            return false;
+        }
+        let rem = data.sub(off, data.len) catch {
+            return false;
+        };
+        let n = master.write_nonblock(rem) catch {
+            return false;
+        };
+        if n == 0_usize {
+            time.sleep_ms(5_u64);
+            continue;
+        }
+        off = off +% n;
+    }
+    return true;
+}
+
+fn read_pty_until(master: *mut pty.PtyMaster, needle: *[u8], timeout_ns: u64) -> bool {
+    var acc: [8192]u8 = [0_u8; 8192];
+    var acc_len: usize = 0_usize;
+    var chunk: [512]u8 = [0_u8; 512];
+    let deadline = time.Instant.now_monotonic().nanos +% timeout_ns;
+
+    while time.Instant.now_monotonic().nanos < deadline {
+        var pfd: [1]net.PollFd = [net.PollFd.{
+            fd: master.raw_fd(),
+            events: net.POLLIN,
+            revents: 0_i16,
+        }];
+        let ready = net.poll_fds(&mut pfd, 50_i32) catch {
+            return false;
+        };
+        if ready > 0_usize {
+            let n = master.read_nonblock(&mut chunk) catch {
+                break;
+            };
+            var i: usize = 0_usize;
+            while i < n && i < 512_usize && acc_len < 8192_usize {
+                acc[acc_len] = chunk[i];
+                acc_len = acc_len +% 1_usize;
+                i = i +% 1_usize;
+            }
+            let view_s = acc.sub(0_usize, acc_len) catch {
+                return false;
+            };
+            if contains_sub(view_s, needle) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn test_pty_real_shell() -> bool {
+    let empty_pty = pty.PtyMaster.empty();
+    if empty_pty.is_open() {
+        empty_pty.close_empty();
+        return false;
+    }
+    empty_pty.close_empty();
+
+    // Open a decoy pipe BEFORE spawning PTY to prove child inherits ZERO parent FDs >= 3!
+    let decoy = process.pipe2_nonblock() catch {
+        return false;
+    };
+    let (dr, dw) = decoy;
+
+    var master = pty.PtyMaster.spawn(
+        "/bin/sh".as_bytes(),
+        "/tmp".as_bytes(),
+        24_u16,
+        80_u16,
+        640_u16,
+        384_u16,
+    ) catch {
+        process.close_fd(dr);
+        process.close_fd(dw);
+        return false;
+    };
+    process.close_fd(dr);
+    process.close_fd(dw);
+
+    if !master.is_open() || master.raw_fd() < 0_i32 || master.child_pid <= 0_i32 || master.pidfd < 0_i32 {
+        master.close_empty();
+        return false;
+    }
+
+    let child_pid = master.child_pid;
+
+    var ok = true;
+    master.set_winsize(30_u16, 100_u16, 800_u16, 480_u16) catch {
+        ok = false;
+    };
+    if !ok {
+        master.close_empty();
+        return false;
+    }
+
+    let fg = master.foreground_pgrp() catch {
+        master.close_empty();
+        return false;
+    };
+    if fg != child_pid || !master.is_shell_foreground() {
+        master.close_empty();
+        return false;
+    }
+
+    if !write_all_pty(&mut master, "echo HELLO_PTY\n".as_bytes()) {
+        master.close_empty();
+        return false;
+    }
+    if !read_pty_until(&mut master, "HELLO_PTY".as_bytes(), 3_000_000_000_u64) {
+        master.close_empty();
+        return false;
+    }
+
+    // Verify injected env overrides (RIX_FILES_PTY + TERM + COLORTERM)
+    if !write_all_pty(&mut master, "echo $RIX_FILES_PTY:$TERM:$COLORTERM\n".as_bytes()) {
+        master.close_empty();
+        return false;
+    }
+    if !read_pty_until(&mut master, "1:xterm-256color:truecolor".as_bytes(), 3_000_000_000_u64) {
+        master.close_empty();
+        return false;
+    }
+
+    // Verify decoy FD was NOT inherited into child shell (close_fds_from(4) + CLOEXEC on FD 3)
+    var fd_cmd: [96]u8 = [0_u8; 96];
+    var fpos: usize = 0_usize;
+    fpos = append_bytes(&mut fd_cmd, fpos, "test ! -e /proc/$$/fd/".as_bytes());
+    fpos = append_u32_dec(&mut fd_cmd, fpos, dw.bitcast.[u32]());
+    fpos = append_bytes(&mut fd_cmd, fpos, " && echo NO_FD_LEAK\n".as_bytes());
+    let fd_cmd_s = fd_cmd.sub(0_usize, fpos) catch {
+        master.close_empty();
+        return false;
+    };
+    if !write_all_pty(&mut master, fd_cmd_s) {
+        master.close_empty();
+        return false;
+    }
+    if !read_pty_until(&mut master, "NO_FD_LEAK".as_bytes(), 3_000_000_000_u64) {
+        master.close_empty();
+        return false;
+    }
+
+    // Verify 3-stage escalation: trap SIGHUP so shell survives SIGHUP, then gets reaped on SIGTERM!
+    if !write_all_pty(&mut master, "trap '' HUP; echo TRAP_READY\n".as_bytes()) {
+        master.close_empty();
+        return false;
+    }
+    if !read_pty_until(&mut master, "TRAP_READY".as_bytes(), 3_000_000_000_u64) {
+        master.close_empty();
+        return false;
+    }
+
+    var td = master.begin_close();
+    var reaped = false;
+    let td_deadline = time.Instant.now_monotonic().nanos +% 2_000_000_000_u64;
+    while time.Instant.now_monotonic().nanos < td_deadline {
+        if td.step_nonblock(time.Instant.now_monotonic().nanos) {
+            reaped = true;
+            break;
+        }
+        time.sleep_ms(10_u64);
+    }
+    td.force_reap_and_close();
+
+    if !reaped || process.process_alive(child_pid) {
+        return false;
+    }
+    if let _z = process.try_wait_pid(child_pid) {
+        return false;
+    }
+    return true;
+}
+
+fn format_sock_name(out: *mut [u8], abstract_ns: bool, pid: i32, nonce: u64) -> usize @noalloc {
+    if out.len < 64_usize {
+        return 0_usize;
+    }
+    var pos: usize = 0_usize;
+    if abstract_ns {
+        out[0_usize] = 0_u8;
+        pos = 1_usize;
+        pos = append_bytes(out, pos, "rix_p4_abs_".as_bytes());
+    } else {
+        pos = append_bytes(out, pos, "/tmp/rix_p4_fs_".as_bytes());
+    }
+    let pv: u32 = if pid > 0_i32 { pid.bitcast.[u32]() } else { 1_u32 };
+    pos = append_u32_dec(out, pos, pv);
+    pos = append_bytes(out, pos, "_".as_bytes());
+
+    let hex = "0123456789abcdef".as_bytes();
+    var sh: u64 = 60_u64;
+    var hc: usize = 0_usize;
+    while hc < 16_usize && pos < out.len {
+        let nib = ((nonce >> sh) & 0xF_u64).trunc.[usize]();
+        out[pos] = hex[nib];
+        pos = pos +% 1_usize;
+        if sh >= 4_u64 {
+            sh = sh - 4_u64;
+        }
+        hc = hc +% 1_usize;
+    }
+    if !abstract_ns {
+        pos = append_bytes(out, pos, ".sock".as_bytes());
+    }
+    return pos;
+}
+
+fn test_unix_scm_rights_and_sockets(fs_cap: *FsCap, net_cap: *NetCap) -> bool {
+    // Part A: UnixSeqPacket.socketpair + SCM_RIGHTS FD passing + reading through received FD
+    let sp = net.UnixSeqPacket.socketpair(true) catch {
+        return false;
+    };
+    let (sock_a, sock_b) = sp;
+    defer sock_a.close();
+    defer sock_b.close();
+
+    var empty_buf: [16]u8 = [0_u8; 16];
+    var empty_fds: [2]i32 = [-1_i32; 2];
+    let wb = sock_b.recv_with_fds(&mut empty_buf, &mut empty_fds) catch {
+        return false;
+    };
+    if !wb.would_block || wb.eof || wb.bytes != 0_usize || wb.fd_count != 0_usize {
+        return false;
+    }
+
+    let p1 = process.pipe2_nonblock() catch {
+        return false;
+    };
+    let (pr1, pw1) = p1;
+    var wf1 = fs.File.from_inherited_fd(pw1) catch {
+        process.close_fd(pr1);
+        process.close_fd(pw1);
+        return false;
+    };
+    let msg = "PIPE_VIA_SCM_RIGHTS".as_bytes();
+    let wn = wf1.write(msg) catch {
+        wf1.close();
+        process.close_fd(pr1);
+        return false;
+    };
+    wf1.close();
+    if wn != msg.len {
+        process.close_fd(pr1);
+        return false;
+    }
+
+    let hdr = "RXMW_HDR".as_bytes();
+    let send_fds: [1]i32 = [pr1];
+    let sn = sock_a.send_with_fds(hdr, &send_fds) catch {
+        process.close_fd(pr1);
+        return false;
+    };
+    process.close_fd(pr1);
+    if sn != hdr.len {
+        return false;
+    }
+
+    var rx_buf: [64]u8 = [0_u8; 64];
+    var rx_fds: [4]i32 = [-1_i32; 4];
+    let rr = sock_b.recv_with_fds(&mut rx_buf, &mut rx_fds) catch {
+        return false;
+    };
+    if rr.would_block || rr.eof || rr.bytes != hdr.len || rr.fd_count != 1_usize || rx_fds[0_usize] < 0_i32 {
+        if rr.fd_count >= 1_usize {
+            process.close_fd(rx_fds[0_usize]);
+        }
+        return false;
+    }
+    let rx_hdr = rx_buf.sub(0_usize, rr.bytes) catch {
+        process.close_fd(rx_fds[0_usize]);
+        return false;
+    };
+    if !bytes_eq(rx_hdr, hdr) {
+        process.close_fd(rx_fds[0_usize]);
+        return false;
+    }
+
+    var rf1 = fs.File.from_inherited_fd(rx_fds[0_usize]) catch {
+        process.close_fd(rx_fds[0_usize]);
+        return false;
+    };
+    var pipe_data: [64]u8 = [0_u8; 64];
+    let pn = rf1.read(&mut pipe_data) catch {
+        rf1.close();
+        return false;
+    };
+    rf1.close();
+    let pipe_slice = pipe_data.sub(0_usize, pn) catch {
+        return false;
+    };
+    if !bytes_eq(pipe_slice, msg) {
+        return false;
+    }
+
+    // Part B: Verify excess received FDs are closed cleanly when out_fds is smaller
+    let p2 = process.pipe2_nonblock() catch {
+        return false;
+    };
+    let (pr2, pw2) = p2;
+    let two_fds: [2]i32 = [pr2, pw2];
+    let sn2 = sock_a.send_with_fds("TWO".as_bytes(), &two_fds) catch {
+        process.close_fd(pr2);
+        process.close_fd(pw2);
+        return false;
+    };
+    process.close_fd(pr2);
+    process.close_fd(pw2);
+    if sn2 != 3_usize {
+        return false;
+    }
+    var one_fd: [1]i32 = [-1_i32; 1];
+    let rr2 = sock_b.recv_with_fds(&mut rx_buf, &mut one_fd) catch {
+        return false;
+    };
+    if rr2.fd_count != 1_usize || one_fd[0_usize] < 0_i32 {
+        if rr2.fd_count >= 1_usize {
+            process.close_fd(one_fd[0_usize]);
+        }
+        return false;
+    }
+    process.close_fd(one_fd[0_usize]);
+
+    // Part C: UnixListener + UnixStream Linux abstract namespace + SO_PEERCRED
+    var abs_buf: [80]u8 = [0_u8; 80];
+    let abs_len = format_sock_name(&mut abs_buf, true, process.getpid(), process.getrandom_u64());
+    let abs_path = abs_buf.sub(0_usize, abs_len) catch {
+        return false;
+    };
+
+    let listener = net.UnixListener.bind_path(abs_path, 16_i32) catch {
+        return false;
+    };
+    defer listener.close();
+
+    let none_acc = listener.accept_nonblock() catch {
+        return false;
+    };
+    if let unexpected = none_acc {
+        unexpected.close();
+        return false;
+    }
+
+    var client = net.UnixStream.connect_path(abs_path, false) catch {
+        return false;
+    };
+    let acc_opt = listener.accept_nonblock() catch {
+        client.close();
+        return false;
+    };
+    var srv_ok = false;
+    var server = net.UnixStream.from_fd(-1_i32);
+    if let s = acc_opt {
+        server.close();
+        server = s;
+        srv_ok = true;
+    }
+    if !srv_ok {
+        server.close();
+        client.close();
+        return false;
+    }
+
+    let cred = server.peer_cred() catch {
+        server.close();
+        client.close();
+        return false;
+    };
+    if cred.uid != process.geteuid() || cred.gid != process.getegid() || cred.pid != process.getpid() {
+        server.close();
+        client.close();
+        return false;
+    }
+
+    let ping = "ABSTRACT_PING".as_bytes();
+    var write_ok = true;
+    client.write_all_blocking(ping) catch {
+        write_ok = false;
+    };
+    if !write_ok {
+        server.close();
+        client.close();
+        return false;
+    }
+
+    var sbuf: [64]u8 = [0_u8; 64];
+    let sres = server.read_nonblock(&mut sbuf) catch {
+        server.close();
+        client.close();
+        return false;
+    };
+    if sres.would_block || sres.eof || sres.n != ping.len {
+        server.close();
+        client.close();
+        return false;
+    }
+    let sslice = sbuf.sub(0_usize, sres.n) catch {
+        server.close();
+        client.close();
+        return false;
+    };
+    if !bytes_eq(sslice, ping) {
+        server.close();
+        client.close();
+        return false;
+    }
+
+    client.close();
+    let eof_res = server.read_nonblock(&mut sbuf) catch {
+        server.close();
+        return false;
+    };
+    server.close();
+    if !eof_res.eof || eof_res.would_block || eof_res.n != 0_usize {
+        return false;
+    }
+
+    // Part D: Filesystem-path AF_UNIX socket + cleanup
+    var fs_buf: [80]u8 = [0_u8; 80];
+    let fs_len = format_sock_name(&mut fs_buf, false, process.getpid(), process.getrandom_u64());
+    let fs_path = fs_buf.sub(0_usize, fs_len) catch {
+        return false;
+    };
+    let fs_listener = net.UnixListener.bind_path(fs_path, 8_i32) catch {
+        return false;
+    };
+    let fs_cli = net.UnixStream.connect_path(fs_path, false) catch {
+        fs_listener.close();
+        _ = fs.remove_file_bytes(fs_cap, fs_path) catch {};
+        return false;
+    };
+    let fs_acc = fs_listener.accept_nonblock() catch {
+        fs_cli.close();
+        fs_listener.close();
+        _ = fs.remove_file_bytes(fs_cap, fs_path) catch {};
+        return false;
+    };
+    var fs_peer_ok = false;
+    if let fs_srv = fs_acc {
+        let fc = fs_srv.peer_cred() catch {
+            fs_srv.close();
+            fs_cli.close();
+            fs_listener.close();
+            _ = fs.remove_file_bytes(fs_cap, fs_path) catch {};
+            return false;
+        };
+        fs_peer_ok = fc.uid == process.geteuid();
+        fs_srv.close();
+    }
+    fs_cli.close();
+    fs_listener.close();
+    _ = fs.remove_file_bytes(fs_cap, fs_path) catch {};
+    if !fs_peer_ok {
+        return false;
+    }
+
+    // Part E: Backwards-compatibility smoke test for existing TcpListener + TcpStream
+    var tcp_l = net.TcpListener.bind(net_cap, net.SocketAddrV4.new(net.Ipv4Addr.localhost(), 0_u16)) catch {
+        return false;
+    };
+    defer tcp_l.close();
+    let laddr = tcp_l.local_addr() catch {
+        return false;
+    };
+    var tcp_c = net.TcpStream.connect(net_cap, laddr) catch {
+        return false;
+    };
+    defer tcp_c.close();
+    var tcp_s = tcp_l.accept() catch {
+        return false;
+    };
+    defer tcp_s.close();
+    var tcp_ok = true;
+    tcp_c.write_all("TCP_OK".as_bytes()) catch {
+        tcp_ok = false;
+    };
+    if !tcp_ok {
+        return false;
+    }
+    var tbuf: [16]u8 = [0_u8; 16];
+    let tn = tcp_s.read(&mut tbuf) catch {
+        return false;
+    };
+    let ts = tbuf.sub(0_usize, tn) catch {
+        return false;
+    };
+    if !bytes_eq(ts, "TCP_OK".as_bytes()) {
+        return false;
+    }
+    return true;
+}
+
+@inline
+fn exit_group_syscall_nr() -> u32 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 94_u32;
+    } else {
+        return 231_u32;
+    }
+}
+
+@inline
+fn getuid_syscall_nr() -> u32 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        return 174_u32;
+    } else {
+        return 102_u32;
+    }
+}
+
+fn install_strict_exit_only_filter() -> bool @noalloc {
+    sandbox.set_no_new_privs() catch { return false; };
+    sandbox.set_non_dumpable() catch { return false; };
+    sandbox.set_rlimit(.Core, 0_u64, 0_u64) catch { return false; };
+    sandbox.set_rlimit(.NoFile, 64_u64, 64_u64) catch { return false; };
+
+    let filter: [7]sandbox.SockFilter = [
+        sandbox.SockFilter.stmt(sandbox.BPF_LD_W_ABS, sandbox.SEC_OFF_ARCH),
+        sandbox.SockFilter.jump(sandbox.BPF_JMP_JEQ_K, sandbox.audit_arch_current(), 1_u8, 0_u8),
+        sandbox.SockFilter.stmt(sandbox.BPF_RET_K, sandbox.SECCOMP_RET_KILL_PROCESS),
+        sandbox.SockFilter.stmt(sandbox.BPF_LD_W_ABS, sandbox.SEC_OFF_NR),
+        sandbox.SockFilter.jump(sandbox.BPF_JMP_JEQ_K, exit_group_syscall_nr(), 0_u8, 1_u8),
+        sandbox.SockFilter.stmt(sandbox.BPF_RET_K, sandbox.SECCOMP_RET_ALLOW),
+        sandbox.SockFilter.stmt(sandbox.BPF_RET_K, sandbox.SECCOMP_RET_KILL_PROCESS),
+    ];
+    sandbox.install_seccomp_bpf(&filter) catch { return false; };
+    return true;
+}
+
+fn test_sandbox_seccomp_sigsys() -> bool {
+    // Verify sec_off_arg_lo / sec_off_arg_hi layout math
+    if sandbox.sec_off_arg_lo(0_u32) != 16_u32 || sandbox.sec_off_arg_hi(0_u32) != 20_u32 {
+        return false;
+    }
+    if sandbox.sec_off_arg_lo(2_u32) != 32_u32 || sandbox.sec_off_arg_hi(2_u32) != 36_u32 {
+        return false;
+    }
+
+    // 1. Disallowed syscall (getuid) under strict exit_group-only filter -> SIGSYS (31)!
+    let pid1 = process.fork_raw();
+    if pid1 < 0_i32 {
+        return false;
+    }
+    if pid1 == 0_i32 {
+        if !install_strict_exit_only_filter() {
+            process.exit_raw(99_i32);
+        }
+        let _u = process.getuid();
+        process.exit_raw(42_i32);
+    }
+    let st1 = process.wait_pid_blocking(pid1);
+    if st1.exited || st1.signal != process.SIGSYS {
+        return false;
+    }
+
+    // 2. Allowed syscall (exit_group) under exact same filter -> clean exit code 0!
+    let pid2 = process.fork_raw();
+    if pid2 < 0_i32 {
+        return false;
+    }
+    if pid2 == 0_i32 {
+        if !install_strict_exit_only_filter() {
+            process.exit_raw(99_i32);
+        }
+        process.exit_raw(0_i32);
+    }
+    let st2 = process.wait_pid_blocking(pid2);
+    if !st2.exited || st2.code != 0_i32 {
+        return false;
+    }
+
+    // 3. Verify SECCOMP_RET_ERRNO & BPF_JMP_JSET_K in a 3rd child:
+    //    Return EPERM (1) for getuid(), allow exit_group().
+    let pid3 = process.fork_raw();
+    if pid3 < 0_i32 {
+        return false;
+    }
+    if pid3 == 0_i32 {
+        sandbox.set_no_new_privs() catch { process.exit_raw(91_i32); };
+        let f3: [9]sandbox.SockFilter = [
+            sandbox.SockFilter.stmt(sandbox.BPF_LD_W_ABS, sandbox.SEC_OFF_ARCH),
+            sandbox.SockFilter.jump(sandbox.BPF_JMP_JEQ_K, sandbox.audit_arch_current(), 1_u8, 0_u8),
+            sandbox.SockFilter.stmt(sandbox.BPF_RET_K, sandbox.SECCOMP_RET_KILL_PROCESS),
+            sandbox.SockFilter.stmt(sandbox.BPF_LD_W_ABS, sandbox.SEC_OFF_NR),
+            sandbox.SockFilter.jump(sandbox.BPF_JMP_JEQ_K, getuid_syscall_nr(), 0_u8, 1_u8),
+            sandbox.SockFilter.stmt(sandbox.BPF_RET_K, sandbox.SECCOMP_RET_ERRNO | 1_u32),
+            sandbox.SockFilter.jump(sandbox.BPF_JMP_JEQ_K, exit_group_syscall_nr(), 0_u8, 1_u8),
+            sandbox.SockFilter.stmt(sandbox.BPF_RET_K, sandbox.SECCOMP_RET_ALLOW),
+            sandbox.SockFilter.stmt(sandbox.BPF_RET_K, sandbox.SECCOMP_RET_KILL_PROCESS),
+        ];
+        sandbox.install_seccomp_bpf(&f3) catch { process.exit_raw(92_i32); };
+        let u = process.getuid();
+        // Kernel returns -EPERM (-1 = 0xFFFFFFFF_u32) on getuid()!
+        if u == 0xFFFFFFFF_u32 {
+            process.exit_raw(0_i32);
+        }
+        process.exit_raw(55_i32);
+    }
+    let st3 = process.wait_pid_blocking(pid3);
+    if !st3.exited || st3.code != 0_i32 {
+        return false;
+    }
+    return true;
+}
+
+pub fn main(env: *mut Env) -> i32 {
+    let fd_before = count_open_fds(&env.fs, &mut env.alloc);
+    if fd_before == 0_usize {
+        return fail("count_open_fds_before");
+    }
+
+    if !test_identity_entropy_signals() {
+        return fail("identity_entropy_signals");
+    }
+    if !test_child_spawn_and_detached() {
+        return fail("child_spawn_and_detached");
+    }
+    if !test_pty_real_shell() {
+        return fail("pty_real_shell");
+    }
+    if !test_unix_scm_rights_and_sockets(&env.fs, &env.net) {
+        return fail("unix_scm_rights_and_sockets");
+    }
+    if !test_sandbox_seccomp_sigsys() {
+        return fail("sandbox_seccomp_sigsys");
+    }
+
+    let fd_after = count_open_fds(&env.fs, &mut env.alloc);
+    if fd_after != fd_before {
+        return fail("fd_leak_detected");
+    }
+    if env.alloc.live_allocs() != 0_usize {
+        return fail("memory_leak_detected");
+    }
+
+    rt.print_str("PASS: p4_std_proc (5/5 suites, 0 FD leaks, 0 memory leaks)\n");
+    return 0_i32;
+}

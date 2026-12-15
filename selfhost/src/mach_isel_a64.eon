@@ -156,8 +156,11 @@ pub fn a64_classify_arg(ty: types.TyId, env: *types.TypeEnv) -> A64ArgClass {
         if n.borrow_kind == .Single && lay.size <= 8_usize { return .IntReg; }
         return .TwoIntRegs;
     }
-    if n.kind == .Str || n.kind == .Dyn || n.kind == .FnPtr {
+    if n.kind == .Str || n.kind == .Dyn {
         return .TwoIntRegs;
+    }
+    if n.kind == .FnPtr {
+        return if n.flag0 { .TwoIntRegs } else { .IntReg };
     }
     if n.kind == .Builtin {
         if n.builtin_kind == .IdBrand || n.builtin_kind == .Link || n.builtin_kind == .GenId
@@ -494,8 +497,7 @@ fn f32_bits_to_f16_bits(bits: u32) -> u16 {
     if exp < -14_i32 {
         if exp < -24_i32 { return sign; }
         let m = frac | 0x00800000_u32;
-        let shift = (14_i32 -% exp +% 13_i32).bitcast.[u32]();
-        if shift >= 32_u32 { return sign; }
+        let shift = (-14_i32 -% exp +% 13_i32).bitcast.[u32]() & 31_u32;
         return sign | (m >> shift).trunc.[u16]();
     }
     let hexp = ((exp +% 15_i32).bitcast.[u32]() & 0x1F_u32) <<% 10_u32;
@@ -2750,13 +2752,43 @@ fn cg_emit_const(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *eir.EirProgram
         }
         .FnRef => {
             let def_id = c.aux_u32;
-            let thunk_sym = try intern_sym_u64(alloc, interner, "eon_fnref_thunk_", def_id.widen.[u64]());
-            try cg.fn_ref_thunks.push(alloc, mach_x64.FnRefThunkReq.{ thunk_sym: thunk_sym, target_def: def_id });
             let off = cg_val_off(cg, dst);
-            try cg.buf.lea_sym(alloc, a64_asm.X0, thunk_sym, 0_i64);
-            try cg.buf.store_mem(alloc, a64_asm.X29_FP, off, a64_asm.X0, 8_u8, a64_asm.X16);
-            if lay.size >= 16_usize {
-                try cg.buf.store_mem(alloc, a64_asm.X29_FP, off +% 8_i32, a64_asm.XZR, 8_u8, a64_asm.X16);
+            let is_cl = env.get(ty).flag0;
+            if !is_cl && eir_prog.find_fn_by_key(cfg_ir.fn_key_top_def(def_id)) != null {
+                let target_sym = try a64_fn_sym_name_id(alloc, cfg_ir.fn_key_top_def(def_id), eir_prog, interner);
+                try cg.buf.lea_sym(alloc, a64_asm.X0, target_sym, 0_i64);
+                try cg.buf.store_mem(alloc, a64_asm.X29_FP, off, a64_asm.X0, 8_u8, a64_asm.X16);
+            } else if !is_cl {
+                if let fsig = env.get_fn(def_id) {
+                    if a64_is_builtin_rt_helper(interner.get(fsig.name)) {
+                        try cg_note_helper(alloc, cg, fsig.name);
+                    }
+                }
+                let bare_sym = try intern_sym_u64(alloc, interner, "eon_fnref_bare_", def_id.widen.[u64]());
+                try cg.fn_ref_thunks.push(
+                    alloc,
+                    mach_x64.FnRefThunkReq.{ thunk_sym: bare_sym, target_def: def_id, is_closure: false },
+                );
+                try cg.buf.lea_sym(alloc, a64_asm.X0, bare_sym, 0_i64);
+                try cg.buf.store_mem(alloc, a64_asm.X29_FP, off, a64_asm.X0, 8_u8, a64_asm.X16);
+            } else {
+                if eir_prog.find_fn_by_key(cfg_ir.fn_key_top_def(def_id)) == null {
+                    if let fsig = env.get_fn(def_id) {
+                        if a64_is_builtin_rt_helper(interner.get(fsig.name)) {
+                            try cg_note_helper(alloc, cg, fsig.name);
+                        }
+                    }
+                }
+                let thunk_sym = try intern_sym_u64(alloc, interner, "eon_fnref_thunk_", def_id.widen.[u64]());
+                try cg.fn_ref_thunks.push(
+                    alloc,
+                    mach_x64.FnRefThunkReq.{ thunk_sym: thunk_sym, target_def: def_id, is_closure: true },
+                );
+                try cg.buf.lea_sym(alloc, a64_asm.X0, thunk_sym, 0_i64);
+                try cg.buf.store_mem(alloc, a64_asm.X29_FP, off, a64_asm.X0, 8_u8, a64_asm.X16);
+                if lay.size >= 16_usize {
+                    try cg.buf.store_mem(alloc, a64_asm.X29_FP, off +% 8_i32, a64_asm.XZR, 8_u8, a64_asm.X16);
+                }
             }
         }
         .ConstDef => {
@@ -3648,11 +3680,13 @@ fn cg_emit_unwrap_and_extract(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *e
             let doff = cg_val_off(cg, inst.dst);
             try cg.buf.lea_sym(alloc, a64_asm.X0, csym, 0_i64);
             try cg.buf.store_mem(alloc, a64_asm.X29_FP, doff, a64_asm.X0, 8_u8, a64_asm.X16);
-            if inst.v0 != eir.EIR_NONE {
-                try cg_load_scalar_raw(alloc, cg, eir_prog, env, inst.v0, a64_asm.X0);
-                try cg.buf.store_mem(alloc, a64_asm.X29_FP, doff +% 8_i32, a64_asm.X0, 8_u8, a64_asm.X16);
-            } else {
-                try cg.buf.store_mem(alloc, a64_asm.X29_FP, doff +% 8_i32, a64_asm.XZR, 8_u8, a64_asm.X16);
+            if env.get(inst.ty0).flag0 {
+                if inst.v0 != eir.EIR_NONE {
+                    try cg_load_scalar_raw(alloc, cg, eir_prog, env, inst.v0, a64_asm.X0);
+                    try cg.buf.store_mem(alloc, a64_asm.X29_FP, doff +% 8_i32, a64_asm.X0, 8_u8, a64_asm.X16);
+                } else {
+                    try cg.buf.store_mem(alloc, a64_asm.X29_FP, doff +% 8_i32, a64_asm.XZR, 8_u8, a64_asm.X16);
+                }
             }
         }
         .InlineAsm => {
@@ -3715,7 +3749,9 @@ fn cg_emit_call(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *eir.EirProgram,
     var env_gp_idx: usize = 99_usize;
     var dyn_gp_idx: usize = 99_usize;
     var start_arg: usize = 0_usize;
-    if callee.kind == .FnPtr { env_gp_idx = gp_i; gp_i = gp_i +% 1_usize; }
+    if callee.kind == .FnPtr {
+        if env.get(eir_prog.fn_val_ty(cg.fn_id, callee.a)).flag0 { env_gp_idx = gp_i; gp_i = gp_i +% 1_usize; }
+    }
     else if callee.kind == .DynCall { dyn_gp_idx = gp_i; gp_i = gp_i +% 1_usize; start_arg = 1_usize; }
 
     var plan = try col.DynBuf.[A64CallArgSlot].init(alloc, if args.len > 4_usize { args.len } else { 4_usize });
@@ -3844,7 +3880,7 @@ fn cg_emit_call(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *eir.EirProgram,
     }
     if callee.kind == .FnPtr {
         let foff = cg_val_off(cg, callee.a);
-        if env_gp_idx < 8_usize {
+        if env.get(eir_prog.fn_val_ty(cg.fn_id, callee.a)).flag0 && env_gp_idx < 8_usize {
             try cg.buf.load_mem(alloc, env_gp_idx.trunc.[u8](), a64_asm.X29_FP, foff +% 8_i32, 8_u8, false, a64_asm.X16);
         }
         try cg.buf.load_mem(alloc, a64_asm.X9, a64_asm.X29_FP, foff, 8_u8, false, a64_asm.X16);
@@ -6268,7 +6304,7 @@ fn init_a64_cg(
         ret_ty: f.sig.ret,
         ret_class: rc,
         is_naked: f.sig.effects.is_naked,
-        is_export_c: f.sig.effects.is_export_c,
+        is_export_c: f.sig.effects.is_export_c || f.sig.effects.is_init || f.sig.effects.is_fini,
         is_linux: opts.mode.kind != .Freestanding,
         sanitize: opts.sanitize,
         emit_debug_line: opts.emit_debug_line,

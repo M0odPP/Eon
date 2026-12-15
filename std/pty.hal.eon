@@ -1,0 +1,1081 @@
+module std.pty @hal;
+
+import std.process;
+
+// Linux pseudoterminals: opens a PTY pair, starts a shell on the slave side and tears the child
+// down again. System calls are made directly, without libc, for x86_64, AArch64 and RISC-V 64.
+
+@inline fn sys_nr_read() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 63_u64; } else { return 0_u64; } }
+@inline fn sys_nr_write() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 64_u64; } else { return 1_u64; } }
+@inline fn sys_nr_ioctl() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 29_u64; } else { return 16_u64; } }
+@inline fn sys_nr_execve() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 221_u64; } else { return 59_u64; } }
+@inline fn sys_nr_fcntl() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 25_u64; } else { return 72_u64; } }
+@inline fn sys_nr_chdir() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 49_u64; } else { return 80_u64; } }
+@inline fn sys_nr_setsid() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 157_u64; } else { return 112_u64; } }
+@inline fn sys_nr_clock_gettime() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 113_u64; } else { return 228_u64; } }
+@inline fn sys_nr_openat() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 56_u64; } else { return 257_u64; } }
+@inline fn sys_nr_dup3() -> u64 @noalloc { comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 { return 24_u64; } else { return 292_u64; } }
+
+const AT_FDCWD: u64 = 0xFFFFFFFFFFFFFF9C_u64; // -100
+const O_RDONLY: u64 = 0_u64;
+const O_RDWR: u64 = 2_u64;
+const O_NOCTTY: u64 = 0x100_u64;
+const O_NONBLOCK: u64 = 0x800_u64;
+const O_CLOEXEC: u64 = 0x80000_u64;
+
+const F_SETFD: u64 = 2_u64;
+const F_GETFL: u64 = 3_u64;
+const F_SETFL: u64 = 4_u64;
+const F_DUPFD_CLOEXEC: u64 = 1030_u64;
+const FD_CLOEXEC: u64 = 1_u64;
+
+const TIOCSCTTY: u64 = 0x540E_u64;
+const TIOCGPGRP: u64 = 0x540F_u64;
+const TIOCSWINSZ: u64 = 0x5414_u64;
+const TIOCGPTN: u64 = 0x80045430_u64;
+const TIOCSPTLCK: u64 = 0x40045431_u64;
+
+const CLOCK_MONOTONIC: u64 = 1_u64;
+const GRACE_STEP_NS: u64 = 250_000_000_u64; // 250 ms per escalation stage
+
+const EINTR: i64 = -4_i64;
+const EIO: i64 = -5_i64;
+const EAGAIN: i64 = -11_i64;
+
+extern "C" struct WinSize {
+    ws_row: u16;
+    ws_col: u16;
+    ws_xpixel: u16;
+    ws_ypixel: u16;
+}
+
+@naked
+fn syscall0(_nr: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn syscall1(_nr: u64, _a1: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn syscall3(_nr: u64, _a1: u64, _a2: u64, _a3: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn syscall4(_nr: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> i64 @noalloc {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x8, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; svc #0; ret", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv a7, a0; mv a0, a1; mv a1, a2; mv a2, a3; mv a3, a4; ecall; ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; mov r10, r8; syscall; ret", options(noreturn)); }
+    }
+    return 0_i64;
+}
+
+@naked
+fn slice_ptr(_s: *[u8]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn slice_mut_ptr(_s: *mut [u8]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u64_slice_ptr(_s: *[u64]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn i32_mut_addr(_p: *mut i32) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u32_mut_addr(_p: *mut u32) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn winsize_addr(_p: *WinSize) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@inline
+fn fd_u64(fd: i32) -> u64 @noalloc {
+    return fd.widen.[i64]().bitcast.[u64]();
+}
+
+@inline
+fn ioctl_retry(fd: i32, req: u64, arg: u64) -> i64 @noalloc {
+    loop {
+        let rc = syscall3(sys_nr_ioctl(), fd_u64(fd), req, arg);
+        if rc == EINTR {
+            continue;
+        }
+        return rc;
+    }
+}
+
+fn check_errno(rc: i64) -> !IoError {
+    if rc >= 0_i64 {
+        return;
+    }
+    if rc == -2_i64 { return .NotFound; }
+    if rc == -1_i64 || rc == -13_i64 { return .PermissionDenied; }
+    if rc == -17_i64 { return .AlreadyExists; }
+    if rc == -22_i64 || rc == -36_i64 || rc == -9_i64 { return .InvalidInput; }
+    if rc == -11_i64 { return .WouldBlock; }
+    if rc == -32_i64 || rc == -5_i64 { return .BrokenPipe; }
+    if rc == -110_i64 { return .TimedOut; }
+    return .Other;
+}
+
+fn read_le_u32(src: *[u8], off: usize) -> u32 @noalloc {
+    if src.len < 4_usize || off > src.len - 4_usize {
+        return 0_u32;
+    }
+    return src[off].widen.[u32]()
+        | (src[off +% 1_usize].widen.[u32]() <<% 8_u32)
+        | (src[off +% 2_usize].widen.[u32]() <<% 16_u32)
+        | (src[off +% 3_usize].widen.[u32]() <<% 24_u32);
+}
+
+fn write_le_u32(dst: *mut [u8], off: usize, v: u32) @noalloc {
+    if dst.len < 4_usize || off > dst.len - 4_usize {
+        return;
+    }
+    dst[off] = (v & 0xFF_u32).trunc.[u8]();
+    dst[off +% 1_usize] = ((v >> 8_u32) & 0xFF_u32).trunc.[u8]();
+    dst[off +% 2_usize] = ((v >> 16_u32) & 0xFF_u32).trunc.[u8]();
+    dst[off +% 3_usize] = ((v >> 24_u32) & 0xFF_u32).trunc.[u8]();
+}
+
+fn read_le_u64(src: *[u8], off: usize) -> u64 @noalloc {
+    if src.len < 8_usize || off > src.len - 8_usize {
+        return 0_u64;
+    }
+    let lo = read_le_u32(src, off).widen.[u64]();
+    let hi = read_le_u32(src, off +% 4_usize).widen.[u64]();
+    return lo | (hi <<% 32_u64);
+}
+
+fn monotonic_now_ns() -> u64 @noalloc {
+    var ts: [16]u8 = [0_u8; 16];
+    let rc = syscall2(sys_nr_clock_gettime(), CLOCK_MONOTONIC, slice_mut_ptr(&mut ts));
+    if rc < 0_i64 {
+        return 0_u64;
+    }
+    let sec_i = read_le_u64(&ts, 0_usize).bitcast.[i64]();
+    let nsec_i = read_le_u64(&ts, 8_usize).bitcast.[i64]();
+    let sec = if sec_i > 0_i64 { sec_i.bitcast.[u64]() } else { 0_u64 };
+    let nsec = if nsec_i > 0_i64 { nsec_i.bitcast.[u64]() } else { 0_u64 };
+    return (sec *% 1000000000_u64) +% nsec;
+}
+
+fn copy_cstr_no_nul(src: *[u8], dst: *mut [u8]) -> bool @noalloc {
+    if dst.len == 0_usize || src.len >= dst.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < src.len {
+        let b = src[i];
+        if b == 0_u8 {
+            return false;
+        }
+        dst[i] = b;
+        i = i +% 1_usize;
+    }
+    dst[src.len] = 0_u8;
+    return true;
+}
+
+fn format_pts_path(pts_num: u32, dst: *mut [u8]) -> bool @noalloc {
+    if dst.len < 24_usize {
+        return false;
+    }
+    let prefix = "/dev/pts/".as_bytes();
+    var pos: usize = 0_usize;
+    while pos < prefix.len && pos < dst.len {
+        dst[pos] = prefix[pos];
+        pos = pos +% 1_usize;
+    }
+    var digits: [12]u8 = [0_u8; 12];
+    var dlen: usize = 0_usize;
+    var v = pts_num;
+    if v == 0_u32 {
+        digits[0_usize] = b'0';
+        dlen = 1_usize;
+    } else {
+        while v > 0_u32 && dlen < 12_usize {
+            digits[dlen] = (b'0'.widen.[u32]() +% (v % 10_u32)).trunc.[u8]();
+            dlen = dlen +% 1_usize;
+            v = v / 10_u32;
+        }
+    }
+    while dlen > 0_usize && pos < dst.len - 1_usize {
+        let di = dlen - 1_usize;
+        dlen = di;
+        if di < 12_usize {
+            dst[pos] = digits[di];
+        }
+        pos = pos +% 1_usize;
+    }
+    if pos < dst.len {
+        dst[pos] = 0_u8;
+        return true;
+    }
+    return false;
+}
+
+fn slice_eq_range(buf: *[u8], start: usize, end: usize, lit: *[u8]) -> bool @noalloc {
+    if start > end || end > buf.len {
+        return false;
+    }
+    if end - start != lit.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < lit.len {
+        let idx = start +% i;
+        if idx >= buf.len || buf[idx] != lit[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn slice_starts_with_range(buf: *[u8], start: usize, end: usize, prefix: *[u8]) -> bool @noalloc {
+    if start > end || end > buf.len {
+        return false;
+    }
+    if end - start < prefix.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < prefix.len {
+        let idx = start +% i;
+        if idx >= buf.len || buf[idx] != prefix[i] {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    return true;
+}
+
+fn should_preserve_pty_env_key(buf: *[u8], kstart: usize, kend: usize) -> bool @noalloc {
+    // Do not inherit `TERM`, `COLORTERM` and `RIX_FILES_PTY`, which `build_pty_env` sets itself, or
+    // `LD_PRELOAD` (for example one injected by a test sanitizer).
+    if slice_eq_range(buf, kstart, kend, "TERM".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "COLORTERM".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "RIX_FILES_PTY".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "LD_PRELOAD".as_bytes()) {
+        return false;
+    }
+    return slice_eq_range(buf, kstart, kend, "HOME".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "USER".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "LOGNAME".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "SHELL".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "PATH".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "LANG".as_bytes())
+        || slice_starts_with_range(buf, kstart, kend, "LC_".as_bytes())
+        || slice_starts_with_range(buf, kstart, kend, "XDG_".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "WAYLAND_DISPLAY".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "DBUS_SESSION_BUS_ADDRESS".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "SSH_AUTH_SOCK".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "DISPLAY".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "TZ".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "EDITOR".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "VISUAL".as_bytes())
+        || slice_eq_range(buf, kstart, kend, "PAGER".as_bytes());
+}
+
+fn append_env_entry(
+    dst: *mut [u8],
+    dst_pos: *mut usize,
+    ptrs: *mut [u64],
+    ptr_cnt: *mut usize,
+    dst_base: u64,
+    entry: *[u8],
+) @noalloc {
+    let cur = dst_pos.*;
+    let cnt = ptr_cnt.*;
+    if ptrs.len < 2_usize || cnt >= ptrs.len - 1_usize {
+        return;
+    }
+    if cur >= dst.len || entry.len +% 1_usize > dst.len - cur {
+        return;
+    }
+    var i: usize = 0_usize;
+    while i < entry.len {
+        dst[cur + i] = entry[i];
+        i = i + 1_usize;
+    }
+    let nul_idx = cur + entry.len;
+    dst[nul_idx] = 0_u8;
+    ptrs[cnt] = dst_base +% cur.widen.[u64]();
+    ptr_cnt.* = cnt +% 1_usize;
+    dst_pos.* = nul_idx +% 1_usize;
+}
+
+/// Builds the child's environment from `/proc/self/environ` (at most 16383 bytes are read)
+/// without allocating, so it can run before `fork`. Only the variables accepted by
+/// `should_preserve_pty_env_key` are copied. A default `PATH` is added if there is none, and
+/// `TERM=xterm-256color`, `COLORTERM=truecolor` and `RIX_FILES_PTY=1` are always set. The
+/// entries are written to `env_buf` as NUL-terminated strings, and `env_ptrs` receives their
+/// addresses followed by a null entry. If `HOME` is set and fits, it is also copied into `home_c`
+/// (NUL-terminated) and `has_home` is set to `true`.
+fn build_pty_env(
+    env_buf: *mut [u8],
+    env_ptrs: *mut [u64],
+    home_c: *mut [u8],
+    has_home: *mut bool,
+) @noalloc {
+    has_home.* = false;
+    if env_ptrs.len == 0_usize {
+        return;
+    }
+    env_ptrs[0_usize] = 0_u64;
+
+    var src_env: [16384]u8 = [0_u8; 16384];
+    var src_len: usize = 0_usize;
+
+    var path_c: [24]u8 = [0_u8; 24];
+    let pe = "/proc/self/environ".as_bytes();
+    var pi: usize = 0_usize;
+    while pi < pe.len && pi < 23_usize {
+        path_c[pi] = pe[pi];
+        pi = pi +% 1_usize;
+    }
+    path_c[pi] = 0_u8;
+
+    var open_rc: i64 = -1_i64;
+    loop {
+        open_rc = syscall4(sys_nr_openat(), AT_FDCWD, slice_ptr(&path_c), O_RDONLY | O_CLOEXEC, 0_u64);
+        if open_rc == EINTR {
+            continue;
+        }
+        break;
+    }
+    if open_rc >= 0_i64 {
+        let fd = open_rc.trunc.[i32]();
+        let sbase = slice_mut_ptr(&mut src_env);
+        while src_len < 16383_usize {
+            let rc = syscall3(
+                sys_nr_read(),
+                fd_u64(fd),
+                sbase +% src_len.widen.[u64](),
+                (16383_usize - src_len).widen.[u64](),
+            );
+            if rc == EINTR {
+                continue;
+            }
+            if rc <= 0_i64 {
+                break;
+            }
+            let n = rc.bitcast.[u64]().trunc.[usize]();
+            if n > 16383_usize - src_len {
+                break;
+            }
+            src_len = src_len +% n;
+        }
+        process.close_fd(fd);
+    }
+
+    let dst_base = slice_mut_ptr(env_buf);
+    var dst_pos: usize = 0_usize;
+    var ptr_cnt: usize = 0_usize;
+    var has_path = false;
+
+    var pos: usize = 0_usize;
+    while pos < src_len {
+        var end = pos;
+        while end < src_len && end < 16384_usize && src_env[end] != 0_u8 {
+            end = end +% 1_usize;
+        }
+        var eq = pos;
+        while eq < end && eq < 16384_usize && src_env[eq] != b'=' {
+            eq = eq +% 1_usize;
+        }
+        if eq > pos && eq < end && end <= src_len {
+            if slice_eq_range(&src_env, pos, eq, "HOME".as_bytes()) {
+                let vstart = eq +% 1_usize;
+                if vstart < end && end - vstart < home_c.len {
+                    var hi: usize = 0_usize;
+                    let vlen = end - vstart;
+                    while hi < vlen && hi < home_c.len {
+                        let si = vstart +% hi;
+                        if si < 16384_usize {
+                            home_c[hi] = src_env[si];
+                        }
+                        hi = hi +% 1_usize;
+                    }
+                    if hi < home_c.len {
+                        home_c[hi] = 0_u8;
+                        has_home.* = true;
+                    }
+                }
+            }
+            if should_preserve_pty_env_key(&src_env, pos, eq) {
+                if slice_eq_range(&src_env, pos, eq, "PATH".as_bytes()) {
+                    has_path = true;
+                }
+                let rec_len = end - pos;
+                let max_ptrs = env_ptrs.len - 1_usize;
+                if ptr_cnt < max_ptrs && dst_pos < env_buf.len && rec_len + 1_usize <= env_buf.len - dst_pos {
+                    var ri: usize = 0_usize;
+                    while ri < rec_len {
+                        let si = pos +% ri;
+                        let di = dst_pos +% ri;
+                        if si < 16384_usize && di < env_buf.len {
+                            env_buf[di] = src_env[si];
+                        }
+                        ri = ri +% 1_usize;
+                    }
+                    let nul_i = dst_pos +% rec_len;
+                    if nul_i < env_buf.len {
+                        env_buf[nul_i] = 0_u8;
+                    }
+                    if ptr_cnt < env_ptrs.len {
+                        env_ptrs[ptr_cnt] = dst_base +% dst_pos.widen.[u64]();
+                    }
+                    ptr_cnt = ptr_cnt +% 1_usize;
+                    dst_pos = nul_i +% 1_usize;
+                }
+            }
+        }
+        pos = end +% 1_usize;
+    }
+
+    if !has_path {
+        append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "PATH=/usr/local/bin:/usr/bin:/bin".as_bytes());
+    }
+    append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "TERM=xterm-256color".as_bytes());
+    append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "COLORTERM=truecolor".as_bytes());
+    append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "RIX_FILES_PTY=1".as_bytes());
+
+    if ptr_cnt < env_ptrs.len {
+        env_ptrs[ptr_cnt] = 0_u64;
+    } else {
+        env_ptrs[env_ptrs.len - 1_usize] = 0_u64;
+    }
+}
+
+fn read_err_pipe(fd: i32, out_errno: *mut u32) -> bool @noalloc {
+    var buf: [4]u8 = [0_u8; 4];
+    var total: usize = 0_usize;
+    let base = slice_mut_ptr(&mut buf);
+    while total < 4_usize {
+        let rc = syscall3(
+            sys_nr_read(),
+            fd_u64(fd),
+            base +% total.widen.[u64](),
+            (4_usize - total).widen.[u64](),
+        );
+        if rc == EINTR {
+            continue;
+        }
+        if rc <= 0_i64 {
+            break;
+        }
+        let n = rc.bitcast.[u64]().trunc.[usize]();
+        if n > 4_usize - total {
+            break;
+        }
+        total = total +% n;
+    }
+    if total == 4_usize {
+        out_errno.* = read_le_u32(&buf, 0_usize);
+        return true;
+    }
+    return false;
+}
+
+fn write_err_pipe(fd: i32, neg_rc: i64) @noalloc {
+    let err_u: u32 = if neg_rc < 0_i64 {
+        (0_i64 -% neg_rc).bitcast.[u64]().trunc.[u32]()
+    } else {
+        22_u32
+    };
+    var buf: [4]u8 = [0_u8; 4];
+    write_le_u32(&mut buf, 0_usize, err_u);
+    _ = syscall3(sys_nr_write(), fd_u64(fd), slice_ptr(&buf), 4_u64);
+}
+
+// Child teardown (`PtyTeardownHandle`)
+
+pub linear struct PtyTeardownHandle {
+    pub child_pid: i32;
+    pub pidfd: i32;
+    pub stage: u8;
+    pub deadline_ns: u64;
+}
+
+impl PtyTeardownHandle {
+    /// Advances the teardown without blocking. `begin_close` has already sent `SIGHUP`. This sends
+    /// `SIGTERM` to the child's process group and to `pidfd` after 250 ms, and `SIGKILL` after
+    /// another 250 ms. `now_ns` is the current `CLOCK_MONOTONIC` time in nanoseconds. Returns
+    /// `true` once the child has been reaped (or no longer exists) and `pidfd` is closed. Call it
+    /// repeatedly until it does.
+    pub fn step_nonblock(self: *mut Self, now_ns: u64) -> bool @noalloc {
+        if self.stage == 0_u8 || self.child_pid <= 0_i32 {
+            if self.pidfd >= 0_i32 {
+                process.close_fd(self.pidfd);
+                self.pidfd = -1_i32;
+            }
+            self.stage = 0_u8;
+            return true;
+        }
+
+        var echild = false;
+        let waited = process.try_wait_pid_reaped(self.child_pid, &mut echild);
+        if let _st = waited {
+            self.child_pid = -1_i32;
+            self.stage = 0_u8;
+            process.close_fd(self.pidfd);
+            self.pidfd = -1_i32;
+            return true;
+        }
+        if echild {
+            self.child_pid = -1_i32;
+            self.stage = 0_u8;
+            process.close_fd(self.pidfd);
+            self.pidfd = -1_i32;
+            return true;
+        }
+
+        if self.deadline_ns == 0_u64 {
+            self.deadline_ns = now_ns +% GRACE_STEP_NS;
+            return false;
+        }
+
+        if now_ns >= self.deadline_ns {
+            if self.stage == 1_u8 {
+                _ = process.kill_pgrp(self.child_pid, process.SIGTERM);
+                if self.pidfd >= 0_i32 {
+                    _ = process.pidfd_send_signal(self.pidfd, process.SIGTERM);
+                }
+                self.stage = 2_u8;
+                self.deadline_ns = now_ns +% GRACE_STEP_NS;
+            } else if self.stage == 2_u8 {
+                _ = process.kill_pgrp(self.child_pid, process.SIGKILL);
+                if self.pidfd >= 0_i32 {
+                    _ = process.pidfd_send_signal(self.pidfd, process.SIGKILL);
+                }
+                self.stage = 3_u8;
+                self.deadline_ns = now_ns +% GRACE_STEP_NS;
+            }
+        }
+        return false;
+    }
+
+    /// Kills the child's process group with `SIGKILL` if the child is still running, reaps the
+    /// child and closes `pidfd`. Blocks until the child has exited. If the child no longer exists
+    /// (`ECHILD`), it only closes `pidfd`.
+    pub fn force_reap_and_close(self: PtyTeardownHandle) @noalloc {
+        let PtyTeardownHandle.{ child_pid, pidfd, stage, deadline_ns } = self;
+        _ = stage;
+        _ = deadline_ns;
+        if child_pid > 0_i32 {
+            var echild = false;
+            let waited = process.try_wait_pid_reaped(child_pid, &mut echild);
+            if let _st = waited {
+                process.close_fd(pidfd);
+                return;
+            }
+            if !echild {
+                _ = process.kill_pgrp(child_pid, process.SIGKILL);
+                if pidfd >= 0_i32 {
+                    _ = process.pidfd_send_signal(pidfd, process.SIGKILL);
+                }
+                _ = process.wait_pid_blocking(child_pid);
+            }
+        }
+        process.close_fd(pidfd);
+    }
+}
+
+// `PtyMaster`
+
+pub linear struct PtyMaster {
+    pub master_fd: i32;
+    pub child_pid: i32;
+    pub pidfd: i32;
+}
+
+impl PtyMaster {
+    pub fn empty() -> PtyMaster @noalloc {
+        return PtyMaster.{ master_fd: -1_i32, child_pid: -1_i32, pidfd: -1_i32 };
+    }
+
+    pub fn is_open(self: *Self) -> bool @noalloc {
+        return self.master_fd >= 0_i32;
+    }
+
+    pub fn raw_fd(self: *Self) -> i32 @noalloc {
+        return self.master_fd;
+    }
+
+    /// Starts `shell_path` with no arguments on a new pseudoterminal and returns the master side.
+    /// The child runs in a new session with the slave as its controlling terminal and as stdin,
+    /// stdout and stderr. A `rows` or `cols` of 0 selects 24 rows or 80 columns. The working
+    /// directory is `cwd`, falling back to `$HOME` and then `/` if `cwd` is empty or cannot be
+    /// entered. The child receives the filtered environment from `build_pty_env`, not the
+    /// caller's full environment. Blocks until the child has called `execve` or failed to; on
+    /// failure the child is reaped and the error is returned. Fails with `.InvalidInput` if either
+    /// path is 4096 bytes or longer or contains a NUL byte, or if `shell_path` is empty.
+    pub fn spawn(
+        shell_path: *[u8],
+        cwd: *[u8],
+        rows: u16,
+        cols: u16,
+        width_px: u16,
+        height_px: u16,
+    ) -> PtyMaster ! IoError {
+        if shell_path.len == 0_usize || shell_path.len >= 4096_usize || cwd.len >= 4096_usize {
+            return .InvalidInput;
+        }
+        var shell_c: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr_no_nul(shell_path, &mut shell_c) {
+            return .InvalidInput;
+        }
+        var cwd_c: [4096]u8 = [0_u8; 4096];
+        if cwd.len > 0_usize && !copy_cstr_no_nul(cwd, &mut cwd_c) {
+            return .InvalidInput;
+        }
+
+        // Open the master side. `O_NOCTTY` keeps it from becoming this process's controlling
+        // terminal.
+        var ptmx_c: [16]u8 = [0_u8; 16];
+        let ptmx_s = "/dev/ptmx".as_bytes();
+        var pi: usize = 0_usize;
+        while pi < ptmx_s.len && pi < 15_usize {
+            ptmx_c[pi] = ptmx_s[pi];
+            pi = pi +% 1_usize;
+        }
+        ptmx_c[pi] = 0_u8;
+
+        let mfd_rc = syscall4(
+            sys_nr_openat(),
+            AT_FDCWD,
+            slice_ptr(&ptmx_c),
+            O_RDWR | O_NOCTTY | O_CLOEXEC,
+            0_u64,
+        );
+        try check_errno(mfd_rc);
+        let master_fd = mfd_rc.trunc.[i32]();
+
+        // Unlock the slave side. `TIOCSPTLCK` with 0 clears the lock a new PTY starts with.
+        var unlock: i32 = 0_i32;
+        let lrc = ioctl_retry(master_fd, TIOCSPTLCK, i32_mut_addr(&mut unlock));
+        if lrc < 0_i64 {
+            process.close_fd(master_fd);
+            try check_errno(lrc);
+        }
+
+        // Get the slave index with `TIOCGPTN` and build the slave path `/dev/pts/<N>` from it.
+        var pts_num: u32 = 0_u32;
+        let grc = ioctl_retry(master_fd, TIOCGPTN, u32_mut_addr(&mut pts_num));
+        if grc < 0_i64 {
+            process.close_fd(master_fd);
+            try check_errno(grc);
+        }
+        var slave_path: [32]u8 = [0_u8; 32];
+        if !format_pts_path(pts_num, &mut slave_path) {
+            process.close_fd(master_fd);
+            return .Other;
+        }
+
+        // Set the window size before the fork so the child sees it from the start.
+        let eff_rows: u16 = if rows == 0_u16 { 24_u16 } else { rows };
+        let eff_cols: u16 = if cols == 0_u16 { 80_u16 } else { cols };
+        let ws = WinSize.{
+            ws_row: eff_rows,
+            ws_col: eff_cols,
+            ws_xpixel: width_px,
+            ws_ypixel: height_px,
+        };
+        let wrc = ioctl_retry(master_fd, TIOCSWINSZ, winsize_addr(&ws));
+        if wrc < 0_i64 {
+            process.close_fd(master_fd);
+            try check_errno(wrc);
+        }
+
+        // Make the master non-blocking so it can be polled with epoll.
+        let fl = syscall3(sys_nr_fcntl(), fd_u64(master_fd), F_GETFL, 0_u64);
+        if fl < 0_i64 {
+            process.close_fd(master_fd);
+            try check_errno(fl);
+        }
+        let sfl = syscall3(sys_nr_fcntl(), fd_u64(master_fd), F_SETFL, fl.bitcast.[u64]() | O_NONBLOCK);
+        if sfl < 0_i64 {
+            process.close_fd(master_fd);
+            try check_errno(sfl);
+        }
+
+        // Build `argv` and the filtered environment before the fork, because the child must not
+        // allocate.
+        var argv: [2]u64 = [0_u64; 2];
+        argv[0_usize] = slice_ptr(&shell_c);
+        var env_buf: [16384]u8 = [0_u8; 16384];
+        var env_ptrs: [256]u64 = [0_u64; 256];
+        var home_c: [4096]u8 = [0_u8; 4096];
+        var has_home = false;
+        build_pty_env(&mut env_buf, &mut env_ptrs, &mut home_c, &mut has_home);
+
+        // Error pipe. Both ends are close-on-exec, so a successful `execve` closes the write end
+        // and the parent reads end-of-file. If the child fails earlier, it writes its errno as
+        // four little-endian bytes instead.
+        let pipe_res = process.pipe2_cloexec() catch {
+            process.close_fd(master_fd);
+            return .Other;
+        };
+        let (err_r, err_w) = pipe_res;
+
+        let pid_rc = process.fork_raw();
+        if pid_rc < 0_i32 {
+            process.close_fd(err_r);
+            process.close_fd(err_w);
+            process.close_fd(master_fd);
+            try check_errno(pid_rc.widen.[i64]());
+        }
+
+        if pid_rc == 0_i32 {
+            // Child process. It makes direct syscalls only and does not allocate.
+            process.close_fd(err_r);
+            process.close_fd(master_fd);
+            process.reset_child_signals();
+
+            let sid_rc = syscall0(sys_nr_setsid());
+            if sid_rc < 0_i64 {
+                write_err_pipe(err_w, sid_rc);
+                process.close_fd(err_w);
+                process.exit_raw(127_i32);
+            }
+
+            let sfd_rc = syscall4(
+                sys_nr_openat(),
+                AT_FDCWD,
+                slice_ptr(&slave_path),
+                O_RDWR | O_CLOEXEC,
+                0_u64,
+            );
+            if sfd_rc < 0_i64 {
+                write_err_pipe(err_w, sfd_rc);
+                process.close_fd(err_w);
+                process.exit_raw(127_i32);
+            }
+            var slave_fd = sfd_rc.trunc.[i32]();
+
+            let ct_rc = syscall3(sys_nr_ioctl(), fd_u64(slave_fd), TIOCSCTTY, 0_u64);
+            if ct_rc < 0_i64 {
+                write_err_pipe(err_w, ct_rc);
+                process.close_fd(slave_fd);
+                process.close_fd(err_w);
+                process.exit_raw(127_i32);
+            }
+
+            // Move `err_w` and `slave_fd` out of descriptors 0 to 3 first. The `dup3` calls below
+            // install the slave on 0, 1 and 2 and `err_w` on 3, and would overwrite a descriptor
+            // that still sits in that range.
+            var ew = err_w;
+            if ew <= 3_i32 {
+                let moved = syscall3(sys_nr_fcntl(), fd_u64(ew), F_DUPFD_CLOEXEC, 4_u64);
+                if moved < 0_i64 {
+                    write_err_pipe(ew, moved);
+                    process.exit_raw(127_i32);
+                }
+                process.close_fd(ew);
+                ew = moved.trunc.[i32]();
+            }
+            if slave_fd <= 3_i32 {
+                let moved_s = syscall3(sys_nr_fcntl(), fd_u64(slave_fd), F_DUPFD_CLOEXEC, 4_u64);
+                if moved_s < 0_i64 {
+                    write_err_pipe(ew, moved_s);
+                    process.exit_raw(127_i32);
+                }
+                process.close_fd(slave_fd);
+                slave_fd = moved_s.trunc.[i32]();
+            }
+
+            _ = syscall3(sys_nr_dup3(), fd_u64(slave_fd), 0_u64, 0_u64);
+            _ = syscall3(sys_nr_dup3(), fd_u64(slave_fd), 1_u64, 0_u64);
+            _ = syscall3(sys_nr_dup3(), fd_u64(slave_fd), 2_u64, 0_u64);
+            _ = syscall3(sys_nr_dup3(), fd_u64(ew), 3_u64, O_CLOEXEC);
+            _ = syscall3(sys_nr_fcntl(), 3_u64, F_SETFD, FD_CLOEXEC);
+            process.close_fds_from(4_u32);
+
+            // Try `cwd`, then `$HOME`, then `/`.
+            var chdir_ok = false;
+            if cwd.len > 0_usize {
+                if syscall1(sys_nr_chdir(), slice_ptr(&cwd_c)) == 0_i64 {
+                    chdir_ok = true;
+                }
+            }
+            if !chdir_ok && has_home {
+                if syscall1(sys_nr_chdir(), slice_ptr(&home_c)) == 0_i64 {
+                    chdir_ok = true;
+                }
+            }
+            if !chdir_ok {
+                let root_c: [2]u8 = [b'/', 0_u8];
+                _ = syscall1(sys_nr_chdir(), slice_ptr(&root_c));
+            }
+
+            let erc = syscall3(sys_nr_execve(), slice_ptr(&shell_c), u64_slice_ptr(&argv), u64_slice_ptr(&env_ptrs));
+            write_err_pipe(3_i32, erc);
+            process.close_fd(3_i32);
+            process.exit_raw(127_i32);
+        }
+
+        // Parent: read the child's `execve` result from the error pipe. End-of-file means
+        // success, four bytes are an errno. This read blocks until one of the two happens.
+        process.close_fd(err_w);
+        var child_err: u32 = 0_u32;
+        let failed = read_err_pipe(err_r, &mut child_err);
+        process.close_fd(err_r);
+        if failed {
+            process.close_fd(master_fd);
+            _ = process.wait_pid_blocking(pid_rc);
+            try check_errno(0_i64 -% child_err.widen.[i64]());
+            return .Other;
+        }
+
+        let pfd = process.pidfd_open(pid_rc);
+        return PtyMaster.{
+            master_fd: master_fd,
+            child_pid: pid_rc,
+            pidfd: pfd,
+        };
+    }
+
+    /// Reads available output into `buf` and returns the number of bytes, or `0` if nothing is
+    /// available yet (`EAGAIN`). Fails with `.BrokenPipe` if the master is not open, the slave
+    /// side has been closed (`EIO`), or end-of-file is reached.
+    pub fn read_nonblock(self: *mut Self, buf: *mut [u8]) -> usize ! IoError {
+        if self.master_fd < 0_i32 {
+            return .BrokenPipe;
+        }
+        if buf.len == 0_usize {
+            return 0_usize;
+        }
+        loop {
+            let rc = syscall3(
+                sys_nr_read(),
+                fd_u64(self.master_fd),
+                slice_mut_ptr(buf),
+                buf.len.widen.[u64](),
+            );
+            if rc == EINTR {
+                continue;
+            }
+            if rc == EAGAIN {
+                return 0_usize;
+            }
+            if rc == 0_i64 || rc == EIO {
+                return .BrokenPipe;
+            }
+            try check_errno(rc);
+            return rc.bitcast.[u64]().trunc.[usize]();
+        }
+    }
+
+    pub fn write_nonblock(self: *mut Self, data: *[u8]) -> usize ! IoError {
+        if self.master_fd < 0_i32 {
+            return .BrokenPipe;
+        }
+        if data.len == 0_usize {
+            return 0_usize;
+        }
+        loop {
+            let rc = syscall3(
+                sys_nr_write(),
+                fd_u64(self.master_fd),
+                slice_ptr(data),
+                data.len.widen.[u64](),
+            );
+            if rc == EINTR {
+                continue;
+            }
+            if rc == EAGAIN {
+                return 0_usize;
+            }
+            try check_errno(rc);
+            return rc.bitcast.[u64]().trunc.[usize]();
+        }
+    }
+
+    pub fn set_winsize(
+        self: *mut Self,
+        rows: u16,
+        cols: u16,
+        width_px: u16,
+        height_px: u16,
+    ) -> !IoError {
+        if self.master_fd < 0_i32 {
+            return .InvalidInput;
+        }
+        let ws = WinSize.{
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: width_px,
+            ws_ypixel: height_px,
+        };
+        let rc = ioctl_retry(self.master_fd, TIOCSWINSZ, winsize_addr(&ws));
+        try check_errno(rc);
+        return;
+    }
+
+    pub fn foreground_pgrp(self: *Self) -> i32 ! IoError {
+        if self.master_fd < 0_i32 {
+            return .InvalidInput;
+        }
+        var pgrp: i32 = -1_i32;
+        let rc = ioctl_retry(self.master_fd, TIOCGPGRP, i32_mut_addr(&mut pgrp));
+        try check_errno(rc);
+        return pgrp;
+    }
+
+    pub fn is_shell_foreground(self: *Self) -> bool @noalloc {
+        if self.master_fd < 0_i32 || self.child_pid <= 0_i32 {
+            return false;
+        }
+        var pgrp: i32 = -1_i32;
+        let rc = ioctl_retry(self.master_fd, TIOCGPGRP, i32_mut_addr(&mut pgrp));
+        return rc == 0_i64 && pgrp == self.child_pid;
+    }
+
+    pub fn try_wait(self: *mut Self) -> ?process.ExitStatus @noalloc {
+        if self.child_pid <= 0_i32 {
+            return null;
+        }
+        let res = process.try_wait_pid(self.child_pid);
+        if let st = res {
+            self.child_pid = -1_i32;
+            return st;
+        }
+        return null;
+    }
+
+    /// Closes the master side, sends `SIGHUP` to the child's process group and to `pidfd`, and
+    /// returns a `PtyTeardownHandle` that takes over the child and `pidfd`. Does not block. Call
+    /// `step_nonblock` on the handle until it returns `true`, or `force_reap_and_close` to finish
+    /// at once. If there is no child, it only closes `pidfd` and returns a finished handle.
+    pub fn begin_close(self: PtyMaster) -> PtyTeardownHandle @noalloc {
+        let PtyMaster.{ master_fd, child_pid, pidfd } = self;
+        process.close_fd(master_fd);
+        if child_pid > 0_i32 {
+            _ = process.kill_pgrp(child_pid, process.SIGHUP);
+            if pidfd >= 0_i32 {
+                _ = process.pidfd_send_signal(pidfd, process.SIGHUP);
+            }
+            let now = monotonic_now_ns();
+            return PtyTeardownHandle.{
+                child_pid: child_pid,
+                pidfd: pidfd,
+                stage: 1_u8,
+                deadline_ns: now +% GRACE_STEP_NS,
+            };
+        }
+        process.close_fd(pidfd);
+        return PtyTeardownHandle.{
+            child_pid: -1_i32,
+            pidfd: -1_i32,
+            stage: 0_u8,
+            deadline_ns: 0_u64,
+        };
+    }
+
+    /// Consumes the `PtyMaster`: closes the master side, and if the child is still running kills
+    /// it with `SIGKILL` and reaps it. Blocks until the child has exited. For an `empty` master
+    /// it does nothing.
+    pub fn close_empty(self: PtyMaster) @noalloc {
+        let PtyMaster.{ master_fd, child_pid, pidfd } = self;
+        process.close_fd(master_fd);
+        if child_pid > 0_i32 {
+            var echild = false;
+            let waited = process.try_wait_pid_reaped(child_pid, &mut echild);
+            if let _st = waited {
+                process.close_fd(pidfd);
+                return;
+            }
+            if !echild {
+                _ = process.kill_pgrp(child_pid, process.SIGKILL);
+                if pidfd >= 0_i32 {
+                    _ = process.pidfd_send_signal(pidfd, process.SIGKILL);
+                }
+                _ = process.wait_pid_blocking(child_pid);
+            }
+        }
+        process.close_fd(pidfd);
+    }
+}

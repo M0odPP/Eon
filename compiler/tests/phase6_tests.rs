@@ -65,7 +65,17 @@ fn load_with_stdlib(
 ) -> Vec<(String, Vec<u8>)> {
     let root = workspace_root();
     let mut out = Vec::new();
-    for rel in stdlib_rel_paths {
+    let mut seen = std::collections::HashSet::new();
+    let mut expanded: Vec<&str> = Vec::new();
+    for &rel in stdlib_rel_paths {
+        if rel == "core/str.eon" && seen.insert("core/col.eon") {
+            expanded.push("core/col.eon");
+        }
+        if seen.insert(rel) {
+            expanded.push(rel);
+        }
+    }
+    for rel in expanded {
         let p = root.join(rel);
         let bytes = fs::read(&p).unwrap_or_else(|e| panic!("read stdlib `{}`: {e}", p.display()));
         out.push((p.to_string_lossy().into_owned(), bytes));

@@ -87,6 +87,12 @@ pub(crate) fn is_builtin_rt_helper(name: &str) -> bool {
             | "eon_iouring_create"
             | "eon_iouring_destroy"
             | "eon_run_fibers_iouring"
+            | "eon_rt_dso_slots"
+            | "eon_rt_live_code_hash"
+            | "eon_rt_expected_code_hash"
+            | "eon_rt_mt_enter"
+            | "eon_rt_mt_leave"
+            | "eon_rt_tcb_flush_on_exit"
     )
 }
 
