@@ -2992,12 +2992,36 @@ def test_incremental_real_projects(eonc: str):
     print("[PASS] Default incremental .emi cache (generics, @noalloc, dyn, FnRef, libc.so.6, TCB audit, profile isolation, --lto, standalone run)")
 
 
+def test_baseline_ivy(eonc: str):
+    """Baseline SIMD and bit counts must work without AVX2, BMI1 or LZCNT."""
+    if os.uname().machine != "x86_64":
+        return
+    with tempfile.TemporaryDirectory(prefix="eon_ivy_") as td:
+        exe = Path(td) / "baseline"
+        result = run_cmd([eonc, "build", "--release", "--target-cpu=baseline",
+                          "tests/selfhost/baseline_ivy.eon", "-o", str(exe)])
+        assert result.returncode == 0, result.stderr
+        for cmd in ([[str(exe)], ["qemu-x86_64", "-cpu", "IvyBridge", str(exe)]]
+                    if shutil.which("qemu-x86_64") else [[str(exe)]]):
+            result = run_cmd(cmd)
+            assert result.returncode == 0, (cmd, result.returncode, result.stderr)
+        if shutil.which("objdump"):
+            dump = run_cmd(["objdump", "-d", "--no-show-raw-insn", str(exe)])
+            assert dump.returncode == 0, dump.stderr
+            for line in dump.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    assert not parts[1].startswith(("v", "lzcnt", "tzcnt")), line
+    print("[PASS] x86-64 baseline byte masks, broadcasts and bit counts")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--eonc", default=str(ROOT / "selfhost/out/eonc2_rel"))
     args = ap.parse_args()
     eonc = str(Path(args.eonc).resolve())
     test_ui_suites(eonc)
+    test_baseline_ivy(eonc)
     test_emi_invalidation(eonc)
     test_incremental_real_projects(eonc)
     test_real_native_stack_budget(eonc)

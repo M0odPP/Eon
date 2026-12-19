@@ -1821,6 +1821,34 @@ fn emit_vec_store_mem(
     return;
 }
 
+// Without BMI1/ABM the TZCNT/LZCNT encodings run as BSF/BSR. Explicitly
+// define the zero case and convert the reverse bit index to a leading count.
+fn emit_base_zero_count(
+    alloc: *mut AllocCap,
+    buf: *mut x64_asm.X64Buf,
+    leading: bool,
+    wide: bool,
+    dst: x64_asm.Reg,
+    src: x64_asm.Reg,
+) -> !OutOfMemory {
+    let width = if wide { 64_u32 } else { 32_u32 };
+    let done = try buf.new_label(alloc);
+    if leading {
+        let zero = try buf.new_label(alloc);
+        try buf.bsr(alloc, wide, dst, src);
+        try buf.jcc_label(alloc, .E, zero);
+        try buf.xor_ri32_32(alloc, dst, (width -% 1_u32).bitcast.[i32]());
+        try buf.jmp_label(alloc, done);
+        buf.bind_label(zero);
+    } else {
+        try buf.bsf(alloc, wide, dst, src);
+        try buf.jcc_label(alloc, .Ne, done);
+    }
+    try buf.mov_ri32(alloc, dst, width);
+    buf.bind_label(done);
+    return;
+}
+
 fn emit_gpr_inst(
     alloc: *mut AllocCap,
     buf: *mut x64_asm.X64Buf,
@@ -2080,8 +2108,20 @@ fn emit_gpr_inst(
         .Not => { try buf.not_r(alloc, d); }
         .Not32 => { try buf.not_r32(alloc, d); }
 
-        .Tzcnt => { try buf.tzcnt(alloc, sz == 8_usize, d, s0); }
-        .Lzcnt => { try buf.lzcnt(alloc, sz == 8_usize, d, s0); }
+        .Tzcnt => {
+            if mf.target_avx2 {
+                try buf.tzcnt(alloc, sz == 8_usize, d, s0);
+            } else {
+                try emit_base_zero_count(alloc, buf, false, sz == 8_usize, d, s0);
+            }
+        }
+        .Lzcnt => {
+            if mf.target_avx2 {
+                try buf.lzcnt(alloc, sz == 8_usize, d, s0);
+            } else {
+                try emit_base_zero_count(alloc, buf, true, sz == 8_usize, d, s0);
+            }
+        }
         .Popcnt => { try buf.popcnt(alloc, sz == 8_usize, d, s0); }
         .Bswap => { try buf.bswap(alloc, sz, d); }
         .Bextr => { try buf.bextr(alloc, sz == 8_usize, d, s0, s1); }
@@ -2201,10 +2241,14 @@ fn emit_sse2_load_mem(
         base = .R10;
         disp = 0_i32;
     } else if mem.kind == .Sib {
+        // A hidden LEA into R10 can overwrite a live temporary after scheduling.
         let idx = mach_ir.phys_to_reg(mem.idx_phys);
-        try buf.lea_sib(alloc, .R10, base, idx, mem.scale, mem.disp);
-        base = .R10;
-        disp = 0_i32;
+        match op {
+            .VMovSSLoad => { try buf.movss_load_sib(alloc, dst, base, idx, mem.scale, disp); }
+            .VMovSDLoad => { try buf.movsd_load_sib(alloc, dst, base, idx, mem.scale, disp); }
+            _ => { try buf.movups_load_sib(alloc, dst, base, idx, mem.scale, disp); }
+        }
+        return;
     }
     match op {
         .VMovSSLoad => {
@@ -2232,13 +2276,17 @@ fn emit_sse2_store_mem(
     mem: *mach_ir.MemAddr,
     src: x64_asm.Xmm,
 ) -> !OutOfMemory {
-    var base = mem_base_reg(mem);
-    var disp = mem.disp;
+    let base = mem_base_reg(mem);
+    let disp = mem.disp;
     if mem.kind == .Sib {
+        // A hidden LEA into R10 can overwrite a live temporary after scheduling.
         let idx = mach_ir.phys_to_reg(mem.idx_phys);
-        try buf.lea_sib(alloc, .R10, base, idx, mem.scale, mem.disp);
-        base = .R10;
-        disp = 0_i32;
+        match op {
+            .VMovSSStore => { try buf.movss_store_sib(alloc, base, idx, mem.scale, disp, src); }
+            .VMovSDStore => { try buf.movsd_store_sib(alloc, base, idx, mem.scale, disp, src); }
+            _ => { try buf.movups_store_sib(alloc, base, idx, mem.scale, disp, src); }
+        }
+        return;
     }
     match op {
         .VMovSSStore => {
@@ -2259,30 +2307,6 @@ fn emit_sse2_store_mem(
     return;
 }
 
-fn emit_sse2_bin3(
-    alloc: *mut AllocCap,
-    buf: *mut x64_asm.X64Buf,
-    is_f64: bool,
-    opcode: u8,
-    xd: x64_asm.Xmm,
-    xs0: x64_asm.Xmm,
-    xs1: x64_asm.Xmm,
-) -> !OutOfMemory {
-    if xd.id() == xs0.id() {
-        try buf.sse_bin(alloc, is_f64, opcode, xd, xs1);
-        return;
-    }
-    if xd.id() == xs1.id() {
-        try buf.sse_ps_bin(alloc, 0x28_u8, .Xmm15, xs1);
-        try buf.sse_ps_bin(alloc, 0x28_u8, xd, xs0);
-        try buf.sse_bin(alloc, is_f64, opcode, xd, .Xmm15);
-        return;
-    }
-    try buf.sse_ps_bin(alloc, 0x28_u8, xd, xs0);
-    try buf.sse_bin(alloc, is_f64, opcode, xd, xs1);
-    return;
-}
-
 fn emit_sse2_xor(
     alloc: *mut AllocCap,
     buf: *mut x64_asm.X64Buf,
@@ -2295,31 +2319,6 @@ fn emit_sse2_xor(
     var rhs = xs1;
     if xd.id() == xs1.id() && xd.id() != xs0.id() {
         rhs = xs0;
-    } else if xd.id() != xs0.id() {
-        try buf.sse_ps_bin(alloc, 0x28_u8, xd, xs0);
-    }
-    if use_66 {
-        try buf.sse_66_bin(alloc, opcode, xd, rhs);
-    } else {
-        try buf.sse_ps_bin(alloc, opcode, xd, rhs);
-    }
-    return;
-}
-
-fn emit_sse2_packed3(
-    alloc: *mut AllocCap,
-    buf: *mut x64_asm.X64Buf,
-    use_66: bool,
-    opcode: u8,
-    xd: x64_asm.Xmm,
-    xs0: x64_asm.Xmm,
-    xs1: x64_asm.Xmm,
-) -> !OutOfMemory {
-    var rhs = xs1;
-    if xd.id() == xs1.id() && xd.id() != xs0.id() {
-        try buf.sse_ps_bin(alloc, 0x28_u8, .Xmm15, xs1);
-        try buf.sse_ps_bin(alloc, 0x28_u8, xd, xs0);
-        rhs = .Xmm15;
     } else if xd.id() != xs0.id() {
         try buf.sse_ps_bin(alloc, 0x28_u8, xd, xs0);
     }
@@ -2354,36 +2353,36 @@ fn emit_sse2_vec_inst(
         .VMovApsStore => { try emit_sse2_store_mem(alloc, buf, .VMovApsStore, &inst.mem, xs0); }
         .VMovDquStore => { try emit_sse2_store_mem(alloc, buf, .VMovDquStore, &inst.mem, xs0); }
         .VMovVecReg => { try buf.sse_ps_bin(alloc, 0x28_u8, xd, xs0); }
-        .VAddSS => { try emit_sse2_bin3(alloc, buf, false, 0x58_u8, xd, xs0, xs1); }
-        .VSubSS => { try emit_sse2_bin3(alloc, buf, false, 0x5C_u8, xd, xs0, xs1); }
-        .VMulSS => { try emit_sse2_bin3(alloc, buf, false, 0x59_u8, xd, xs0, xs1); }
-        .VDivSS => { try emit_sse2_bin3(alloc, buf, false, 0x5E_u8, xd, xs0, xs1); }
-        .VMinSS => { try emit_sse2_bin3(alloc, buf, false, 0x5D_u8, xd, xs0, xs1); }
-        .VMaxSS => { try emit_sse2_bin3(alloc, buf, false, 0x5F_u8, xd, xs0, xs1); }
+        .VAddSS => { try buf.sse_bin(alloc, false, 0x58_u8, xd, xs1); }
+        .VSubSS => { try buf.sse_bin(alloc, false, 0x5C_u8, xd, xs1); }
+        .VMulSS => { try buf.sse_bin(alloc, false, 0x59_u8, xd, xs1); }
+        .VDivSS => { try buf.sse_bin(alloc, false, 0x5E_u8, xd, xs1); }
+        .VMinSS => { try buf.sse_bin(alloc, false, 0x5D_u8, xd, xs1); }
+        .VMaxSS => { try buf.sse_bin(alloc, false, 0x5F_u8, xd, xs1); }
         .VSqrtSS => { try buf.sqrt_f(alloc, false, xd, xs0); }
-        .VAddSD => { try emit_sse2_bin3(alloc, buf, true, 0x58_u8, xd, xs0, xs1); }
-        .VSubSD => { try emit_sse2_bin3(alloc, buf, true, 0x5C_u8, xd, xs0, xs1); }
-        .VMulSD => { try emit_sse2_bin3(alloc, buf, true, 0x59_u8, xd, xs0, xs1); }
-        .VDivSD => { try emit_sse2_bin3(alloc, buf, true, 0x5E_u8, xd, xs0, xs1); }
-        .VMinSD => { try emit_sse2_bin3(alloc, buf, true, 0x5D_u8, xd, xs0, xs1); }
-        .VMaxSD => { try emit_sse2_bin3(alloc, buf, true, 0x5F_u8, xd, xs0, xs1); }
+        .VAddSD => { try buf.sse_bin(alloc, true, 0x58_u8, xd, xs1); }
+        .VSubSD => { try buf.sse_bin(alloc, true, 0x5C_u8, xd, xs1); }
+        .VMulSD => { try buf.sse_bin(alloc, true, 0x59_u8, xd, xs1); }
+        .VDivSD => { try buf.sse_bin(alloc, true, 0x5E_u8, xd, xs1); }
+        .VMinSD => { try buf.sse_bin(alloc, true, 0x5D_u8, xd, xs1); }
+        .VMaxSD => { try buf.sse_bin(alloc, true, 0x5F_u8, xd, xs1); }
         .VSqrtSD => { try buf.sqrt_f(alloc, true, xd, xs0); }
-        .VAddPS => { try emit_sse2_packed3(alloc, buf, false, 0x58_u8, xd, xs0, xs1); }
-        .VSubPS => { try emit_sse2_packed3(alloc, buf, false, 0x5C_u8, xd, xs0, xs1); }
-        .VMulPS => { try emit_sse2_packed3(alloc, buf, false, 0x59_u8, xd, xs0, xs1); }
-        .VDivPS => { try emit_sse2_packed3(alloc, buf, false, 0x5E_u8, xd, xs0, xs1); }
-        .VMinPS => { try emit_sse2_packed3(alloc, buf, false, 0x5D_u8, xd, xs0, xs1); }
-        .VMaxPS => { try emit_sse2_packed3(alloc, buf, false, 0x5F_u8, xd, xs0, xs1); }
+        .VAddPS => { try buf.sse_ps_bin(alloc, 0x58_u8, xd, xs1); }
+        .VSubPS => { try buf.sse_ps_bin(alloc, 0x5C_u8, xd, xs1); }
+        .VMulPS => { try buf.sse_ps_bin(alloc, 0x59_u8, xd, xs1); }
+        .VDivPS => { try buf.sse_ps_bin(alloc, 0x5E_u8, xd, xs1); }
+        .VMinPS => { try buf.sse_ps_bin(alloc, 0x5D_u8, xd, xs1); }
+        .VMaxPS => { try buf.sse_ps_bin(alloc, 0x5F_u8, xd, xs1); }
         .VSqrtPS => { try buf.sse_ps_bin(alloc, 0x51_u8, xd, xs0); }
-        .VAddPD => { try emit_sse2_packed3(alloc, buf, true, 0x58_u8, xd, xs0, xs1); }
-        .VSubPD => { try emit_sse2_packed3(alloc, buf, true, 0x5C_u8, xd, xs0, xs1); }
-        .VMulPD => { try emit_sse2_packed3(alloc, buf, true, 0x59_u8, xd, xs0, xs1); }
-        .VDivPD => { try emit_sse2_packed3(alloc, buf, true, 0x5E_u8, xd, xs0, xs1); }
-        .VMinPD => { try emit_sse2_packed3(alloc, buf, true, 0x5D_u8, xd, xs0, xs1); }
-        .VMaxPD => { try emit_sse2_packed3(alloc, buf, true, 0x5F_u8, xd, xs0, xs1); }
+        .VAddPD => { try buf.sse_66_bin(alloc, 0x58_u8, xd, xs1); }
+        .VSubPD => { try buf.sse_66_bin(alloc, 0x5C_u8, xd, xs1); }
+        .VMulPD => { try buf.sse_66_bin(alloc, 0x59_u8, xd, xs1); }
+        .VDivPD => { try buf.sse_66_bin(alloc, 0x5E_u8, xd, xs1); }
+        .VMinPD => { try buf.sse_66_bin(alloc, 0x5D_u8, xd, xs1); }
+        .VMaxPD => { try buf.sse_66_bin(alloc, 0x5F_u8, xd, xs1); }
         .VSqrtPD => { try buf.sse_66_bin(alloc, 0x51_u8, xd, xs0); }
         .VShufPS => {
-            try emit_sse2_packed3(alloc, buf, false, 0xC6_u8, xd, xs0, xs1);
+            try buf.sse_ps_bin(alloc, 0xC6_u8, xd, xs1);
             try buf.emit_u8(alloc, imm8);
         }
         .VUcomiSS => { try buf.ucomi(alloc, false, xs0, xs1); }
@@ -2408,6 +2407,47 @@ fn emit_sse2_vec_inst(
         .VOrPS => { try emit_sse2_xor(alloc, buf, false, 0x56_u8, xd, xs0, xs1); }
         .VXorPS => { try emit_sse2_xor(alloc, buf, false, 0x57_u8, xd, xs0, xs1); }
         .VXorPD => { try emit_sse2_xor(alloc, buf, true, 0x57_u8, xd, xs0, xs1); }
+        .VBroadcastSS => {
+            var src = xs0;
+            if inst.mem.kind != .None {
+                try emit_sse2_load_mem(alloc, buf, .VMovSSLoad, xd, &inst.mem);
+                src = xd;
+            }
+            try buf.sse_66_bin(alloc, 0x70_u8, xd, src); // PSHUFD
+            try buf.emit_u8(alloc, 0_u8);
+        }
+        .VBroadcastSD => {
+            var src = xs0;
+            if inst.mem.kind != .None {
+                try emit_sse2_load_mem(alloc, buf, .VMovSDLoad, xd, &inst.mem);
+                src = xd;
+            }
+            try buf.sse_66_bin(alloc, 0x70_u8, xd, src);
+            try buf.emit_u8(alloc, 0x44_u8);
+        }
+        .VPBroadcastB => {
+            // Duplicate the low byte to a word, then a dword, then all lanes.
+            if xd.id() != xs0.id() { try buf.sse_ps_bin(alloc, 0x28_u8, xd, xs0); }
+            try buf.sse_66_bin(alloc, 0x60_u8, xd, xd); // PUNPCKLBW
+            try buf.sse_66_bin(alloc, 0x61_u8, xd, xd); // PUNPCKLWD
+            try buf.sse_66_bin(alloc, 0x70_u8, xd, xd);
+            try buf.emit_u8(alloc, 0_u8);
+        }
+        .VPBroadcastD => {
+            try buf.sse_66_bin(alloc, 0x70_u8, xd, xs0);
+            try buf.emit_u8(alloc, 0_u8);
+        }
+        .VPCmpEqB => { try buf.sse_66_bin(alloc, 0x74_u8, xd, xs1); }
+        .VPCmpEqD => { try buf.sse_66_bin(alloc, 0x76_u8, xd, xs1); }
+        .VPCmpGtD => { try buf.sse_66_bin(alloc, 0x66_u8, xd, xs1); }
+        .VPMovMskB => { try buf.pmovmskb(alloc, gd, xs0); }
+        .VPSllWImm => {
+            if xd.id() != xs0.id() { try buf.sse_ps_bin(alloc, 0x28_u8, xd, xs0); }
+            try buf.psllw_imm(alloc, xd, imm8);
+        }
+        .VPOr => { try emit_sse2_xor(alloc, buf, true, 0xEB_u8, xd, xs0, xs1); }
+        .VPAnd => { try emit_sse2_xor(alloc, buf, true, 0xDB_u8, xd, xs0, xs1); }
+        .VPXor => { try emit_sse2_xor(alloc, buf, true, 0xEF_u8, xd, xs0, xs1); }
         _ => { try emit_vec_inst(alloc, buf, inst); }
     }
     return;
