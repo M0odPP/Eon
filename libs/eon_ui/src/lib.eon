@@ -26,8 +26,8 @@ import eon_ui.platform_rt;
 // User interface library: builds the elements, handles input and draws with `eon_gpu`. The same
 // application code runs on Linux, Windows, macOS, iOS, Android, bare metal and without a display.
 
-/// Second-class `view struct` canvas passed to application view functions.
-/// Zero heap allocations, zero copies, identical API on hosted OSes and `nostd`!
+/// The canvas that the view functions of an application draw on. It only borrows the data of the
+/// frame and is the same on all platforms.
 pub view struct UiCanvas {
     pub meta: *mut element.UiTreeMeta;
     pub nodes: *mut [layout.LayoutNode];
@@ -289,8 +289,8 @@ fn init_host_heap_parts(alloc: *mut AllocCap, width: u32, height: u32, max_n: us
 /// Maximum number of forwarded platform system events retained per `UiHost.poll_events()` tick.
 pub const SYS_EVENT_CAP: usize = 64_usize;
 
-/// Hosted multi-backend UI runtime owning window, GPU/soft renderer, TrueType engine,
-/// GPUI `Scene`, reusable slice-backed `UiTree` (0 allocs/frame after warmup), and `AppContext`.
+/// Owns the window, the renderer, the text engine, the `Scene`, the `UiTree` and the `AppContext`
+/// of an application.
 pub linear struct UiHost {
     pub win: win_lib.PlatformWindow;
     pub renderer: gpu_lib.Renderer;
@@ -359,7 +359,7 @@ impl UiHost {
 
     /// Set HiDPI display scale factor (`1.0x`, `1.25x`, `1.5x`, `1.75x`, `2.0x`, ...).
     /// Layout remains in logical pixels while the physical pixel buffer, text rasterizer,
-    /// and paint coordinates scale cleanly to `floor(width * scale + 0.5) x floor(height * scale + 0.5)`.
+    /// and paint coordinates scale to `floor(width * scale + 0.5) x floor(height * scale + 0.5)`.
     pub fn set_scale_factor(self: *mut Self, scale: f32) {
         let clamped = math_vec.clamp_f32(scale, 0.5_f32, 4.0_f32);
         self.scale_factor = clamped;
@@ -403,7 +403,7 @@ impl UiHost {
             return;
         }
         let need = w.widen.[usize]() *% h.widen.[usize]() *% 4_usize;
-        // Reserve BEFORE clearing so OOM keeps the previous framebuffer intact
+        // Reserve first, so that the old framebuffer survives if there is not enough memory.
         try self.soft_fb.reserve_exact(alloc, need);
         self.soft_fb.clear();
         var i: usize = 0_usize;
@@ -583,12 +583,14 @@ impl UiHost {
         return false;
     }
 
-    /// Compute the exact `wait_events` timeout (ms) for `0.0%` idle CPU scheduling:
-    /// - `0` when queued events exist or a redraw is pending,
-    /// - `-1` (bounded by `extra_timer_ms`) when animating on a backend with an active
-    ///   compositor frame callback (`wl_surface.frame`), delivering exact monitor refresh rate,
-    /// - derived from `win.refresh_rate_mhz()` (or `8ms` fallback) when animating without frame callbacks,
-    /// - `-1` (indefinite blocking `epoll_pwait`) when fully idle with no pending timer!
+    /// Returns how many milliseconds `wait_events` may wait:
+    /// - `0` if there are events in the queue or something must be redrawn
+    /// - `-1` (no limit) during an animation if the compositor announces the next frame
+    ///   (`wl_surface.frame`)
+    /// - the length of a frame, from `win.refresh_rate_mhz()` or 8 ms, during an animation without
+    ///   such announcements
+    /// - `-1` if there is nothing to do
+    /// `extra_timer_ms` limits the result if it is not negative.
     pub fn compute_wait_timeout_ms(self: *Self, extra_timer_ms: i32) -> i32 @noalloc {
         if !self.win.queue.is_empty() || self.needs_redraw() {
             return 0_i32;
@@ -617,10 +619,9 @@ impl UiHost {
         return -1_i32;
     }
 
-    /// Event-driven wait for the next OS/FD event. Uses blocking `win.wait_events(-1)`
-    /// whenever `!anim.has_active() && !needs_redraw() && win.queue.is_empty()` and
-    /// `extra_timer_ms < 0` (or when synced to Wayland `wl_surface.frame`), guaranteeing
-    /// native monitor-Hz animations and `0.0%` idle CPU with zero busy-looping.
+    /// Waits for the next event of a window or a watched descriptor, as long as
+    /// `compute_wait_timeout_ms` allows. Blocks if there is nothing to do, so an idle application
+    /// uses no CPU time.
     pub fn wait_next_event(self: *mut Self, extra_timer_ms: i32) -> bool {
         if self.app.core.anim.has_active()
             && self.win.has_native_frame_pacing()
@@ -649,7 +650,7 @@ impl UiHost {
         return !self.win.queue.is_empty();
     }
 
-    /// Execute the 3-phase GPUI frame (`request_layout -> prepaint -> paint`) and present.
+    /// Runs the three passes (`request_layout`, `prepaint` and `paint`) and shows the frame.
     pub fn finish_and_render(self: *mut Self, alloc: *mut AllocCap) -> bool ! OutOfMemory {
         try self.ensure_fb_size(alloc);
         let vw = self.win.width.to_float.[f32]();
@@ -747,7 +748,7 @@ impl UiHost {
         return ok;
     }
 
-    /// Deterministic FNV-1a 64-bit hash over ALL 4 RGBA channels of the software framebuffer.
+    /// FNV-1a hash (64 bits) of the RGBA pixels in the software framebuffer.
     pub fn soft_frame_hash(self: *Self) -> u64 {
         return soft.frame_hash64(self.soft_fb.as_slice());
     }
@@ -811,7 +812,8 @@ impl UiHost {
     }
 }
 
-/// Execute `on_render` on `host`, then run the 3-phase GPUI frame (`request_layout -> prepaint -> paint`) and present.
+/// Calls `on_render`, runs the three passes (`request_layout`, `prepaint` and `paint`) and shows
+/// the frame.
 pub fn render_host_frame[S](
     host: *mut UiHost,
     alloc: *mut AllocCap,
@@ -836,8 +838,8 @@ pub fn render_host_frame[S](
     return try host.finish_and_render(alloc);
 }
 
-/// Run a single event-driven host tick: polls events, dispatches actions, ticks active springs,
-/// renders when dirty/animating, or blocks cleanly in `wait_next_event(-1)` when idle (`0.0%` CPU).
+/// One step of the event loop: reads the events, dispatches the actions, advances the animations
+/// and draws if something changed. If there is nothing to do, it waits for the next event.
 pub fn run_frame[S](
     host: *mut UiHost,
     alloc: *mut AllocCap,
@@ -996,9 +998,8 @@ pub fn apply_runtime_args(args: *ArgsCap, cfg: *mut AppConfig) {
     }
 }
 
-/// Universal cross-platform app runner (`x86_64`/`aarch64`/`riscv64` x `linux`/`windows`/
-/// `macos`/`android`/`ios`/`nostd`).
-/// Applications call `eon_ui.lib.run_app(...)` with ZERO `@hal`, ZERO `raw`, and ZERO `@target_*`!
+/// Runs an application on any platform. The application needs no unsafe code and no platform
+/// checks.
 pub fn run_app[S](
     env: *mut Env,
     cfg_in: *AppConfig,
@@ -1221,7 +1222,7 @@ pub fn run_app[S](
                 _ = host.finish_and_render(alloc) catch { return 3_i32; };
                 frame = frame +% 1_u64;
             } else {
-                // Idle scheduler: blocks cleanly in epoll_pwait(-1) at 0.0% idle CPU
+                // Nothing to do: wait for the next event.
                 _ = host.wait_next_event(-1_i32);
             }
         }
