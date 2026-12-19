@@ -425,7 +425,9 @@ fn is_builtin_rt_helper(name: *[u8]) -> bool {
         || str.bytes_eq(name, "eon_rt_dso_slots".as_bytes())
         || str.bytes_eq(name, "eon_rt_dso_alloc_cap".as_bytes())
         || str.bytes_eq(name, "eon_rt_live_code_hash".as_bytes())
-        || str.bytes_eq(name, "eon_rt_expected_code_hash".as_bytes());
+        || str.bytes_eq(name, "eon_rt_expected_code_hash".as_bytes())
+        || str.bytes_eq(name, "eon_rt_win64_init_env".as_bytes())
+        || str.bytes_eq(name, "eon_rt_win64_set_tcb".as_bytes());
 }
 
 fn sanitize_sym_into(alloc: *mut AllocCap, bytes: *[u8], out: *mut str.StrBuf) -> !OutOfMemory {
@@ -1207,6 +1209,8 @@ linear struct FnFramePlan {
     live_active: bool;
     frame_size: i32;
     save_simd: bool;
+    win64_save_xmm: bool;
+    xmm_save_off: i32;
 }
 
 impl FnFramePlan {
@@ -1253,6 +1257,8 @@ impl FnFramePlan {
             live_active: _,
             frame_size: _,
             save_simd: _,
+            win64_save_xmm: _,
+            xmm_save_off: _,
         } = self;
         slot_offs.destroy(alloc);
         val_locs.destroy(alloc);
@@ -1839,6 +1845,8 @@ fn build_frame_plan(
             live_active: false,
             frame_size: 0_i32,
             save_simd: false,
+            win64_save_xmm: false,
+            xmm_save_off: 0_i32,
         };
     };
 
@@ -2079,6 +2087,16 @@ fn build_frame_plan(
     cursor = types.align_up_usize(cursor +% 128_usize, 16_usize);
     let temp_copy_off = 0_i32 -% cursor.trunc.[i32]();
 
+    // Win64 ABI requires C callbacks (`@export_c` / `@init` / `@fini`, e.g. WndProc, thread entry)
+    // to preserve non-volatile XMM6..XMM15 (10 x 16 = 160 bytes) across Eon calls.
+    let win64_save_xmm = is_win64 && !f.sig.effects.is_naked && !f.sig.effects.is_interrupt
+        && (f.sig.effects.is_export_c || f.sig.effects.is_init || f.sig.effects.is_fini);
+    var xmm_save_off: i32 = 0_i32;
+    if win64_save_xmm {
+        cursor = types.align_up_usize(cursor +% 160_usize, 16_usize);
+        xmm_save_off = 0_i32 -% cursor.trunc.[i32]();
+    }
+
     // Ensure total frame (saved_bytes + local_alloc) is 16-byte aligned after `push rbp`.
     let total_aligned = types.align_up_usize(cursor, 16_usize);
     let local_bytes = if total_aligned >= saved_bytes {
@@ -2101,6 +2119,8 @@ fn build_frame_plan(
         live_active: live_active,
         frame_size: local_bytes.trunc.[i32](),
         save_simd: f.sig.effects.save_simd,
+        win64_save_xmm: win64_save_xmm,
+        xmm_save_off: xmm_save_off,
     };
 }
 
@@ -3511,7 +3531,19 @@ fn cg_emit_prologue(alloc: *mut AllocCap, cg: *mut FnCodegen) -> !OutOfMemory {
         si = si +% 1_usize;
     }
     if cg.frame.frame_size > 0_i32 {
-        try cg.buf.sub_ri32(alloc, .Rsp, cg.frame.frame_size);
+        if cg.is_win64 && cg.frame.frame_size >= 4096_i32 {
+            try x64_asm.emit_win64_stack_probe_sub(alloc, &mut cg.buf, cg.frame.frame_size.bitcast.[u32]());
+        } else {
+            try cg.buf.sub_ri32(alloc, .Rsp, cg.frame.frame_size);
+        }
+    }
+    if cg.frame.win64_save_xmm {
+        var xk: u8 = 0_u8;
+        while xk < 10_u8 {
+            let xoff = cg.frame.xmm_save_off +% (xk.widen.[u32]() *% 16_u32).bitcast.[i32]();
+            try cg.buf.movdqu_store_n(alloc, .Rbp, xoff, 6_u8 +% xk);
+            xk = xk +% 1_u8;
+        }
     }
     return;
 }
@@ -3519,6 +3551,14 @@ fn cg_emit_prologue(alloc: *mut AllocCap, cg: *mut FnCodegen) -> !OutOfMemory {
 fn cg_emit_epilogue_preserving_flags(alloc: *mut AllocCap, cg: *mut FnCodegen) -> !OutOfMemory {
     if cg.is_naked {
         return;
+    }
+    if cg.frame.win64_save_xmm {
+        var xk: u8 = 0_u8;
+        while xk < 10_u8 {
+            let xoff = cg.frame.xmm_save_off +% (xk.widen.[u32]() *% 16_u32).bitcast.[i32]();
+            try cg.buf.movdqu_load_n(alloc, 6_u8 +% xk, .Rbp, xoff);
+            xk = xk +% 1_u8;
+        }
     }
     let saved = cg.frame.saved_regs.as_slice();
     let saved_bytes = (saved.len *% 8_usize).trunc.[i32]();
@@ -5456,7 +5496,11 @@ fn cg_emit_call(
         if aligned_stk.widen.[u64]() > cg.max_call_stack_bytes {
             cg.max_call_stack_bytes = aligned_stk.widen.[u64]();
         }
-        try cg.buf.sub_ri32(alloc, .Rsp, aligned_stk.trunc.[i32]());
+        if cg.is_win64 && aligned_stk >= 4096_usize {
+            try x64_asm.emit_win64_stack_probe_sub(alloc, &mut cg.buf, aligned_stk.trunc.[u32]());
+        } else {
+            try cg.buf.sub_ri32(alloc, .Rsp, aligned_stk.trunc.[i32]());
+        }
     }
 
     // 1. Populate stack arguments first (safe to clobber Rax/Rcx/etc.)
@@ -11170,14 +11214,16 @@ fn emit_linux_start_into(
     return out_buf.finish();
 }
 
-/// Emit Win64 PE32+ entry point (`mainCRTStartup`) setting up `Env`/`AllocCap`, calling Eon `main`, and calling `ExitProcess`.
+/// Emit Win64 PE32+ entry point (`mainCRTStartup`) setting up TLS, `Env`/`AllocCap`/`args`, calling Eon `main`, and calling `ExitProcess`.
 fn emit_win64_start_into(
     alloc: *mut AllocCap,
     main_fid: u32,
     eir_prog: *eir.EirProgram,
     env: *types.TypeEnv,
     interner: *mut span.SymInterner,
+    has_enc_strs: bool,
     out_buf: *mut x64_asm.X64Buf,
+    needed_helpers: *mut col.DynBuf[u32],
 ) -> bool ! OutOfMemory {
     out_buf.clear();
     let mf = eir_prog.get_fn(main_fid) orelse { return false; };
@@ -11191,6 +11237,17 @@ fn emit_win64_start_into(
         try out_buf.store_mem(alloc, .Rsp, off, .Rax, 8_usize);
         off = off +% 8_i32;
     }
+    // Initialize Win64 TLS slab state, cached QPC frequency, and UTF-8 command-line argc/argv into Env.
+    try out_buf.lea_mem(alloc, .Rdi, .Rsp, 32_i32);
+    let s_winit = try interner.intern_str(alloc, "eon_rt_win64_init_env");
+    try out_buf.call_sym(alloc, s_winit);
+    try needed_helpers.push(alloc, s_winit);
+
+    if has_enc_strs {
+        let s_str_init = try interner.intern_str(alloc, "__eon_str_init");
+        try out_buf.call_sym(alloc, s_str_init);
+    }
+
     let sig_ps = env.params_range(mf.sig.params);
     if mf.params.len == 1_u32 && sig_ps.len >= 1_usize {
         try out_buf.lea_mem(alloc, .Rdi, .Rsp, 32_i32);
@@ -11867,7 +11924,7 @@ fn emit_rt_helpers_and_bss(
         hi = hi +% 1_usize;
         let hname = interner.get(hsym);
         let ok = if target_os == .Windows {
-            try x64_asm.emit_win64_rt_helper_by_name(alloc, hname, interner, &mut hbuf)
+            try x64_asm.emit_win64_rt_helper_by_name_ex(alloc, hname, interner, is_shared, &mut hbuf)
         } else if target_os == .MacOS || target_os == .IOS {
             try x64_asm.emit_darwin_x64_rt_helper_by_name(alloc, hname, interner, &mut hbuf)
         } else {
@@ -14526,7 +14583,9 @@ fn compile_and_link_impl(
         if is_windows && !opts.target_spec.is_shared && opts.mode.kind != .LinuxShared {
             var sbuf = try x64_asm.X64Buf.init(alloc);
             errdefer sbuf.destroy(alloc);
-            let s_ok = try emit_win64_start_into(alloc, entry_fid, eir_prog, env, interner, &mut sbuf);
+            var start_helpers = try col.DynBuf.[u32].init(alloc, 4_usize);
+            errdefer start_helpers.destroy(alloc);
+            let s_ok = try emit_win64_start_into(alloc, entry_fid, eir_prog, env, interner, has_enc_strs, &mut sbuf, &mut start_helpers);
             if s_ok {
                 try pad_dyn_u8(alloc, &mut input.text, 16_usize);
                 let soff = input.text.len().widen.[u64]();
@@ -14553,7 +14612,18 @@ fn compile_and_link_impl(
                     sri = sri +% 1_usize;
                 }
                 try input.text.push_slice(alloc, sbuf.code.as_slice());
+                let shs = start_helpers.as_slice();
+                var shi: usize = 0_usize;
+                while shi < shs.len {
+                    let hk = shs[shi].widen.[u64]();
+                    if !helper_seen.contains(hk) {
+                        try helper_seen.insert(alloc, hk, 1_u32);
+                        try helper_queue.push(alloc, shs[shi]);
+                    }
+                    shi = shi +% 1_usize;
+                }
             }
+            start_helpers.destroy(alloc);
             sbuf.destroy(alloc);
         } else if is_darwin && !opts.target_spec.is_shared && opts.mode.kind != .LinuxShared {
             var sbuf = try x64_asm.X64Buf.init(alloc);
