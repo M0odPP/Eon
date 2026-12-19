@@ -42,6 +42,46 @@ extern "C" struct Timespec {
     tv_nsec: i64;
 }
 
+extern "C" fn eon_rt_now_ns() -> u64;
+extern "C" fn GetSystemTimeAsFileTime(ft: *mut u64);
+extern "C" fn CreateWaitableTimerExW(sec: u64, name: u64, flags: u32, access: u32) -> u64;
+extern "C" fn SetWaitableTimer(h: u64, due: *i64, period: i32, comp: u64, arg: u64, resume: i32) -> i32;
+extern "C" fn WaitForSingleObject(h: u64, ms: u32) -> u32;
+extern "C" fn CloseHandle(h: u64) -> i32;
+extern "C" fn Sleep(ms: u32);
+
+const WIN_EPOCH_DIFF_SECS: i64 = 11644473600_i64;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2_u32;
+const TIMER_ALL_ACCESS: u32 = 0x001F0003_u32;
+
+fn win_sleep_ns(ns: u64) @noalloc {
+    if ns == 0_u64 {
+        return;
+    }
+    var ticks100 = (ns +% 99_u64) / 100_u64;
+    if ticks100 == 0_u64 {
+        ticks100 = 1_u64;
+    }
+    let due: i64 = 0_i64 -% ticks100.bitcast.[i64]();
+    raw {
+        var h = CreateWaitableTimerExW(0_u64, 0_u64, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if h == 0_u64 {
+            h = CreateWaitableTimerExW(0_u64, 0_u64, 0_u32, TIMER_ALL_ACCESS);
+        }
+        if h != 0_u64 {
+            if SetWaitableTimer(h, &due, 0_i32, 0_u64, 0_u64, 0_i32) != 0_i32 {
+                _ = WaitForSingleObject(h, 0xFFFFFFFF_u32);
+                _ = CloseHandle(h);
+                return;
+            }
+            _ = CloseHandle(h);
+        }
+        let ms_u64 = (ns +% 999999_u64) / 1000000_u64;
+        let ms: u32 = if ms_u64 > 0xFFFFFFFF_u64 { 0xFFFFFFFF_u32 } else { ms_u64.trunc.[u32]() };
+        Sleep(ms);
+    }
+}
+
 @naked
 fn syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 @noalloc {
     comptime if @target_arch() == .AArch64 {
@@ -224,13 +264,19 @@ impl Instant {
     /// Returns the current `CLOCK_MONOTONIC` timestamp from the `clock_gettime` syscall, without a
     /// `ClockCap`. Returns an `Instant` of `0` if the call fails.
     pub fn now_monotonic() -> Instant {
-        var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
-        let rc = syscall2(sys_nr_clock_gettime(), CLOCK_MONOTONIC, timespec_mut_addr(&mut ts));
-        if rc != 0_i64 || ts.tv_sec < 0_i64 || ts.tv_nsec < 0_i64 {
-            return Instant.{ nanos: 0_u64 };
+        comptime if @target_os() == .Windows {
+            var ns: u64 = 0_u64;
+            raw { ns = eon_rt_now_ns(); }
+            return Instant.{ nanos: ns };
+        } else {
+            var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
+            let rc = syscall2(sys_nr_clock_gettime(), CLOCK_MONOTONIC, timespec_mut_addr(&mut ts));
+            if rc != 0_i64 || ts.tv_sec < 0_i64 || ts.tv_nsec < 0_i64 {
+                return Instant.{ nanos: 0_u64 };
+            }
+            let ns = ts.tv_sec.bitcast.[u64]() *% 1000000000_u64 +% ts.tv_nsec.bitcast.[u64]();
+            return Instant.{ nanos: ns };
         }
-        let ns = ts.tv_sec.bitcast.[u64]() *% 1000000000_u64 +% ts.tv_nsec.bitcast.[u64]();
-        return Instant.{ nanos: ns };
     }
 
     @inline
@@ -259,13 +305,21 @@ pub struct WallTime {
 
 impl WallTime {
     pub fn now_utc() -> WallTime {
-        var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
-        let rc = syscall2(sys_nr_clock_gettime(), CLOCK_REALTIME, timespec_mut_addr(&mut ts));
-        if rc != 0_i64 {
-            return WallTime.{ secs: 0_i64, nanos: 0_u32 };
+        comptime if @target_os() == .Windows {
+            var ft: u64 = 0_u64;
+            raw { GetSystemTimeAsFileTime(&mut ft); }
+            let secs = (ft / 10000000_u64).bitcast.[i64]() -% WIN_EPOCH_DIFF_SECS;
+            let nanos = ((ft % 10000000_u64) *% 100_u64).trunc.[u32]();
+            return WallTime.{ secs: secs, nanos: nanos };
+        } else {
+            var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
+            let rc = syscall2(sys_nr_clock_gettime(), CLOCK_REALTIME, timespec_mut_addr(&mut ts));
+            if rc != 0_i64 {
+                return WallTime.{ secs: 0_i64, nanos: 0_u32 };
+            }
+            let n = if ts.tv_nsec >= 0_i64 { ts.tv_nsec.bitcast.[u64]().trunc.[u32]() } else { 0_u32 };
+            return WallTime.{ secs: ts.tv_sec, nanos: n };
         }
-        let n = if ts.tv_nsec >= 0_i64 { ts.tv_nsec.bitcast.[u64]().trunc.[u32]() } else { 0_u32 };
-        return WallTime.{ secs: ts.tv_sec, nanos: n };
     }
 
     @inline
@@ -286,20 +340,25 @@ pub fn sleep(d: Duration) {
     if d.nanos == 0_u64 {
         return;
     }
-    var req = Timespec.{
-        tv_sec: (d.nanos / 1000000000_u64).bitcast.[i64](),
-        tv_nsec: (d.nanos % 1000000000_u64).bitcast.[i64](),
-    };
-    var rem = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
-    var retries: u32 = 0_u32;
-    while retries < 64_u32 {
-        let rc = syscall2(sys_nr_nanosleep(), timespec_addr(&req), timespec_mut_addr(&mut rem));
-        if rc == 0_i64 || rc != EINTR {
-            return;
+    comptime if @target_os() == .Windows {
+        win_sleep_ns(d.nanos);
+        return;
+    } else {
+        var req = Timespec.{
+            tv_sec: (d.nanos / 1000000000_u64).bitcast.[i64](),
+            tv_nsec: (d.nanos % 1000000000_u64).bitcast.[i64](),
+        };
+        var rem = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
+        var retries: u32 = 0_u32;
+        while retries < 64_u32 {
+            let rc = syscall2(sys_nr_nanosleep(), timespec_addr(&req), timespec_mut_addr(&mut rem));
+            if rc == 0_i64 || rc != EINTR {
+                return;
+            }
+            req.tv_sec = rem.tv_sec;
+            req.tv_nsec = rem.tv_nsec;
+            retries = retries +% 1_u32;
         }
-        req.tv_sec = rem.tv_sec;
-        req.tv_nsec = rem.tv_nsec;
-        retries = retries +% 1_u32;
     }
 }
 
@@ -319,23 +378,33 @@ pub fn sleep_until_ns(abs_ns: u64) @noalloc {
     if abs_ns == 0_u64 {
         return;
     }
-    let req = Timespec.{
-        tv_sec: (abs_ns / 1000000000_u64).bitcast.[i64](),
-        tv_nsec: (abs_ns % 1000000000_u64).bitcast.[i64](),
-    };
-    var retries: u32 = 0_u32;
-    while retries < 64_u32 {
-        let rc = syscall4(
-            sys_nr_clock_nanosleep(),
-            CLOCK_MONOTONIC,
-            TIMER_ABSTIME,
-            timespec_addr(&req),
-            0_u64,
-        );
-        if rc == 0_i64 || rc != EINTR {
+    comptime if @target_os() == .Windows {
+        var now: u64 = 0_u64;
+        raw { now = eon_rt_now_ns(); }
+        if abs_ns <= now {
             return;
         }
-        retries = retries +% 1_u32;
+        win_sleep_ns(abs_ns - now);
+        return;
+    } else {
+        let req = Timespec.{
+            tv_sec: (abs_ns / 1000000000_u64).bitcast.[i64](),
+            tv_nsec: (abs_ns % 1000000000_u64).bitcast.[i64](),
+        };
+        var retries: u32 = 0_u32;
+        while retries < 64_u32 {
+            let rc = syscall4(
+                sys_nr_clock_nanosleep(),
+                CLOCK_MONOTONIC,
+                TIMER_ABSTIME,
+                timespec_addr(&req),
+                0_u64,
+            );
+            if rc == 0_i64 || rc != EINTR {
+                return;
+            }
+            retries = retries +% 1_u32;
+        }
     }
 }
 
@@ -354,12 +423,18 @@ pub struct CivilDateTime {
 /// Returns the current wall-clock time as Unix epoch seconds from `clock_gettime(CLOCK_REALTIME)`,
 /// or `0` if the call fails. Does not allocate.
 pub fn unix_secs_now() -> i64 @noalloc {
-    var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
-    let rc = syscall2(sys_nr_clock_gettime(), CLOCK_REALTIME, timespec_mut_addr(&mut ts));
-    if rc != 0_i64 {
-        return 0_i64;
+    comptime if @target_os() == .Windows {
+        var ft: u64 = 0_u64;
+        raw { GetSystemTimeAsFileTime(&mut ft); }
+        return (ft / 10000000_u64).bitcast.[i64]() -% WIN_EPOCH_DIFF_SECS;
+    } else {
+        var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
+        let rc = syscall2(sys_nr_clock_gettime(), CLOCK_REALTIME, timespec_mut_addr(&mut ts));
+        if rc != 0_i64 {
+            return 0_i64;
+        }
+        return ts.tv_sec;
     }
-    return ts.tv_sec;
 }
 
 /// Converts Unix epoch seconds, which may be negative, to a proleptic Gregorian UTC

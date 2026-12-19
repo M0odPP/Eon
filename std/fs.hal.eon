@@ -163,6 +163,280 @@ pub const DT_LNK: u8 = 10_u8;
 pub const DT_SOCK: u8 = 12_u8;
 pub const DT_WHT: u8 = 14_u8;
 
+// Win32 Kernel32 filesystem bindings (used only under `comptime if @target_os() == .Windows`).
+const WIN_INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF_u64;
+const WIN_GENERIC_READ: u32 = 0x80000000_u32;
+const WIN_GENERIC_WRITE: u32 = 0x40000000_u32;
+const WIN_FILE_APPEND_DATA: u32 = 0x00000004_u32;
+const WIN_FILE_SHARE_ALL: u32 = 7_u32; // READ | WRITE | DELETE
+const WIN_CREATE_NEW: u32 = 1_u32;
+const WIN_CREATE_ALWAYS: u32 = 2_u32;
+const WIN_OPEN_EXISTING: u32 = 3_u32;
+const WIN_OPEN_ALWAYS: u32 = 4_u32;
+const WIN_TRUNCATE_EXISTING: u32 = 5_u32;
+const WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010_u32;
+const WIN_FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080_u32;
+const WIN_FILE_ATTRIBUTE_REPARSE: u32 = 0x00000400_u32;
+const WIN_INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF_u32;
+const WIN_EPOCH_DIFF_SECS: i64 = 11644473600_i64;
+
+extern "C" fn CreateFileW(
+    path: u64,
+    access: u32,
+    share: u32,
+    sec: u64,
+    disp: u32,
+    flags: u32,
+    tmpl: u64,
+) -> u64;
+extern "C" fn ReadFile(h: u64, buf: u64, len: u32, got: *mut u32, ov: u64) -> i32;
+extern "C" fn WriteFile(h: u64, buf: u64, len: u32, wrote: *mut u32, ov: u64) -> i32;
+extern "C" fn CloseHandle(h: u64) -> i32;
+extern "C" fn FlushFileBuffers(h: u64) -> i32;
+extern "C" fn SetFilePointerEx(h: u64, dist: i64, new_pos: *mut i64, method: u32) -> i32;
+extern "C" fn SetEndOfFile(h: u64) -> i32;
+extern "C" fn GetFileInformationByHandle(h: u64, info: u64) -> i32;
+extern "C" fn GetFileAttributesW(path: u64) -> u32;
+extern "C" fn GetFileAttributesExW(path: u64, level: i32, info: u64) -> i32;
+extern "C" fn CreateDirectoryW(path: u64, sec: u64) -> i32;
+extern "C" fn RemoveDirectoryW(path: u64) -> i32;
+extern "C" fn DeleteFileW(path: u64) -> i32;
+extern "C" fn MoveFileExW(old_p: u64, new_p: u64, flags: u32) -> i32;
+extern "C" fn FindFirstFileW(pat: u64, data: u64) -> u64;
+extern "C" fn FindNextFileW(h: u64, data: u64) -> i32;
+extern "C" fn FindClose(h: u64) -> i32;
+extern "C" fn GetLastError() -> u32;
+extern "C" fn MultiByteToWideChar(cp: u32, flags: u32, mb: u64, mb_len: i32, wc: u64, wc_len: i32) -> i32;
+extern "C" fn WideCharToMultiByte(
+    cp: u32,
+    flags: u32,
+    wc: u64,
+    wc_len: i32,
+    mb: u64,
+    mb_len: i32,
+    def_ch: u64,
+    used_def: u64,
+) -> i32;
+
+@naked
+fn u16_slice_ptr(_s: *[u16]) -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u16_slice_mut_ptr(_s: *mut [u16]) -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+fn win_last_err() -> u32 {
+    var e: u32 = 0_u32;
+    raw { e = GetLastError(); }
+    return e;
+}
+
+fn win_err_to_io(err: u32) -> !IoError {
+    if err == 2_u32 || err == 3_u32 { return .NotFound; }
+    if err == 5_u32 || err == 32_u32 { return .PermissionDenied; }
+    if err == 80_u32 || err == 183_u32 { return .AlreadyExists; }
+    if err == 87_u32 || err == 123_u32 || err == 206_u32 { return .InvalidInput; }
+    if err == 109_u32 || err == 232_u32 { return .BrokenPipe; }
+    return .Other;
+}
+
+fn win_utf8_to_wide_z(src: *[u8], dst: *mut [u16]) -> usize {
+    if src.len == 0_usize || dst.len < 2_usize || src.len > 32760_usize {
+        return 0_usize;
+    }
+    var i: usize = 0_usize;
+    while i < src.len {
+        if src[i] == 0_u8 {
+            return 0_usize;
+        }
+        i = i +% 1_usize;
+    }
+    var n: i32 = 0_i32;
+    let lim = (dst.len - 1_usize).trunc.[i32]();
+    raw {
+        n = MultiByteToWideChar(65001_u32, 0_u32, slice_ptr(src), src.len.trunc.[i32](), u16_slice_mut_ptr(dst), lim);
+    }
+    if n <= 0_i32 {
+        return 0_usize;
+    }
+    let wlen = n.bitcast.[u32]().widen.[usize]();
+    if wlen >= dst.len {
+        return 0_usize;
+    }
+    var wi: usize = 0_usize;
+    while wi < wlen {
+        if dst[wi] == 0x2F_u16 { // '/' -> '\'
+            dst[wi] = 0x5C_u16;
+        }
+        wi = wi +% 1_usize;
+    }
+    dst[wlen] = 0_u16;
+    return wlen;
+}
+
+fn win_filetime_to_unix(ft: u64) -> i64 @noalloc {
+    if ft == 0_u64 { return 0_i64; }
+    return (ft / 10000000_u64).bitcast.[i64]() -% WIN_EPOCH_DIFF_SECS;
+}
+
+fn parse_win_attr_data_stat(buf: *[u8]) -> FileStat @noalloc {
+    let attrs = read_le_u32(buf, 0_usize);
+    let mtime_ft = read_le_u64(buf, 20_usize);
+    let sz_hi = read_le_u32(buf, 28_usize).widen.[u64]();
+    let sz_lo = read_le_u32(buf, 32_usize).widen.[u64]();
+    let is_d = (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0_u32;
+    return FileStat.{
+        size: (sz_hi <<% 32_u64) | sz_lo,
+        mode: if is_d { S_IFDIR | 0x1ED_u32 } else { S_IFREG | 0x1A4_u32 },
+        is_file: !is_d,
+        is_dir: is_d,
+        mtime_sec: win_filetime_to_unix(mtime_ft),
+    };
+}
+
+fn parse_win_attr_data_ex(buf: *[u8]) -> StatEx @noalloc {
+    let attrs = read_le_u32(buf, 0_usize);
+    let ctime_ft = read_le_u64(buf, 4_usize);
+    let atime_ft = read_le_u64(buf, 12_usize);
+    let mtime_ft = read_le_u64(buf, 20_usize);
+    let sz_hi = read_le_u32(buf, 28_usize).widen.[u64]();
+    let sz_lo = read_le_u32(buf, 32_usize).widen.[u64]();
+    let is_d = (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0_u32;
+    let is_sym = (attrs & WIN_FILE_ATTRIBUTE_REPARSE) != 0_u32;
+    let mtime_ns = ((mtime_ft % 10000000_u64) *% 100_u64).bitcast.[i64]();
+    return StatEx.{
+        size: (sz_hi <<% 32_u64) | sz_lo,
+        blocks: 0_u64,
+        dev: 0_u64,
+        ino: 0_u64,
+        nlink: 1_u64,
+        mode: if is_d { S_IFDIR | 0x1ED_u32 } else { S_IFREG | 0x1A4_u32 },
+        uid: 0_u32,
+        gid: 0_u32,
+        mtime_sec: win_filetime_to_unix(mtime_ft),
+        mtime_nsec: mtime_ns,
+        ctime_sec: win_filetime_to_unix(ctime_ft),
+        atime_sec: win_filetime_to_unix(atime_ft),
+        is_file: !is_d,
+        is_dir: is_d,
+        is_symlink: is_sym,
+        is_fifo: false,
+        is_socket: false,
+        is_dev: false,
+    };
+}
+
+fn parse_win_handle_info_stat(buf: *[u8]) -> FileStat @noalloc {
+    let attrs = read_le_u32(buf, 0_usize);
+    let mtime_ft = read_le_u64(buf, 20_usize);
+    let sz_hi = read_le_u32(buf, 32_usize).widen.[u64]();
+    let sz_lo = read_le_u32(buf, 36_usize).widen.[u64]();
+    let is_d = (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0_u32;
+    return FileStat.{
+        size: (sz_hi <<% 32_u64) | sz_lo,
+        mode: if is_d { S_IFDIR | 0x1ED_u32 } else { S_IFREG | 0x1A4_u32 },
+        is_file: !is_d,
+        is_dir: is_d,
+        mtime_sec: win_filetime_to_unix(mtime_ft),
+    };
+}
+
+fn parse_win_handle_info_ex(buf: *[u8]) -> StatEx @noalloc {
+    let attrs = read_le_u32(buf, 0_usize);
+    let ctime_ft = read_le_u64(buf, 4_usize);
+    let atime_ft = read_le_u64(buf, 12_usize);
+    let mtime_ft = read_le_u64(buf, 20_usize);
+    let vol_ser = read_le_u32(buf, 28_usize).widen.[u64]();
+    let sz_hi = read_le_u32(buf, 32_usize).widen.[u64]();
+    let sz_lo = read_le_u32(buf, 36_usize).widen.[u64]();
+    let nlinks = read_le_u32(buf, 40_usize).widen.[u64]();
+    let idx_hi = read_le_u32(buf, 44_usize).widen.[u64]();
+    let idx_lo = read_le_u32(buf, 48_usize).widen.[u64]();
+    let is_d = (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0_u32;
+    let is_sym = (attrs & WIN_FILE_ATTRIBUTE_REPARSE) != 0_u32;
+    let mtime_ns = ((mtime_ft % 10000000_u64) *% 100_u64).bitcast.[i64]();
+    return StatEx.{
+        size: (sz_hi <<% 32_u64) | sz_lo,
+        blocks: 0_u64,
+        dev: vol_ser,
+        ino: (idx_hi <<% 32_u64) | idx_lo,
+        nlink: nlinks,
+        mode: if is_d { S_IFDIR | 0x1ED_u32 } else { S_IFREG | 0x1A4_u32 },
+        uid: 0_u32,
+        gid: 0_u32,
+        mtime_sec: win_filetime_to_unix(mtime_ft),
+        mtime_nsec: mtime_ns,
+        ctime_sec: win_filetime_to_unix(ctime_ft),
+        atime_sec: win_filetime_to_unix(atime_ft),
+        is_file: !is_d,
+        is_dir: is_d,
+        is_symlink: is_sym,
+        is_fifo: false,
+        is_socket: false,
+        is_dev: false,
+    };
+}
+
+fn win_decode_find_data(data: *[u8], out_entry: *mut RawDirEntry) {
+    let attrs = read_le_u32(data, 0_usize);
+    // WIN32_FIND_DATAW.cFileName starts at byte offset 44 (260 UTF-16LE code units).
+    var wlen: usize = 0_usize;
+    while wlen < 260_usize {
+        let ch = read_le_u16(data, 44_usize +% wlen *% 2_usize);
+        if ch == 0_u16 { break; }
+        wlen = wlen +% 1_usize;
+    }
+    var n8: i32 = 0_i32;
+    if wlen > 0_usize {
+        var name_tmp: [256]u8 = [0_u8; 256];
+        raw {
+            n8 = WideCharToMultiByte(
+                65001_u32,
+                0_u32,
+                slice_ptr(data) +% 44_u64,
+                wlen.trunc.[i32](),
+                slice_mut_ptr(&mut name_tmp),
+                255_i32,
+                0_u64,
+                0_u64,
+            );
+        }
+        let copy_n: usize = if n8 > 0_i32 {
+            let nu = n8.bitcast.[u32]().widen.[usize]();
+            if nu <= 255_usize { nu } else { 255_usize }
+        } else {
+            0_usize
+        };
+        var ci: usize = 0_usize;
+        while ci < copy_n {
+            out_entry.name_buf[ci] = name_tmp[ci];
+            ci = ci +% 1_usize;
+        }
+        out_entry.name_buf[copy_n] = 0_u8;
+        out_entry.name_len = copy_n.trunc.[u16]();
+        out_entry.truncated = n8 <= 0_i32;
+    } else {
+        out_entry.name_buf[0_usize] = 0_u8;
+        out_entry.name_len = 0_u16;
+        out_entry.truncated = false;
+    }
+    out_entry.ino = 0_u64;
+    out_entry.d_type = if (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0_u32 { DT_DIR } else { DT_REG };
+}
+
 /// Linux filesystem errors that distinguish more errno values than the builtin `IoError`.
 /// `errno_to_linux_fs_error` defines the mapping.
 pub error LinuxFsError {
@@ -774,32 +1048,104 @@ fn parse_linux_statfs(buf: *[u8]) -> FsSpace {
 // `PATH_MAX` (4096) bytes or more with `.InvalidInput`.
 
 pub fn read_to_buf(fs: *FsCap, alloc: *mut AllocCap, path: *str) -> Buf[u8] ! OutOfMemory | IoError {
-    return try fs.read_file(alloc, path);
+    comptime if @target_os() == .Windows {
+        var f = try File.open_read(fs, path);
+        errdefer f.close();
+        let st = try f.stat();
+        if st.is_dir {
+            return .InvalidInput;
+        }
+        let init_cap = st.size.trunc.[usize]();
+        var out = try Buf.[u8].init(alloc, if init_cap > 0_usize { init_cap } else { 1_usize });
+        errdefer out.destroy(alloc);
+        var chunk: [16384]u8 = [0_u8; 16384];
+        var total: usize = 0_usize;
+        loop {
+            let n = try f.read(&mut chunk);
+            if n == 0_usize {
+                break;
+            }
+            if total +% n > out.cap() {
+                // File grew during read: reallocate via DynBuf-style grow
+                let new_cap = if out.cap() *% 2_usize >= total +% n { out.cap() *% 2_usize } else { total +% n };
+                var grown = try Buf.[u8].init(alloc, new_cap);
+                errdefer grown.destroy(alloc);
+                try grown.push_slice(out.as_slice());
+                out.destroy(alloc);
+                out = grown;
+            }
+            let sub = chunk.sub(0_usize, n) catch { return .Other; };
+            try out.push_slice(sub);
+            total = total +% n;
+        }
+        f.close();
+        return out;
+    } else {
+        return try fs.read_file(alloc, path);
+    }
 }
 
 pub fn write_all(fs: *FsCap, path: *str, data: *[u8]) -> !IoError {
-    try fs.write_file(path, data);
-    return;
+    comptime if @target_os() == .Windows {
+        var f = try File.create_write(fs, path);
+        errdefer f.close();
+        try f.write_all(data);
+        f.close();
+        return;
+    } else {
+        try fs.write_file(path, data);
+        return;
+    }
 }
 
 pub fn mkdir_all(fs: *FsCap, path: *str) -> !IoError {
-    try fs.mkdir_all(path);
-    return;
+    comptime if @target_os() == .Windows {
+        try create_dir_all(fs, path);
+        return;
+    } else {
+        try fs.mkdir_all(path);
+        return;
+    }
 }
 
 pub fn is_dir(fs: *FsCap, path: *str) -> bool {
-    return fs.is_dir(path);
+    comptime if @target_os() == .Windows {
+        let _ = fs;
+        var wpath: [2048]u16 = [0_u16; 2048];
+        if win_utf8_to_wide_z(path.as_bytes(), &mut wpath) == 0_usize {
+            return false;
+        }
+        var attrs: u32 = WIN_INVALID_FILE_ATTRIBUTES;
+        raw { attrs = GetFileAttributesW(u16_slice_ptr(&wpath)); }
+        return attrs != WIN_INVALID_FILE_ATTRIBUTES && (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0_u32;
+    } else {
+        return fs.is_dir(path);
+    }
 }
 
 pub fn stat_path(_fs: *FsCap, path: *str) -> FileStat ! IoError {
-    var cpath: [4096]u8 = [0_u8; 4096];
-    if !copy_cstr(path.as_bytes(), &mut cpath) {
-        return .InvalidInput;
+    comptime if @target_os() == .Windows {
+        var wpath: [2048]u16 = [0_u16; 2048];
+        if win_utf8_to_wide_z(path.as_bytes(), &mut wpath) == 0_usize {
+            return .InvalidInput;
+        }
+        var attr_raw: [36]u8 = [0_u8; 36];
+        var ok: i32 = 0_i32;
+        raw { ok = GetFileAttributesExW(u16_slice_ptr(&wpath), 0_i32, slice_mut_ptr(&mut attr_raw)); }
+        if ok == 0_i32 {
+            try win_err_to_io(win_last_err());
+        }
+        return parse_win_attr_data_stat(&attr_raw);
+    } else {
+        var cpath: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr(path.as_bytes(), &mut cpath) {
+            return .InvalidInput;
+        }
+        var st_raw: [144]u8 = [0_u8; 144];
+        let rc = op_newfstatat_cwd(slice_ptr(&cpath), slice_mut_ptr(&mut st_raw), 0_u64);
+        try check_errno(rc);
+        return parse_linux_stat(&st_raw);
     }
-    var st_raw: [144]u8 = [0_u8; 144];
-    let rc = op_newfstatat_cwd(slice_ptr(&cpath), slice_mut_ptr(&mut st_raw), 0_u64);
-    try check_errno(rc);
-    return parse_linux_stat(&st_raw);
 }
 
 pub fn exists(fs: *FsCap, path: *str) -> bool {
@@ -820,17 +1166,28 @@ fn mkdirat_retry(cpath_ptr: u64, mode: u64) -> i64 {
 }
 
 pub fn remove_file_bytes(_fs: *FsCap, path: *[u8]) -> !IoError {
-    var cpath: [4096]u8 = [0_u8; 4096];
-    if !copy_cstr(path, &mut cpath) {
-        return .InvalidInput;
-    }
-    loop {
-        let rc = syscall3(sys_nr_unlinkat(), AT_FDCWD, slice_ptr(&cpath), 0_u64);
-        if rc == EINTR {
-            continue;
+    comptime if @target_os() == .Windows {
+        var wpath: [2048]u16 = [0_u16; 2048];
+        if win_utf8_to_wide_z(path, &mut wpath) == 0_usize {
+            return .InvalidInput;
         }
-        try check_errno(rc);
+        var ok: i32 = 0_i32;
+        raw { ok = DeleteFileW(u16_slice_ptr(&wpath)); }
+        if ok == 0_i32 { try win_err_to_io(win_last_err()); }
         return;
+    } else {
+        var cpath: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr(path, &mut cpath) {
+            return .InvalidInput;
+        }
+        loop {
+            let rc = syscall3(sys_nr_unlinkat(), AT_FDCWD, slice_ptr(&cpath), 0_u64);
+            if rc == EINTR {
+                continue;
+            }
+            try check_errno(rc);
+            return;
+        }
     }
 }
 
@@ -840,17 +1197,28 @@ pub fn remove_file(fs: *FsCap, path: *str) -> !IoError {
 }
 
 pub fn remove_dir_bytes(_fs: *FsCap, path: *[u8]) -> !IoError {
-    var cpath: [4096]u8 = [0_u8; 4096];
-    if !copy_cstr(path, &mut cpath) {
-        return .InvalidInput;
-    }
-    loop {
-        let rc = syscall3(sys_nr_unlinkat(), AT_FDCWD, slice_ptr(&cpath), AT_REMOVEDIR);
-        if rc == EINTR {
-            continue;
+    comptime if @target_os() == .Windows {
+        var wpath: [2048]u16 = [0_u16; 2048];
+        if win_utf8_to_wide_z(path, &mut wpath) == 0_usize {
+            return .InvalidInput;
         }
-        try check_errno(rc);
+        var ok: i32 = 0_i32;
+        raw { ok = RemoveDirectoryW(u16_slice_ptr(&wpath)); }
+        if ok == 0_i32 { try win_err_to_io(win_last_err()); }
         return;
+    } else {
+        var cpath: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr(path, &mut cpath) {
+            return .InvalidInput;
+        }
+        loop {
+            let rc = syscall3(sys_nr_unlinkat(), AT_FDCWD, slice_ptr(&cpath), AT_REMOVEDIR);
+            if rc == EINTR {
+                continue;
+            }
+            try check_errno(rc);
+            return;
+        }
     }
 }
 
@@ -860,24 +1228,47 @@ pub fn remove_dir(fs: *FsCap, path: *str) -> !IoError {
 }
 
 pub fn create_dir_mode_bytes(_fs: *FsCap, path: *[u8], mode: u32) -> !IoError {
-    var cpath: [4096]u8 = [0_u8; 4096];
-    if !copy_cstr(path, &mut cpath) {
-        return .InvalidInput;
+    comptime if @target_os() == .Windows {
+        let _ = mode;
+        var wpath: [2048]u16 = [0_u16; 2048];
+        if win_utf8_to_wide_z(path, &mut wpath) == 0_usize {
+            return .InvalidInput;
+        }
+        var ok: i32 = 0_i32;
+        raw { ok = CreateDirectoryW(u16_slice_ptr(&wpath), 0_u64); }
+        if ok == 0_i32 { try win_err_to_io(win_last_err()); }
+        return;
+    } else {
+        var cpath: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr(path, &mut cpath) {
+            return .InvalidInput;
+        }
+        let m = (mode & 0x1FF_u32).widen.[u64]();
+        let rc = mkdirat_retry(slice_ptr(&cpath), m);
+        try check_errno(rc);
+        return;
     }
-    let m = (mode & 0x1FF_u32).widen.[u64]();
-    let rc = mkdirat_retry(slice_ptr(&cpath), m);
-    try check_errno(rc);
-    return;
 }
 
 pub fn create_dir_bytes(_fs: *FsCap, path: *[u8]) -> !IoError {
-    var cpath: [4096]u8 = [0_u8; 4096];
-    if !copy_cstr(path, &mut cpath) {
-        return .InvalidInput;
+    comptime if @target_os() == .Windows {
+        var wpath: [2048]u16 = [0_u16; 2048];
+        if win_utf8_to_wide_z(path, &mut wpath) == 0_usize {
+            return .InvalidInput;
+        }
+        var ok: i32 = 0_i32;
+        raw { ok = CreateDirectoryW(u16_slice_ptr(&wpath), 0_u64); }
+        if ok == 0_i32 { try win_err_to_io(win_last_err()); }
+        return;
+    } else {
+        var cpath: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr(path, &mut cpath) {
+            return .InvalidInput;
+        }
+        let rc = mkdirat_retry(slice_ptr(&cpath), 0x1ED_u64); // 0755
+        try check_errno(rc);
+        return;
     }
-    let rc = mkdirat_retry(slice_ptr(&cpath), 0x1ED_u64); // 0755
-    try check_errno(rc);
-    return;
 }
 
 pub fn create_dir(fs: *FsCap, path: *str) -> !IoError {
@@ -890,53 +1281,127 @@ pub fn create_dir_all(_fs: *FsCap, path: *str) -> !IoError {
     if pb.len == 0_usize || pb.len >= PATH_MAX {
         return .InvalidInput;
     }
-    var cpath: [4096]u8 = [0_u8; 4096];
-    var i: usize = 0_usize;
-    while i < pb.len {
-        let ch = pb[i];
-        if ch == 0_u8 { return .InvalidInput; }
-        cpath[i] = ch;
-        if ch == b'/' && i > 0_usize {
-            cpath[i] = 0_u8;
-            let rc = mkdirat_retry(slice_ptr(&cpath), 0x1ED_u64);
-            if rc < 0_i64 && rc != -17_i64 { // ignore EEXIST
-                try check_errno(rc);
-            }
-            cpath[i] = b'/';
+    comptime if @target_os() == .Windows {
+        var wpath: [2048]u16 = [0_u16; 2048];
+        let wlen = win_utf8_to_wide_z(pb, &mut wpath);
+        if wlen == 0_usize || wlen >= 2048_usize {
+            return .InvalidInput;
         }
-        i = i + 1_usize;
+        var wi: usize = 0_usize;
+        // Skip drive prefix (`C:\`) or leading backslashes
+        if wlen >= 2_usize && wpath[1_usize] == 0x3A_u16 {
+            wi = 2_usize;
+            while wi < wlen && wpath[wi] == 0x5C_u16 {
+                wi = wi + 1_usize;
+            }
+        } else if wlen >= 2_usize && wpath[0_usize] == 0x5C_u16 && wpath[1_usize] == 0x5C_u16 {
+            // Skip UNC `\\server\share`
+            wi = 2_usize;
+            var slashes: usize = 0_usize;
+            while wi < wlen && slashes < 2_usize {
+                if wpath[wi] == 0x5C_u16 { slashes = slashes +% 1_usize; }
+                wi = wi + 1_usize;
+            }
+        }
+        while wi <= wlen {
+            if wi == wlen || wpath[wi] == 0x5C_u16 {
+                if wi > 0_usize && !(wi == 2_usize && wpath[1_usize] == 0x3A_u16) {
+                    let saved = wpath[wi];
+                    wpath[wi] = 0_u16;
+                    var ok: i32 = 0_i32;
+                    raw { ok = CreateDirectoryW(u16_slice_ptr(&wpath), 0_u64); }
+                    if ok == 0_i32 {
+                        let err = win_last_err();
+                        if err != 183_u32 { // ERROR_ALREADY_EXISTS
+                            var attrs: u32 = WIN_INVALID_FILE_ATTRIBUTES;
+                            raw { attrs = GetFileAttributesW(u16_slice_ptr(&wpath)); }
+                            if attrs == WIN_INVALID_FILE_ATTRIBUTES || (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) == 0_u32 {
+                                try win_err_to_io(err);
+                            }
+                        }
+                    }
+                    wpath[wi] = saved;
+                }
+            }
+            wi = wi + 1_usize;
+        }
+        return;
+    } else {
+        var cpath: [4096]u8 = [0_u8; 4096];
+        var i: usize = 0_usize;
+        while i < pb.len {
+            let ch = pb[i];
+            if ch == 0_u8 { return .InvalidInput; }
+            cpath[i] = ch;
+            if ch == b'/' && i > 0_usize {
+                cpath[i] = 0_u8;
+                let rc = mkdirat_retry(slice_ptr(&cpath), 0x1ED_u64);
+                if rc < 0_i64 && rc != -17_i64 { // ignore EEXIST
+                    try check_errno(rc);
+                }
+                cpath[i] = b'/';
+            }
+            i = i + 1_usize;
+        }
+        cpath[pb.len] = 0_u8;
+        let rc2 = mkdirat_retry(slice_ptr(&cpath), 0x1ED_u64);
+        if rc2 < 0_i64 && rc2 != -17_i64 {
+            try check_errno(rc2);
+        }
+        return;
     }
-    cpath[pb.len] = 0_u8;
-    let rc2 = mkdirat_retry(slice_ptr(&cpath), 0x1ED_u64);
-    if rc2 < 0_i64 && rc2 != -17_i64 {
-        try check_errno(rc2);
-    }
-    return;
 }
 
 pub fn rename_path(_fs: *FsCap, old_path: *str, new_path: *str) -> !IoError {
-    var old_c: [4096]u8 = [0_u8; 4096];
-    var new_c: [4096]u8 = [0_u8; 4096];
-    if !copy_cstr(old_path.as_bytes(), &mut old_c) || !copy_cstr(new_path.as_bytes(), &mut new_c) {
-        return .InvalidInput;
+    comptime if @target_os() == .Windows {
+        var old_w: [2048]u16 = [0_u16; 2048];
+        var new_w: [2048]u16 = [0_u16; 2048];
+        if win_utf8_to_wide_z(old_path.as_bytes(), &mut old_w) == 0_usize
+            || win_utf8_to_wide_z(new_path.as_bytes(), &mut new_w) == 0_usize
+        {
+            return .InvalidInput;
+        }
+        var ok: i32 = 0_i32;
+        raw { ok = MoveFileExW(u16_slice_ptr(&old_w), u16_slice_ptr(&new_w), 1_u32); } // MOVEFILE_REPLACE_EXISTING
+        if ok == 0_i32 { try win_err_to_io(win_last_err()); }
+        return;
+    } else {
+        var old_c: [4096]u8 = [0_u8; 4096];
+        var new_c: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr(old_path.as_bytes(), &mut old_c) || !copy_cstr(new_path.as_bytes(), &mut new_c) {
+            return .InvalidInput;
+        }
+        let rc = rename_raw(slice_ptr(&old_c), slice_ptr(&new_c));
+        try check_errno(rc);
+        return;
     }
-    let rc = rename_raw(slice_ptr(&old_c), slice_ptr(&new_c));
-    try check_errno(rc);
-    return;
 }
 
 // Byte-path primitives. Paths are `[u8]` and need not be valid UTF-8.
 
 pub fn stat_bytes(_fs: *FsCap, path: *[u8], follow_symlinks: bool) -> StatEx ! IoError {
-    var cpath: [4096]u8 = [0_u8; 4096];
-    if !copy_cstr(path, &mut cpath) {
-        return .InvalidInput;
+    comptime if @target_os() == .Windows {
+        let _ = follow_symlinks;
+        var wpath: [2048]u16 = [0_u16; 2048];
+        if win_utf8_to_wide_z(path, &mut wpath) == 0_usize {
+            return .InvalidInput;
+        }
+        var attr_raw: [36]u8 = [0_u8; 36];
+        var ok: i32 = 0_i32;
+        raw { ok = GetFileAttributesExW(u16_slice_ptr(&wpath), 0_i32, slice_mut_ptr(&mut attr_raw)); }
+        if ok == 0_i32 { try win_err_to_io(win_last_err()); }
+        return parse_win_attr_data_ex(&attr_raw);
+    } else {
+        var cpath: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr(path, &mut cpath) {
+            return .InvalidInput;
+        }
+        var st_raw: [144]u8 = [0_u8; 144];
+        let flags: u64 = if follow_symlinks { 0_u64 } else { AT_SYMLINK_NOFOLLOW };
+        let rc = op_newfstatat_cwd(slice_ptr(&cpath), slice_mut_ptr(&mut st_raw), flags);
+        try check_errno(rc);
+        return parse_linux_stat_ex(&st_raw);
     }
-    var st_raw: [144]u8 = [0_u8; 144];
-    let flags: u64 = if follow_symlinks { 0_u64 } else { AT_SYMLINK_NOFOLLOW };
-    let rc = op_newfstatat_cwd(slice_ptr(&cpath), slice_mut_ptr(&mut st_raw), flags);
-    try check_errno(rc);
-    return parse_linux_stat_ex(&st_raw);
 }
 
 pub fn stat_bytes_alloc(
@@ -1281,6 +1746,8 @@ pub fn is_dot_entry(name: *[u8]) -> bool @noalloc {
 
 pub linear struct DirStream {
     dir_fd: i32;
+    win_find: u64;
+    win_have_first: bool;
     buf: Buf[u8];
     pos: usize;
     filled: usize;
@@ -1293,32 +1760,86 @@ impl DirStream {
         alloc: *mut AllocCap,
         path: *[u8],
     ) -> DirStream ! OutOfMemory | IoError {
-        let open_rc = try with_cpath(
-            alloc,
-            path,
-            O_RDONLY | o_directory() | O_CLOEXEC,
-            0_u64,
-            op_openat_cwd,
-        );
-        try check_errno(open_rc);
-        let dfd = open_rc.trunc.[i32]();
-        errdefer close_raw_fd(dfd);
+        comptime if @target_os() == .Windows {
+            var wpat: [2048]u16 = [0_u16; 2048];
+            let wlen = win_utf8_to_wide_z(path, &mut wpat);
+            if wlen == 0_usize || wlen > 2044_usize {
+                return .InvalidInput;
+            }
+            var pat_len = wlen;
+            if wpat[pat_len - 1_usize] != 0x5C_u16 {
+                wpat[pat_len] = 0x5C_u16;
+                pat_len = pat_len + 1_usize;
+            }
+            wpat[pat_len] = 0x2A_u16; // '*'
+            wpat[pat_len + 1_usize] = 0_u16;
 
-        var buf = try Buf.[u8].init(alloc, DIR_BUF_CAP);
-        errdefer buf.destroy(alloc);
-        let zeros: [1024]u8 = [0_u8; 1024];
-        var filled_init: usize = 0_usize;
-        while filled_init < DIR_BUF_CAP {
-            try buf.push_slice(&zeros);
-            filled_init = filled_init +% 1024_usize;
+            var buf = try Buf.[u8].init(alloc, 592_usize);
+            errdefer buf.destroy(alloc);
+            var zi: usize = 0_usize;
+            while zi < 592_usize {
+                try buf.push(0_u8);
+                zi = zi +% 1_usize;
+            }
+            var fh: u64 = WIN_INVALID_HANDLE;
+            raw {
+                fh = FindFirstFileW(u16_slice_ptr(&wpat), slice_mut_ptr(buf.as_mut_slice()));
+            }
+            if fh == WIN_INVALID_HANDLE {
+                let err = win_last_err();
+                if err == 2_u32 { // ERROR_FILE_NOT_FOUND -> empty directory
+                    return DirStream.{
+                        dir_fd: -1_i32,
+                        win_find: WIN_INVALID_HANDLE,
+                        win_have_first: false,
+                        buf: buf,
+                        pos: 0_usize,
+                        filled: 0_usize,
+                        eof: true,
+                    };
+                }
+                try win_err_to_io(err);
+                return .Other;
+            }
+            return DirStream.{
+                dir_fd: -1_i32,
+                win_find: fh,
+                win_have_first: true,
+                buf: buf,
+                pos: 0_usize,
+                filled: 592_usize,
+                eof: false,
+            };
+        } else {
+            let open_rc = try with_cpath(
+                alloc,
+                path,
+                O_RDONLY | o_directory() | O_CLOEXEC,
+                0_u64,
+                op_openat_cwd,
+            );
+            try check_errno(open_rc);
+            let dfd = open_rc.trunc.[i32]();
+            errdefer close_raw_fd(dfd);
+
+            var buf = try Buf.[u8].init(alloc, DIR_BUF_CAP);
+            errdefer buf.destroy(alloc);
+            let zeros: [1024]u8 = [0_u8; 1024];
+            var filled_init: usize = 0_usize;
+            while filled_init < DIR_BUF_CAP {
+                try buf.push_slice(&zeros);
+                filled_init = filled_init +% 1024_usize;
+            }
+            return DirStream.{
+                dir_fd: dfd,
+                win_find: 0_u64,
+                win_have_first: false,
+                buf: buf,
+                pos: 0_usize,
+                filled: 0_usize,
+                eof: false,
+            };
         }
-        return DirStream.{
-            dir_fd: dfd,
-            buf: buf,
-            pos: 0_usize,
-            filled: 0_usize,
-            eof: false,
-        };
     }
 
     pub fn fd(self: *Self) -> i32 @noalloc {
@@ -1334,83 +1855,104 @@ impl DirStream {
     /// entry (see `is_dot_entry`). Names longer than 256 bytes are cut and set `truncated`.
     /// Fails with `.Other` if the kernel returns a malformed record.
     pub fn next(self: *mut Self, out_entry: *mut RawDirEntry) -> bool ! IoError {
-        loop {
-            if self.pos >= self.filled {
-                if self.eof {
-                    return false;
-                }
-                let raw_slice = self.buf.as_mut_slice();
-                var rc: i64 = 0_i64;
-                loop {
-                    rc = syscall3(
-                        sys_nr_getdents64(),
-                        fd_u64(self.dir_fd),
-                        slice_mut_ptr(raw_slice),
-                        raw_slice.len.widen.[u64](),
-                    );
-                    if rc == EINTR {
-                        continue;
+        comptime if @target_os() == .Windows {
+            if self.eof {
+                return false;
+            }
+            if self.win_have_first {
+                self.win_have_first = false;
+                win_decode_find_data(self.buf.as_slice(), out_entry);
+                return true;
+            }
+            var ok: i32 = 0_i32;
+            raw {
+                ok = FindNextFileW(self.win_find, slice_mut_ptr(self.buf.as_mut_slice()));
+            }
+            if ok == 0_i32 {
+                self.eof = true;
+                return false;
+            }
+            win_decode_find_data(self.buf.as_slice(), out_entry);
+            return true;
+        } else {
+            loop {
+                if self.pos >= self.filled {
+                    if self.eof {
+                        return false;
                     }
-                    break;
+                    let raw_slice = self.buf.as_mut_slice();
+                    var rc: i64 = 0_i64;
+                    loop {
+                        rc = syscall3(
+                            sys_nr_getdents64(),
+                            fd_u64(self.dir_fd),
+                            slice_mut_ptr(raw_slice),
+                            raw_slice.len.widen.[u64](),
+                        );
+                        if rc == EINTR {
+                            continue;
+                        }
+                        break;
+                    }
+                    try check_errno(rc);
+                    if rc == 0_i64 {
+                        self.eof = true;
+                        return false;
+                    }
+                    let nread = rc.bitcast.[u64]().trunc.[usize]();
+                    if nread > raw_slice.len {
+                        self.eof = true;
+                        return .Other;
+                    }
+                    self.filled = nread;
+                    self.pos = 0_usize;
                 }
-                try check_errno(rc);
-                if rc == 0_i64 {
-                    self.eof = true;
-                    return false;
+
+                let data = self.buf.as_slice();
+                if self.filled > data.len || self.pos +% 19_usize >= self.filled {
+                    self.pos = self.filled;
+                    continue;
                 }
-                let nread = rc.bitcast.[u64]().trunc.[usize]();
-                if nread > raw_slice.len {
-                    self.eof = true;
+
+                // `struct linux_dirent64` byte offsets:
+                //   +0 d_ino (u64), +8 d_off (i64), +16 d_reclen (u16), +18 d_type (u8), +19 d_name[]
+                let d_ino = read_le_u64(data, self.pos);
+                let d_reclen = read_le_u16(data, self.pos +% 16_usize).widen.[usize]();
+                let d_type = data[self.pos +% 18_usize];
+                if d_reclen < 20_usize || self.pos +% d_reclen > self.filled {
+                    self.pos = self.filled;
                     return .Other;
                 }
-                self.filled = nread;
-                self.pos = 0_usize;
-            }
 
-            let data = self.buf.as_slice();
-            if self.filled > data.len || self.pos +% 19_usize >= self.filled {
-                self.pos = self.filled;
-                continue;
-            }
-
-            // `struct linux_dirent64` byte offsets:
-            //   +0 d_ino (u64), +8 d_off (i64), +16 d_reclen (u16), +18 d_type (u8), +19 d_name[]
-            let d_ino = read_le_u64(data, self.pos);
-            let d_reclen = read_le_u16(data, self.pos +% 16_usize).widen.[usize]();
-            let d_type = data[self.pos +% 18_usize];
-            if d_reclen < 20_usize || self.pos +% d_reclen > self.filled {
-                self.pos = self.filled;
-                return .Other;
-            }
-
-            let name_start = self.pos +% 19_usize;
-            let rec_end = self.pos +% d_reclen;
-            var cur = name_start;
-            while cur < rec_end && cur < data.len {
-                if data[cur] == 0_u8 {
-                    break;
+                let name_start = self.pos +% 19_usize;
+                let rec_end = self.pos +% d_reclen;
+                var cur = name_start;
+                while cur < rec_end && cur < data.len {
+                    if data[cur] == 0_u8 {
+                        break;
+                    }
+                    cur = cur +% 1_usize;
                 }
-                cur = cur +% 1_usize;
-            }
-            let raw_len = cur -% name_start;
-            let copy_len = if raw_len <= 256_usize { raw_len } else { 256_usize };
-            var ci: usize = 0_usize;
-            while ci < copy_len {
-                let src_idx = name_start +% ci;
-                if src_idx < data.len && ci < 256_usize {
-                    out_entry.name_buf[ci] = data[src_idx];
+                let raw_len = cur -% name_start;
+                let copy_len = if raw_len <= 256_usize { raw_len } else { 256_usize };
+                var ci: usize = 0_usize;
+                while ci < copy_len {
+                    let src_idx = name_start +% ci;
+                    if src_idx < data.len && ci < 256_usize {
+                        out_entry.name_buf[ci] = data[src_idx];
+                    }
+                    ci = ci +% 1_usize;
                 }
-                ci = ci +% 1_usize;
+                if copy_len < 256_usize {
+                    out_entry.name_buf[copy_len] = 0_u8;
+                }
+                out_entry.ino = d_ino;
+                out_entry.d_type = d_type;
+                out_entry.truncated = raw_len > 256_usize;
+                out_entry.name_len = copy_len.trunc.[u16]();
+                self.pos = rec_end;
+                return true;
             }
-            if copy_len < 256_usize {
-                out_entry.name_buf[copy_len] = 0_u8;
-            }
-            out_entry.ino = d_ino;
-            out_entry.d_type = d_type;
-            out_entry.truncated = raw_len > 256_usize;
-            out_entry.name_len = copy_len.trunc.[u16]();
-            self.pos = rec_end;
-            return true;
         }
     }
 
@@ -1445,12 +1987,21 @@ impl DirStream {
     }
 
     pub fn close(self: DirStream, alloc: *mut AllocCap) {
-        let DirStream.{ dir_fd, buf, pos, filled, eof } = self;
+        let DirStream.{ dir_fd, win_find, win_have_first, buf, pos, filled, eof } = self;
+        let _ = win_have_first;
         let _ = pos;
         let _ = filled;
         let _ = eof;
         buf.destroy(alloc);
-        close_raw_fd(dir_fd);
+        comptime if @target_os() == .Windows {
+            let _ = dir_fd;
+            if win_find != WIN_INVALID_HANDLE && win_find != 0_u64 {
+                raw { _ = FindClose(win_find); }
+            }
+        } else {
+            let _ = win_find;
+            close_raw_fd(dir_fd);
+        }
     }
 }
 
@@ -1458,17 +2009,57 @@ impl DirStream {
 
 pub linear struct File {
     fd: i32;
+    win_h: u64;
 }
 
 impl File {
     fn open_flags_bytes(path: *[u8], flags: u64, mode: u64) -> File ! IoError {
-        var cpath: [4096]u8 = [0_u8; 4096];
-        if !copy_cstr(path, &mut cpath) {
-            return .InvalidInput;
+        comptime if @target_os() == .Windows {
+            let _ = mode;
+            var wpath: [2048]u16 = [0_u16; 2048];
+            if win_utf8_to_wide_z(path, &mut wpath) == 0_usize {
+                return .InvalidInput;
+            }
+            let acc_bits = flags & 3_u64;
+            var access: u32 = WIN_GENERIC_READ;
+            if (flags & O_APPEND) != 0_u64 {
+                access = WIN_FILE_APPEND_DATA | if acc_bits == O_RDWR { WIN_GENERIC_READ } else { 0_u32 };
+            } else if acc_bits == O_RDWR {
+                access = WIN_GENERIC_READ | WIN_GENERIC_WRITE;
+            } else if acc_bits == O_WRONLY {
+                access = WIN_GENERIC_WRITE;
+            }
+            let has_creat = (flags & O_CREAT) != 0_u64;
+            let has_excl = (flags & O_EXCL) != 0_u64;
+            let has_trunc = (flags & O_TRUNC) != 0_u64;
+            let disp: u32 = if has_creat && has_excl {
+                WIN_CREATE_NEW
+            } else if has_creat && has_trunc {
+                WIN_CREATE_ALWAYS
+            } else if has_creat {
+                WIN_OPEN_ALWAYS
+            } else if has_trunc {
+                WIN_TRUNCATE_EXISTING
+            } else {
+                WIN_OPEN_EXISTING
+            };
+            var h: u64 = WIN_INVALID_HANDLE;
+            raw {
+                h = CreateFileW(u16_slice_ptr(&wpath), access, WIN_FILE_SHARE_ALL, 0_u64, disp, WIN_FILE_ATTRIBUTE_NORMAL, 0_u64);
+            }
+            if h == WIN_INVALID_HANDLE {
+                try win_err_to_io(win_last_err());
+            }
+            return File.{ fd: h.trunc.[u32]().bitcast.[i32](), win_h: h };
+        } else {
+            var cpath: [4096]u8 = [0_u8; 4096];
+            if !copy_cstr(path, &mut cpath) {
+                return .InvalidInput;
+            }
+            let rc = op_openat_cwd(slice_ptr(&cpath), flags, mode);
+            try check_errno(rc);
+            return File.{ fd: rc.trunc.[i32](), win_h: 0_u64 };
         }
-        let rc = op_openat_cwd(slice_ptr(&cpath), flags, mode);
-        try check_errno(rc);
-        return File.{ fd: rc.trunc.[i32]() };
     }
 
     fn open_flags(path: *str, flags: u64, mode: u64) -> File ! IoError {
@@ -1553,23 +2144,68 @@ impl File {
         if buf.len == 0_usize {
             return 0_usize;
         }
-        loop {
-            let rc = syscall3(
-                sys_nr_read(),
-                fd_u64(self.fd),
-                slice_mut_ptr(buf),
-                buf.len.widen.[u64](),
-            );
-            if rc == EINTR {
-                continue;
+        comptime if @target_os() == .Windows {
+            let req: u32 = if buf.len > 0x7FFFFFFF_usize { 0x7FFFFFFF_u32 } else { buf.len.trunc.[u32]() };
+            var got: u32 = 0_u32;
+            var ok: i32 = 0_i32;
+            raw { ok = ReadFile(self.win_h, slice_mut_ptr(buf), req, &mut got, 0_u64); }
+            if ok == 0_i32 {
+                let err = win_last_err();
+                if err == 109_u32 { return 0_usize; } // ERROR_BROKEN_PIPE -> EOF
+                try win_err_to_io(err);
             }
-            try check_errno(rc);
-            return rc.bitcast.[u64]().trunc.[usize]();
+            return got.widen.[usize]();
+        } else {
+            loop {
+                let rc = syscall3(
+                    sys_nr_read(),
+                    fd_u64(self.fd),
+                    slice_mut_ptr(buf),
+                    buf.len.widen.[u64](),
+                );
+                if rc == EINTR {
+                    continue;
+                }
+                try check_errno(rc);
+                return rc.bitcast.[u64]().trunc.[usize]();
+            }
         }
     }
 
     pub fn pread_at(self: *Self, buf: *mut [u8], offset: i64) -> usize ! IoError {
-        return try pread_raw(self.fd, buf, offset);
+        comptime if @target_os() == .Windows {
+            if offset < 0_i64 {
+                return .InvalidInput;
+            }
+            if buf.len == 0_usize {
+                return 0_usize;
+            }
+            let req: u32 = if buf.len > 0x7FFFFFFF_usize { 0x7FFFFFFF_u32 } else { buf.len.trunc.[u32]() };
+            var saved: i64 = 0_i64;
+            var have_saved = false;
+            raw {
+                have_saved = SetFilePointerEx(self.win_h, 0_i64, &mut saved, 1_u32) != 0_i32; // FILE_CURRENT
+            }
+            var ov: [32]u8 = [0_u8; 32];
+            let off_u = offset.bitcast.[u64]();
+            write_le_u32(&mut ov, 16_usize, (off_u & 0xFFFFFFFF_u64).trunc.[u32]());
+            write_le_u32(&mut ov, 20_usize, ((off_u >> 32_u64) & 0xFFFFFFFF_u64).trunc.[u32]());
+            var got: u32 = 0_u32;
+            var ok: i32 = 0_i32;
+            raw { ok = ReadFile(self.win_h, slice_mut_ptr(buf), req, &mut got, slice_mut_ptr(&mut ov)); }
+            let err = if ok == 0_i32 { win_last_err() } else { 0_u32 };
+            if have_saved {
+                var dummy: i64 = 0_i64;
+                raw { _ = SetFilePointerEx(self.win_h, saved, &mut dummy, 0_u32); } // FILE_BEGIN
+            }
+            if ok == 0_i32 {
+                if err == 38_u32 { return 0_usize; } // ERROR_HANDLE_EOF
+                try win_err_to_io(err);
+            }
+            return got.widen.[usize]();
+        } else {
+            return try pread_raw(self.fd, buf, offset);
+        }
     }
 
     pub fn statfs(self: *Self) -> FsSpace ! IoError {
@@ -1597,18 +2233,27 @@ impl File {
         if data.len == 0_usize {
             return 0_usize;
         }
-        loop {
-            let rc = syscall3(
-                sys_nr_write(),
-                fd_u64(self.fd),
-                slice_ptr(data),
-                data.len.widen.[u64](),
-            );
-            if rc == EINTR {
-                continue;
+        comptime if @target_os() == .Windows {
+            let req: u32 = if data.len > 0x7FFFFFFF_usize { 0x7FFFFFFF_u32 } else { data.len.trunc.[u32]() };
+            var wrote: u32 = 0_u32;
+            var ok: i32 = 0_i32;
+            raw { ok = WriteFile(self.win_h, slice_ptr(data), req, &mut wrote, 0_u64); }
+            if ok == 0_i32 { try win_err_to_io(win_last_err()); }
+            return wrote.widen.[usize]();
+        } else {
+            loop {
+                let rc = syscall3(
+                    sys_nr_write(),
+                    fd_u64(self.fd),
+                    slice_ptr(data),
+                    data.len.widen.[u64](),
+                );
+                if rc == EINTR {
+                    continue;
+                }
+                try check_errno(rc);
+                return rc.bitcast.[u64]().trunc.[usize]();
             }
-            try check_errno(rc);
-            return rc.bitcast.[u64]().trunc.[usize]();
         }
     }
 
@@ -1628,56 +2273,90 @@ impl File {
     }
 
     pub fn sync_all(self: *Self) -> !IoError {
-        loop {
-            let rc = syscall1(sys_nr_fsync(), fd_u64(self.fd));
-            if rc == EINTR {
-                continue;
-            }
-            try check_errno(rc);
+        comptime if @target_os() == .Windows {
+            var ok: i32 = 0_i32;
+            raw { ok = FlushFileBuffers(self.win_h); }
+            if ok == 0_i32 { try win_err_to_io(win_last_err()); }
             return;
+        } else {
+            loop {
+                let rc = syscall1(sys_nr_fsync(), fd_u64(self.fd));
+                if rc == EINTR {
+                    continue;
+                }
+                try check_errno(rc);
+                return;
+            }
         }
     }
 
     pub fn seek(self: *mut Self, offset: i64, whence: i32) -> u64 ! IoError {
-        let rc = syscall3(
-            sys_nr_lseek(),
-            fd_u64(self.fd),
-            offset.bitcast.[u64](),
-            whence.widen.[i64]().bitcast.[u64](),
-        );
-        try check_errno(rc);
-        return rc.bitcast.[u64]();
+        comptime if @target_os() == .Windows {
+            if whence < 0_i32 || whence > 2_i32 {
+                return .InvalidInput;
+            }
+            var new_pos: i64 = 0_i64;
+            var ok: i32 = 0_i32;
+            raw { ok = SetFilePointerEx(self.win_h, offset, &mut new_pos, whence.bitcast.[u32]()); }
+            if ok == 0_i32 || new_pos < 0_i64 { try win_err_to_io(win_last_err()); }
+            return new_pos.bitcast.[u64]();
+        } else {
+            let rc = syscall3(
+                sys_nr_lseek(),
+                fd_u64(self.fd),
+                offset.bitcast.[u64](),
+                whence.widen.[i64]().bitcast.[u64](),
+            );
+            try check_errno(rc);
+            return rc.bitcast.[u64]();
+        }
     }
 
     pub fn stat(self: *Self) -> FileStat ! IoError {
-        var st_raw: [144]u8 = [0_u8; 144];
-        loop {
-            let rc = syscall2(
-                sys_nr_fstat(),
-                fd_u64(self.fd),
-                slice_mut_ptr(&mut st_raw),
-            );
-            if rc == EINTR {
-                continue;
+        comptime if @target_os() == .Windows {
+            var info: [52]u8 = [0_u8; 52];
+            var ok: i32 = 0_i32;
+            raw { ok = GetFileInformationByHandle(self.win_h, slice_mut_ptr(&mut info)); }
+            if ok == 0_i32 { try win_err_to_io(win_last_err()); }
+            return parse_win_handle_info_stat(&info);
+        } else {
+            var st_raw: [144]u8 = [0_u8; 144];
+            loop {
+                let rc = syscall2(
+                    sys_nr_fstat(),
+                    fd_u64(self.fd),
+                    slice_mut_ptr(&mut st_raw),
+                );
+                if rc == EINTR {
+                    continue;
+                }
+                try check_errno(rc);
+                return parse_linux_stat(&st_raw);
             }
-            try check_errno(rc);
-            return parse_linux_stat(&st_raw);
         }
     }
 
     pub fn stat_ex(self: *Self) -> StatEx ! IoError {
-        var st_raw: [144]u8 = [0_u8; 144];
-        loop {
-            let rc = syscall2(
-                sys_nr_fstat(),
-                fd_u64(self.fd),
-                slice_mut_ptr(&mut st_raw),
-            );
-            if rc == EINTR {
-                continue;
+        comptime if @target_os() == .Windows {
+            var info: [52]u8 = [0_u8; 52];
+            var ok: i32 = 0_i32;
+            raw { ok = GetFileInformationByHandle(self.win_h, slice_mut_ptr(&mut info)); }
+            if ok == 0_i32 { try win_err_to_io(win_last_err()); }
+            return parse_win_handle_info_ex(&info);
+        } else {
+            var st_raw: [144]u8 = [0_u8; 144];
+            loop {
+                let rc = syscall2(
+                    sys_nr_fstat(),
+                    fd_u64(self.fd),
+                    slice_mut_ptr(&mut st_raw),
+                );
+                if rc == EINTR {
+                    continue;
+                }
+                try check_errno(rc);
+                return parse_linux_stat_ex(&st_raw);
             }
-            try check_errno(rc);
-            return parse_linux_stat_ex(&st_raw);
         }
     }
 
@@ -1693,7 +2372,7 @@ impl File {
         let cur_flags = get_rc.bitcast.[u64]();
         let set_rc = syscall3(sys_nr_fcntl(), fd_u64(fd), F_SETFD, cur_flags | FD_CLOEXEC);
         try check_errno(set_rc);
-        return File.{ fd: fd };
+        return File.{ fd: fd, win_h: 0_u64 };
     }
 
     /// Clones the contents of `src` into `self` with `ioctl(self.fd, FICLONE, src.fd)`, sharing
@@ -1771,13 +2450,32 @@ impl File {
         if size > 0x7FFFFFFFFFFFFFFF_u64 {
             return .InvalidInput;
         }
-        loop {
-            let rc = syscall2(sys_nr_ftruncate(), fd_u64(self.fd), size);
-            if rc == EINTR {
-                continue;
+        comptime if @target_os() == .Windows {
+            var saved: i64 = 0_i64;
+            var have_saved = false;
+            var dummy: i64 = 0_i64;
+            var ok: i32 = 0_i32;
+            raw {
+                have_saved = SetFilePointerEx(self.win_h, 0_i64, &mut saved, 1_u32) != 0_i32;
+                if SetFilePointerEx(self.win_h, size.bitcast.[i64](), &mut dummy, 0_u32) != 0_i32 {
+                    ok = SetEndOfFile(self.win_h);
+                }
             }
-            try check_errno(rc);
+            let err = if ok == 0_i32 { win_last_err() } else { 0_u32 };
+            if have_saved {
+                raw { _ = SetFilePointerEx(self.win_h, saved, &mut dummy, 0_u32); }
+            }
+            if ok == 0_i32 { try win_err_to_io(err); }
             return;
+        } else {
+            loop {
+                let rc = syscall2(sys_nr_ftruncate(), fd_u64(self.fd), size);
+                if rc == EINTR {
+                    continue;
+                }
+                try check_errno(rc);
+                return;
+            }
         }
     }
 
@@ -1930,13 +2628,22 @@ impl File {
     /// Consumes the `File` and returns its descriptor without closing it. The caller becomes
     /// responsible for closing the descriptor.
     pub fn into_raw_fd(self: File) -> i32 @noalloc {
-        let File.{ fd } = self;
+        let File.{ fd, win_h } = self;
+        let _ = win_h;
         return fd;
     }
 
     pub fn close(self: File) {
-        let File.{ fd } = self;
-        close_raw_fd(fd);
+        let File.{ fd, win_h } = self;
+        comptime if @target_os() == .Windows {
+            let _ = fd;
+            if win_h != WIN_INVALID_HANDLE && win_h != 0_u64 {
+                raw { _ = CloseHandle(win_h); }
+            }
+        } else {
+            let _ = win_h;
+            close_raw_fd(fd);
+        }
     }
 }
 
@@ -2158,7 +2865,7 @@ impl DirFd {
                 continue;
             }
             try check_errno(rc);
-            return File.{ fd: rc.trunc.[i32]() };
+            return File.{ fd: rc.trunc.[i32](), win_h: 0_u64 };
         }
     }
 
@@ -2569,7 +3276,7 @@ pub fn memfd_create_sealed(name: *[u8]) -> File ! IoError {
     }
     let rc = syscall2(sys_nr_memfd_create(), slice_ptr(&cname), MFD_CLOEXEC | MFD_ALLOW_SEALING);
     try check_errno(rc);
-    return File.{ fd: rc.trunc.[i32]() };
+    return File.{ fd: rc.trunc.[i32](), win_h: 0_u64 };
 }
 
 @naked

@@ -65,6 +65,113 @@ const ECHILD: i64 = -10_i64;
 const EAGAIN: i64 = -11_i64;
 const EPERM: i64 = -1_i64;
 
+extern "C" fn GetCurrentProcessId() -> u32;
+extern "C" fn ExitProcess(code: u32);
+extern "C" fn CloseHandle(h: u64) -> i32;
+extern "C" fn BCryptGenRandom(h_alg: u64, buf: u64, len: u32, flags: u32) -> i32;
+extern "C" fn MultiByteToWideChar(cp: u32, flags: u32, mb: u64, mb_len: i32, wc: u64, wc_len: i32) -> i32;
+extern "C" fn ShellExecuteW(hwnd: u64, op: u64, file: u64, params: u64, dir: u64, show: i32) -> u64;
+extern "C" fn CreateProcessW(
+    app_name: u64,
+    cmd_line: u64,
+    proc_attr: u64,
+    thr_attr: u64,
+    inherit_handles: i32,
+    creation_flags: u32,
+    env_ptr: u64,
+    cur_dir: u64,
+    startup_info: u64,
+    proc_info: u64,
+) -> i32;
+
+@naked
+fn u16_slice_ptr(_s: *[u16]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u16_slice_mut_ptr(_s: *mut [u16]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+fn win_push_byte(dst: *mut [u8], pos: *mut usize, ch: u8) -> bool @noalloc {
+    let p = pos.*;
+    if dst.len == 0_usize || p >= dst.len - 1_usize {
+        return false;
+    }
+    dst[p] = ch;
+    pos.* = p + 1_usize;
+    return true;
+}
+
+fn win_push_quoted_arg(arg: *[u8], dst: *mut [u8], pos: *mut usize) -> bool @noalloc {
+    var need_q = arg.len == 0_usize;
+    var i: usize = 0_usize;
+    while i < arg.len {
+        let c = arg[i];
+        if c == b' ' || c == b'\t' || c == b'"' {
+            need_q = true;
+            break;
+        }
+        i = i +% 1_usize;
+    }
+    if !need_q {
+        i = 0_usize;
+        while i < arg.len {
+            if !win_push_byte(dst, pos, arg[i]) { return false; }
+            i = i +% 1_usize;
+        }
+        return true;
+    }
+    if !win_push_byte(dst, pos, b'"') { return false; }
+    i = 0_usize;
+    while i < arg.len {
+        var bs: usize = 0_usize;
+        while i < arg.len && arg[i] == b'\\' {
+            bs = bs +% 1_usize;
+            i = i +% 1_usize;
+        }
+        if i >= arg.len {
+            var k: usize = 0_usize;
+            while k < bs *% 2_usize {
+                if !win_push_byte(dst, pos, b'\\') { return false; }
+                k = k +% 1_usize;
+            }
+            break;
+        }
+        let ch = arg[i];
+        if ch == b'"' {
+            var k: usize = 0_usize;
+            while k < bs *% 2_usize +% 1_usize {
+                if !win_push_byte(dst, pos, b'\\') { return false; }
+                k = k +% 1_usize;
+            }
+            if !win_push_byte(dst, pos, b'"') { return false; }
+            i = i +% 1_usize;
+        } else {
+            var k: usize = 0_usize;
+            while k < bs {
+                if !win_push_byte(dst, pos, b'\\') { return false; }
+                k = k +% 1_usize;
+            }
+            if !win_push_byte(dst, pos, ch) { return false; }
+            i = i +% 1_usize;
+        }
+    }
+    if !win_push_byte(dst, pos, b'"') { return false; }
+    return true;
+}
+
 @naked
 fn syscall0(_nr: u64) -> i64 @noalloc {
     comptime if @target_arch() == .AArch64 {
@@ -255,7 +362,13 @@ pub fn getegid() -> u32 @noalloc {
 }
 
 pub fn getpid() -> i32 @noalloc {
-    return syscall0(sys_nr_getpid()).trunc.[i32]();
+    comptime if @target_os() == .Windows {
+        var pid: u32 = 0_u32;
+        raw { pid = GetCurrentProcessId(); }
+        return pid.bitcast.[i32]();
+    } else {
+        return syscall0(sys_nr_getpid()).trunc.[i32]();
+    }
 }
 
 /// Copies the kernel hostname into `out`, without a trailing NUL, and returns the number of bytes
@@ -293,13 +406,25 @@ pub fn getrandom(out: *mut [u8]) -> usize ! IoError {
     if out.len == 0_usize {
         return 0_usize;
     }
-    loop {
-        let rc = syscall3(sys_nr_getrandom(), slice_mut_ptr(out), out.len.widen.[u64](), 0_u64);
-        if rc == EINTR {
-            continue;
+    comptime if @target_os() == .Windows {
+        let req_len: u32 = if out.len > 0x7FFFFFFF_usize { 0x7FFFFFFF_u32 } else { out.len.trunc.[u32]() };
+        var st: i32 = -1_i32;
+        raw {
+            st = BCryptGenRandom(0_u64, slice_mut_ptr(out), req_len, 2_u32);
         }
-        try check_errno(rc);
-        return rc.bitcast.[u64]().trunc.[usize]();
+        if st < 0_i32 {
+            return .Other;
+        }
+        return req_len.widen.[usize]();
+    } else {
+        loop {
+            let rc = syscall3(sys_nr_getrandom(), slice_mut_ptr(out), out.len.widen.[u64](), 0_u64);
+            if rc == EINTR {
+                continue;
+            }
+            try check_errno(rc);
+            return rc.bitcast.[u64]().trunc.[usize]();
+        }
     }
 }
 
@@ -308,29 +433,41 @@ pub fn getrandom(out: *mut [u8]) -> usize ! IoError {
 /// the pid instead. That value is predictable and must not be used as a secret.
 pub fn getrandom_u64() -> u64 @noalloc {
     var buf: [8]u8 = [0_u8; 8];
-    var off: usize = 0_usize;
-    var tries: usize = 0_usize;
     let base = slice_mut_ptr(&mut buf);
-    while off < 8_usize && tries < 8_usize {
-        let rc = syscall3(sys_nr_getrandom(), base +% off.widen.[u64](), (8_usize - off).widen.[u64](), 0_u64);
-        if rc == EINTR {
+    comptime if @target_os() == .Windows {
+        var st: i32 = -1_i32;
+        raw {
+            st = BCryptGenRandom(0_u64, base, 8_u32, 2_u32);
+        }
+        if st >= 0_i32 {
+            let lo = read_le_u32(&buf, 0_usize).widen.[u64]();
+            let hi = read_le_u32(&buf, 4_usize).widen.[u64]();
+            return lo | (hi <<% 32_u64);
+        }
+    } else {
+        var off: usize = 0_usize;
+        var tries: usize = 0_usize;
+        while off < 8_usize && tries < 8_usize {
+            let rc = syscall3(sys_nr_getrandom(), base +% off.widen.[u64](), (8_usize - off).widen.[u64](), 0_u64);
+            if rc == EINTR {
+                tries = tries +% 1_usize;
+                continue;
+            }
+            if rc <= 0_i64 {
+                break;
+            }
+            let n = rc.bitcast.[u64]().trunc.[usize]();
+            if n > 8_usize - off {
+                break;
+            }
+            off = off +% n;
             tries = tries +% 1_usize;
-            continue;
         }
-        if rc <= 0_i64 {
-            break;
+        if off == 8_usize {
+            let lo = read_le_u32(&buf, 0_usize).widen.[u64]();
+            let hi = read_le_u32(&buf, 4_usize).widen.[u64]();
+            return lo | (hi <<% 32_u64);
         }
-        let n = rc.bitcast.[u64]().trunc.[usize]();
-        if n > 8_usize - off {
-            break;
-        }
-        off = off +% n;
-        tries = tries +% 1_usize;
-    }
-    if off == 8_usize {
-        let lo = read_le_u32(&buf, 0_usize).widen.[u64]();
-        let hi = read_le_u32(&buf, 4_usize).widen.[u64]();
-        return lo | (hi <<% 32_u64);
     }
     // Fallback when `getrandom` did not deliver eight bytes: mix the buffer address and the pid
     // with the SplitMix64 finalizer.
@@ -653,7 +790,11 @@ pub fn fork_raw() -> i32 @noalloc {
 /// Terminates the calling process immediately with the `exit_group` syscall, using `code` as the
 /// exit status. No user-space cleanup runs.
 pub fn exit_raw(code: i32) @noalloc {
-    _ = syscall1(sys_nr_exit_group(), code.widen.[i64]().bitcast.[u64]());
+    comptime if @target_os() == .Windows {
+        raw { ExitProcess(code.bitcast.[u32]()); }
+    } else {
+        _ = syscall1(sys_nr_exit_group(), code.widen.[i64]().bitcast.[u64]());
+    }
 }
 
 pub linear struct ChildProcess {
@@ -992,131 +1133,253 @@ pub fn spawn_argv_detached(
     if exe_path.len == 0_usize || exe_path.len >= 4096_usize || cwd.len >= 4096_usize {
         return false;
     }
-    var exe_c: [4096]u8 = [0_u8; 4096];
-    if !copy_cstr_no_nul(exe_path, &mut exe_c) {
-        return false;
-    }
-    var cwd_c: [4096]u8 = [0_u8; 4096];
-    if cwd.len > 0_usize && !copy_cstr_no_nul(cwd, &mut cwd_c) {
-        return false;
-    }
-
-    var argv_storage: [8192]u8 = [0_u8; 8192];
-    var argv_ptrs: [65]u64 = [0_u64; 65];
-    if argc == 0_usize || argv_nul_buf.len == 0_usize {
-        argv_ptrs[0_usize] = slice_ptr(&exe_c);
-        argv_ptrs[1_usize] = 0_u64;
-    } else {
-        let copy_len = if argv_nul_buf.len < 8191_usize { argv_nul_buf.len } else { 8191_usize };
-        var ci: usize = 0_usize;
-        while ci < copy_len {
-            argv_storage[ci] = argv_nul_buf[ci];
-            ci = ci +% 1_usize;
+    comptime if @target_os() == .Windows {
+        var cmd_u8: [8192]u8 = [0_u8; 8192];
+        var cpos: usize = 0_usize;
+        if argc == 0_usize || argv_nul_buf.len == 0_usize {
+            if !win_push_quoted_arg(exe_path, &mut cmd_u8, &mut cpos) {
+                return false;
+            }
+        } else {
+            var pos: usize = 0_usize;
+            var idx: usize = 0_usize;
+            let limit = if argc < 64_usize { argc } else { 64_usize };
+            while idx < limit && pos < argv_nul_buf.len {
+                var end = pos;
+                while end < argv_nul_buf.len && argv_nul_buf[end] != 0_u8 {
+                    end = end +% 1_usize;
+                }
+                if idx > 0_usize {
+                    if !win_push_byte(&mut cmd_u8, &mut cpos, b' ') { return false; }
+                }
+                let seg = if idx == 0_usize {
+                    exe_path
+                } else {
+                    argv_nul_buf.sub(pos, end) catch { return false; }
+                };
+                if !win_push_quoted_arg(seg, &mut cmd_u8, &mut cpos) {
+                    return false;
+                }
+                idx = idx +% 1_usize;
+                pos = end +% 1_usize;
+            }
         }
-        argv_storage[copy_len] = 0_u8;
-        let abase = slice_ptr(&argv_storage);
-        var pos: usize = 0_usize;
-        var idx: usize = 0_usize;
-        let limit = if argc < 64_usize { argc } else { 64_usize };
-        while idx < limit && pos < copy_len {
-            argv_ptrs[idx] = abase +% pos.widen.[u64]();
-            idx = idx +% 1_usize;
-            while pos < copy_len && argv_storage[pos] != 0_u8 {
+        if cpos >= 8192_usize {
+            return false;
+        }
+        cmd_u8[cpos] = 0_u8;
+
+        var cmd_w: [8192]u16 = [0_u16; 8192];
+        var cw_len: i32 = 0_i32;
+        raw {
+            cw_len = MultiByteToWideChar(65001_u32, 0_u32, slice_ptr(&cmd_u8), cpos.trunc.[i32](), u16_slice_mut_ptr(&mut cmd_w), 8191_i32);
+        }
+        if cw_len <= 0_i32 || cw_len >= 8192_i32 {
+            return false;
+        }
+        cmd_w[cw_len.bitcast.[u32]().widen.[usize]()] = 0_u16;
+
+        var cwd_w: [2048]u16 = [0_u16; 2048];
+        var cwd_ptr: u64 = 0_u64;
+        if cwd.len > 0_usize {
+            var dw: i32 = 0_i32;
+            raw {
+                dw = MultiByteToWideChar(65001_u32, 0_u32, slice_ptr(cwd), cwd.len.trunc.[i32](), u16_slice_mut_ptr(&mut cwd_w), 2047_i32);
+            }
+            if dw <= 0_i32 || dw >= 2048_i32 {
+                return false;
+            }
+            cwd_w[dw.bitcast.[u32]().widen.[usize]()] = 0_u16;
+            cwd_ptr = u16_slice_ptr(&cwd_w);
+        }
+
+        var si: [104]u8 = [0_u8; 104];
+        write_le_u32(&mut si, 0_usize, 104_u32);
+        var pi: [24]u8 = [0_u8; 24];
+        var ok: i32 = 0_i32;
+        raw {
+            // CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x00000200)
+            ok = CreateProcessW(
+                0_u64,
+                u16_slice_mut_ptr(&mut cmd_w),
+                0_u64,
+                0_u64,
+                0_i32,
+                0x08000200_u32,
+                0_u64,
+                cwd_ptr,
+                slice_mut_ptr(&mut si),
+                slice_mut_ptr(&mut pi),
+            );
+            if ok != 0_i32 {
+                let hproc = read_le_u32(&pi, 0_usize).widen.[u64]() | (read_le_u32(&pi, 4_usize).widen.[u64]() <<% 32_u64);
+                let hthr = read_le_u32(&pi, 8_usize).widen.[u64]() | (read_le_u32(&pi, 12_usize).widen.[u64]() <<% 32_u64);
+                if hthr != 0_u64 { _ = CloseHandle(hthr); }
+                if hproc != 0_u64 { _ = CloseHandle(hproc); }
+            }
+        }
+        return ok != 0_i32;
+    } else {
+        var exe_c: [4096]u8 = [0_u8; 4096];
+        if !copy_cstr_no_nul(exe_path, &mut exe_c) {
+            return false;
+        }
+        var cwd_c: [4096]u8 = [0_u8; 4096];
+        if cwd.len > 0_usize && !copy_cstr_no_nul(cwd, &mut cwd_c) {
+            return false;
+        }
+
+        var argv_storage: [8192]u8 = [0_u8; 8192];
+        var argv_ptrs: [65]u64 = [0_u64; 65];
+        if argc == 0_usize || argv_nul_buf.len == 0_usize {
+            argv_ptrs[0_usize] = slice_ptr(&exe_c);
+            argv_ptrs[1_usize] = 0_u64;
+        } else {
+            let copy_len = if argv_nul_buf.len < 8191_usize { argv_nul_buf.len } else { 8191_usize };
+            var ci: usize = 0_usize;
+            while ci < copy_len {
+                argv_storage[ci] = argv_nul_buf[ci];
+                ci = ci +% 1_usize;
+            }
+            argv_storage[copy_len] = 0_u8;
+            let abase = slice_ptr(&argv_storage);
+            var pos: usize = 0_usize;
+            var idx: usize = 0_usize;
+            let limit = if argc < 64_usize { argc } else { 64_usize };
+            while idx < limit && pos < copy_len {
+                argv_ptrs[idx] = abase +% pos.widen.[u64]();
+                idx = idx +% 1_usize;
+                while pos < copy_len && argv_storage[pos] != 0_u8 {
+                    pos = pos +% 1_usize;
+                }
                 pos = pos +% 1_usize;
             }
-            pos = pos +% 1_usize;
+            if idx == 0_usize {
+                argv_ptrs[0_usize] = slice_ptr(&exe_c);
+                idx = 1_usize;
+            }
+            argv_ptrs[idx] = 0_u64;
         }
-        if idx == 0_usize {
-            argv_ptrs[0_usize] = slice_ptr(&exe_c);
-            idx = 1_usize;
-        }
-        argv_ptrs[idx] = 0_u64;
-    }
 
-    var env_buf: [16384]u8 = [0_u8; 16384];
-    var env_ptrs: [256]u64 = [0_u64; 256];
-    _ = snapshot_current_env(&mut env_buf, &mut env_ptrs);
+        var env_buf: [16384]u8 = [0_u8; 16384];
+        var env_ptrs: [256]u64 = [0_u64; 256];
+        _ = snapshot_current_env(&mut env_buf, &mut env_ptrs);
 
-    let pipe_res = pipe2_cloexec() catch {
-        return false;
-    };
-    let (err_r, err_w) = pipe_res;
+        let pipe_res = pipe2_cloexec() catch {
+            return false;
+        };
+        let (err_r, err_w) = pipe_res;
 
-    let mid_rc = syscall5(sys_nr_clone(), SIGCHLD.widen.[i64]().bitcast.[u64](), 0_u64, 0_u64, 0_u64, 0_u64);
-    if mid_rc < 0_i64 {
-        close_fd(err_r);
-        close_fd(err_w);
-        return false;
-    }
-
-    if mid_rc == 0_i64 {
-        // Intermediate child: `setsid`, fork the grandchild and exit at once, which detaches the
-        // grandchild from the caller.
-        close_fd(err_r);
-        _ = syscall0(sys_nr_setsid());
-        let gc_rc = syscall5(sys_nr_clone(), SIGCHLD.widen.[i64]().bitcast.[u64](), 0_u64, 0_u64, 0_u64, 0_u64);
-        if gc_rc < 0_i64 {
-            write_err_pipe(err_w, gc_rc);
+        let mid_rc = syscall5(sys_nr_clone(), SIGCHLD.widen.[i64]().bitcast.[u64](), 0_u64, 0_u64, 0_u64, 0_u64);
+        if mid_rc < 0_i64 {
+            close_fd(err_r);
             close_fd(err_w);
-            exit_raw(127_i32);
-        }
-        if gc_rc > 0_i64 {
-            close_fd(err_w);
-            exit_raw(0_i32);
+            return false;
         }
 
-        // Grandchild: keep the error pipe's write end at fd 3 with `FD_CLOEXEC`, so a successful
-        // `execve` closes it, then point stdio at `/dev/null`.
-        if err_w != 3_i32 {
-            let dup_err = syscall3(sys_nr_dup3(), fd_u64(err_w), 3_u64, O_CLOEXEC);
-            if dup_err < 0_i64 {
-                write_err_pipe(err_w, dup_err);
+        if mid_rc == 0_i64 {
+            // Intermediate child: `setsid`, fork the grandchild and exit at once, which detaches the
+            // grandchild from the caller.
+            close_fd(err_r);
+            _ = syscall0(sys_nr_setsid());
+            let gc_rc = syscall5(sys_nr_clone(), SIGCHLD.widen.[i64]().bitcast.[u64](), 0_u64, 0_u64, 0_u64, 0_u64);
+            if gc_rc < 0_i64 {
+                write_err_pipe(err_w, gc_rc);
                 close_fd(err_w);
                 exit_raw(127_i32);
             }
-            close_fd(err_w);
-        }
-        _ = syscall3(sys_nr_fcntl(), 3_u64, F_SETFD, FD_CLOEXEC);
-
-        var devnull: [16]u8 = [0_u8; 16];
-        let dn = "/dev/null".as_bytes();
-        var di: usize = 0_usize;
-        while di < dn.len && di < 15_usize {
-            devnull[di] = dn[di];
-            di = di +% 1_usize;
-        }
-        devnull[di] = 0_u8;
-        let dn_rc = syscall4(sys_nr_openat(), AT_FDCWD, slice_ptr(&devnull), O_RDWR | O_CLOEXEC, 0_u64);
-        if dn_rc >= 0_i64 {
-            let dn_fd = dn_rc.trunc.[i32]();
-            if dn_fd != 0_i32 { _ = syscall3(sys_nr_dup3(), fd_u64(dn_fd), 0_u64, 0_u64); }
-            if dn_fd != 1_i32 { _ = syscall3(sys_nr_dup3(), fd_u64(dn_fd), 1_u64, 0_u64); }
-            if dn_fd != 2_i32 { _ = syscall3(sys_nr_dup3(), fd_u64(dn_fd), 2_u64, 0_u64); }
-            if dn_fd <= 2_i32 {
-                _ = syscall3(sys_nr_fcntl(), fd_u64(dn_fd), F_SETFD, 0_u64);
-            } else if dn_fd != 3_i32 {
-                close_fd(dn_fd);
+            if gc_rc > 0_i64 {
+                close_fd(err_w);
+                exit_raw(0_i32);
             }
+
+            // Grandchild: keep the error pipe's write end at fd 3 with `FD_CLOEXEC`, so a successful
+            // `execve` closes it, then point stdio at `/dev/null`.
+            if err_w != 3_i32 {
+                let dup_err = syscall3(sys_nr_dup3(), fd_u64(err_w), 3_u64, O_CLOEXEC);
+                if dup_err < 0_i64 {
+                    write_err_pipe(err_w, dup_err);
+                    close_fd(err_w);
+                    exit_raw(127_i32);
+                }
+                close_fd(err_w);
+            }
+            _ = syscall3(sys_nr_fcntl(), 3_u64, F_SETFD, FD_CLOEXEC);
+
+            var devnull: [16]u8 = [0_u8; 16];
+            let dn = "/dev/null".as_bytes();
+            var di: usize = 0_usize;
+            while di < dn.len && di < 15_usize {
+                devnull[di] = dn[di];
+                di = di +% 1_usize;
+            }
+            devnull[di] = 0_u8;
+            let dn_rc = syscall4(sys_nr_openat(), AT_FDCWD, slice_ptr(&devnull), O_RDWR | O_CLOEXEC, 0_u64);
+            if dn_rc >= 0_i64 {
+                let dn_fd = dn_rc.trunc.[i32]();
+                if dn_fd != 0_i32 { _ = syscall3(sys_nr_dup3(), fd_u64(dn_fd), 0_u64, 0_u64); }
+                if dn_fd != 1_i32 { _ = syscall3(sys_nr_dup3(), fd_u64(dn_fd), 1_u64, 0_u64); }
+                if dn_fd != 2_i32 { _ = syscall3(sys_nr_dup3(), fd_u64(dn_fd), 2_u64, 0_u64); }
+                if dn_fd <= 2_i32 {
+                    _ = syscall3(sys_nr_fcntl(), fd_u64(dn_fd), F_SETFD, 0_u64);
+                } else if dn_fd != 3_i32 {
+                    close_fd(dn_fd);
+                }
+            }
+
+            close_fds_from(4_u32);
+            reset_child_signals();
+
+            if cwd.len > 0_usize {
+                _ = syscall1(sys_nr_chdir(), slice_ptr(&cwd_c));
+            }
+            let erc = syscall3(sys_nr_execve(), slice_ptr(&exe_c), u64_slice_ptr(&argv_ptrs), u64_slice_ptr(&env_ptrs));
+            write_err_pipe(3_i32, erc);
+            close_fd(3_i32);
+            exit_raw(127_i32);
         }
 
-        close_fds_from(4_u32);
-        reset_child_signals();
-
-        if cwd.len > 0_usize {
-            _ = syscall1(sys_nr_chdir(), slice_ptr(&cwd_c));
-        }
-        let erc = syscall3(sys_nr_execve(), slice_ptr(&exe_c), u64_slice_ptr(&argv_ptrs), u64_slice_ptr(&env_ptrs));
-        write_err_pipe(3_i32, erc);
-        close_fd(3_i32);
-        exit_raw(127_i32);
+        // Parent: close the write end so that EOF is visible, reap the intermediate child, then read
+        // the grandchild's exec status.
+        close_fd(err_w);
+        _ = wait_pid_blocking(mid_rc.trunc.[i32]());
+        var child_err: u32 = 0_u32;
+        let failed = read_err_pipe(err_r, &mut child_err);
+        close_fd(err_r);
+        return !failed;
     }
+}
 
-    // Parent: close the write end so that EOF is visible, reap the intermediate child, then read
-    // the grandchild's exec status.
-    close_fd(err_w);
-    _ = wait_pid_blocking(mid_rc.trunc.[i32]());
-    var child_err: u32 = 0_u32;
-    let failed = read_err_pipe(err_r, &mut child_err);
-    close_fd(err_r);
-    return !failed;
+/// Opens a URL or a directory with the Windows shell (`ShellExecuteW`). Returns false on other systems.
+/// The caller must check `target` first: it must not contain shell metacharacters or zero bytes.
+pub fn shell_open(target: *[u8]) -> bool @noalloc {
+    if target.len == 0_usize || target.len > 2040_usize {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < target.len {
+        if target[i] < 32_u8 {
+            return false;
+        }
+        i = i +% 1_usize;
+    }
+    comptime if @target_os() == .Windows {
+        let verb: [5]u16 = [0x6F_u16, 0x70_u16, 0x65_u16, 0x6E_u16, 0_u16]; // "open\0"
+        var wtarget: [2048]u16 = [0_u16; 2048];
+        var wlen: i32 = 0_i32;
+        raw {
+            wlen = MultiByteToWideChar(65001_u32, 0_u32, slice_ptr(target), target.len.trunc.[i32](), u16_slice_mut_ptr(&mut wtarget), 2047_i32);
+        }
+        if wlen <= 0_i32 || wlen >= 2048_i32 {
+            return false;
+        }
+        wtarget[wlen.bitcast.[u32]().widen.[usize]()] = 0_u16;
+        var rc: u64 = 0_u64;
+        raw {
+            rc = ShellExecuteW(0_u64, u16_slice_ptr(&verb), u16_slice_ptr(&wtarget), 0_u64, 0_u64, 1_i32);
+        }
+        return rc > 32_u64;
+    } else {
+        return false;
+    }
 }

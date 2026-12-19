@@ -15,8 +15,42 @@ import core.math;
 extern "C" fn eon_rt_mt_enter();
 extern "C" fn eon_rt_mt_leave();
 extern "C" fn eon_rt_tcb_flush_on_exit();
+extern "C" fn eon_rt_win64_set_tcb(tcb_ptr: u64);
 extern "C" fn pthread_create(tid: *mut u64, attr: u64, start: u64, arg: u64) -> i32;
 extern "C" fn pthread_join(tid: u64, retval: u64) -> i32;
+extern "C" fn CreateThread(sec: u64, stack_size: usize, start_fn: u64, param: u64, flags: u32, tid_out: *mut u32) -> u64;
+extern "C" fn WaitForSingleObject(h: u64, ms: u32) -> u32;
+extern "C" fn CloseHandle(h: u64) -> i32;
+extern "C" fn GetCurrentProcess() -> u64;
+extern "C" fn GetCurrentThread() -> u64;
+extern "C" fn GetProcessAffinityMask(hproc: u64, proc_mask: *mut u64, sys_mask: *mut u64) -> i32;
+extern "C" fn LoadLibraryA(name: u64) -> u64;
+extern "C" fn GetProcAddress(hmod: u64, sym: u64) -> u64;
+
+const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x00010000_u32;
+const WIN_THREAD_STACK_RESERVE: usize = 8388608_usize; // 8 MiB matching Linux & PE main thread
+
+@naked
+fn u16_slice_addr(_s: *[u16]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn win64_call2(_fp: u64, _a0: u64, _a1: u64) -> u64 @noalloc {
+    comptime if @target_os() == .Windows && @target_arch() == .X86_64 {
+        raw {
+            asm("mov rax, rdi; mov rcx, rsi; push r11; push r11; push r11; push r11; push r11; call rax; pop r11; pop r11; pop r11; pop r11; pop r11; ret", options(noreturn));
+        }
+    } else {
+        raw { asm("ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
 
 const SYS_ARCH_PRCTL: u64 = 158_u64;
 const ARCH_SET_GS: u64 = 0x1001_u64;
@@ -175,6 +209,8 @@ pub fn eon_std_thread_trampoline(raw_box: u64) -> u64 {
         tcb[1_usize] = bx.*.thread_id;
         comptime if @target_os() == .Linux && @target_arch() == .X86_64 {
             _ = thr_syscall2(SYS_ARCH_PRCTL, ARCH_SET_GS, tcb_addr);
+        } else comptime if @target_os() == .Windows && @target_arch() == .X86_64 {
+            eon_rt_win64_set_tcb(tcb_addr);
         }
         bx.*.started.store(1_u32, .Release);
     }
@@ -190,6 +226,12 @@ pub fn eon_std_thread_trampoline(raw_box: u64) -> u64 {
             _ = thr_syscall2(SYS_ARCH_PRCTL, ARCH_SET_GS, 0_u64);
             eon_rt_mt_leave();
         }
+    } else comptime if @target_os() == .Windows && @target_arch() == .X86_64 {
+        raw {
+            eon_rt_tcb_flush_on_exit();
+            eon_rt_win64_set_tcb(0_u64);
+            eon_rt_mt_leave();
+        }
     }
     return ret;
 }
@@ -200,11 +242,10 @@ pub linear struct ThreadHandle {
 }
 
 impl ThreadHandle {
-    /// Starts an OS thread with `pthread_create` that calls `entry_fn(arg)`, where `entry_fn` is
-    /// the address of a function taking and returning a `u64`. `thread_id` is stored in slot 1 of
-    /// the new thread's TCB. Busy-waits until the new thread has read its startup block and, on
-    /// x86_64 Linux, bound its `%gs` TCB. Fails with `.Other` if `pthread_create` fails or the
-    /// target is not Linux. Pass the returned handle to `join`.
+    /// Starts an OS thread with `pthread_create` (Linux) or `CreateThread` (Windows) that calls
+    /// `entry_fn(arg)`, where `entry_fn` is the address of a function taking and returning a `u64`.
+    /// `thread_id` is stored in slot 1 of the new thread's TCB. Busy-waits until the new thread
+    /// has read its startup block and bound its per-thread TCB. Pass the returned handle to `join`.
     pub fn spawn(entry_fn: u64, arg: u64, thread_id: u64) -> ThreadHandle ! IoError {
         var bx = ThreadStartBox.new(entry_fn, arg, thread_id);
         let bx_addr = start_box_addr(&mut bx);
@@ -230,6 +271,26 @@ impl ThreadHandle {
                 sync.cpu_relax();
             }
             return ThreadHandle.{ tid: tid, active: true };
+        } else comptime if @target_os() == .Windows {
+            let _ = rc;
+            var win_tid: u32 = 0_u32;
+            var h: u64 = 0_u64;
+            raw {
+                comptime if @target_arch() == .X86_64 {
+                    eon_rt_mt_enter();
+                }
+                h = CreateThread(0_u64, WIN_THREAD_STACK_RESERVE, tramp_addr, bx_addr, STACK_SIZE_PARAM_IS_A_RESERVATION, &mut win_tid);
+            }
+            if h == 0_u64 {
+                comptime if @target_arch() == .X86_64 {
+                    raw { eon_rt_mt_leave(); }
+                }
+                return .Other;
+            }
+            while bx.started.load(.Acquire) == 0_u32 {
+                sync.cpu_relax();
+            }
+            return ThreadHandle.{ tid: h, active: true };
         } else {
             return .Other;
         }
@@ -242,14 +303,17 @@ impl ThreadHandle {
                 raw {
                     _ = pthread_join(tid, 0_u64);
                 }
+            } else comptime if @target_os() == .Windows {
+                raw {
+                    _ = WaitForSingleObject(tid, 0xFFFFFFFF_u32);
+                    _ = CloseHandle(tid);
+                }
             }
         }
     }
 }
 
-/// Sets the calling thread's name with `prctl(PR_SET_NAME)`, truncated to the Linux limit of 15
-/// bytes. The name is visible in tools such as `perf` and `htop`. Errors are ignored, and nothing
-/// happens on other targets.
+/// Sets the calling thread's name (`prctl(PR_SET_NAME)` on Linux, `SetThreadDescription` on Windows).
 pub fn set_current_name(name: *str) {
     comptime if @target_os() == .Linux {
         var buf: [16]u8 = [0_u8; 16];
@@ -262,12 +326,44 @@ pub fn set_current_name(name: *str) {
         }
         buf[n] = 0_u8;
         _ = thr_syscall2(sys_nr_prctl(), PR_SET_NAME, u8_slice_addr(&buf));
+    } else comptime if @target_os() == .Windows {
+        var k32: [16]u8 = [0_u8; 16];
+        let ks = "kernel32.dll".as_bytes();
+        var ki: usize = 0_usize;
+        while ki < ks.len && ki < 15_usize {
+            k32[ki] = ks[ki];
+            ki = ki +% 1_usize;
+        }
+        var sym: [32]u8 = [0_u8; 32];
+        let ss = "SetThreadDescription".as_bytes();
+        var si: usize = 0_usize;
+        while si < ss.len && si < 31_usize {
+            sym[si] = ss[si];
+            si = si +% 1_usize;
+        }
+        var wname: [64]u16 = [0_u16; 64];
+        let src = name.as_bytes();
+        let lim = if src.len < 63_usize { src.len } else { 63_usize };
+        var wi: usize = 0_usize;
+        while wi < lim {
+            wname[wi] = src[wi].widen.[u16]();
+            wi = wi +% 1_usize;
+        }
+        wname[lim] = 0_u16;
+        raw {
+            let hmod = LoadLibraryA(u8_slice_addr(&k32));
+            if hmod != 0_u64 {
+                let fp = GetProcAddress(hmod, u8_slice_addr(&sym));
+                if fp != 0_u64 {
+                    _ = win64_call2(fp, GetCurrentThread(), u16_slice_addr(&wname));
+                }
+            }
+        }
     }
 }
 
 /// Returns the number of CPUs in the calling thread's affinity mask. Returns `1` if the mask cannot
-/// be read or is larger than 1024 bits. It reflects Linux placement restrictions only and ignores
-/// time quotas.
+/// be read or is larger than 1024 bits.
 pub fn available_parallelism() -> u32 @noalloc {
     comptime if @target_os() == .Linux {
         var mask: [16]u64 = [0_u64; 16];
@@ -281,6 +377,18 @@ pub fn available_parallelism() -> u32 @noalloc {
         }
         if n == 0_u32 { return 1_u32; }
         return n;
+    } else comptime if @target_os() == .Windows {
+        var pm: u64 = 0_u64;
+        var sm: u64 = 0_u64;
+        var ok: i32 = 0_i32;
+        raw {
+            ok = GetProcessAffinityMask(GetCurrentProcess(), &mut pm, &mut sm);
+        }
+        if ok == 0_i32 || pm == 0_u64 {
+            return 1_u32;
+        }
+        let cnt = math.popcnt_u64(pm).trunc.[u32]();
+        return if cnt == 0_u32 { 1_u32 } else { cnt };
     } else {
         return 1_u32;
     }

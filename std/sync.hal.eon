@@ -54,6 +54,22 @@ extern "C" struct FutexTimespec {
     tv_nsec: i64;
 }
 
+extern "C" fn WaitOnAddress(addr: u64, cmp: u64, size: usize, ms: u32) -> i32;
+extern "C" fn WakeByAddressSingle(addr: u64);
+extern "C" fn WakeByAddressAll(addr: u64);
+extern "C" fn GetLastError() -> u32;
+extern "C" fn eon_rt_now_ns() -> u64;
+
+@naked
+fn u32_ptr_noalloc(_p: *u32) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
 @naked
 fn syscall2(_nr: u64, _a1: u64, _a2: u64) -> i64 @noalloc {
     comptime if @target_arch() == .AArch64 {
@@ -251,14 +267,20 @@ fn sat_mul_u64(a: u64, b: u64) -> u64 @noalloc {
 }
 
 fn monotonic_now_ns() -> u64 @noalloc {
-    var ts = FutexTimespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
-    let rc = syscall2(sys_nr_clock_gettime(), CLOCK_MONOTONIC, futex_timespec_mut_addr(&mut ts));
-    if rc < 0_i64 {
-        return 0_u64;
+    comptime if @target_os() == .Windows {
+        var ns: u64 = 0_u64;
+        raw { ns = eon_rt_now_ns(); }
+        return ns;
+    } else {
+        var ts = FutexTimespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
+        let rc = syscall2(sys_nr_clock_gettime(), CLOCK_MONOTONIC, futex_timespec_mut_addr(&mut ts));
+        if rc < 0_i64 {
+            return 0_u64;
+        }
+        let sec = if ts.tv_sec > 0_i64 { ts.tv_sec.bitcast.[u64]() } else { 0_u64 };
+        let nsec = if ts.tv_nsec > 0_i64 { ts.tv_nsec.bitcast.[u64]() } else { 0_u64 };
+        return sat_add_u64(sat_mul_u64(sec, 1000000000_u64), nsec);
     }
-    let sec = if ts.tv_sec > 0_i64 { ts.tv_sec.bitcast.[u64]() } else { 0_u64 };
-    let nsec = if ts.tv_nsec > 0_i64 { ts.tv_nsec.bitcast.[u64]() } else { 0_u64 };
-    return sat_add_u64(sat_mul_u64(sec, 1000000000_u64), nsec);
 }
 
 /// Blocks the calling thread in the kernel until woken, if `word.* == expected` when the call is
@@ -267,15 +289,22 @@ fn monotonic_now_ns() -> u64 @noalloc {
 /// and callers must re-check their condition in a loop. The futex is process-private
 /// (`FUTEX_WAIT_PRIVATE`).
 pub fn futex_wait(word: *Atomic[u32], expected: u32) @noalloc {
-    _ = syscall6(
-        sys_nr_futex(),
-        atomic_u32_addr(word),
-        FUTEX_WAIT_PRIVATE,
-        expected.widen.[u64](),
-        0_u64,
-        0_u64,
-        0_u64,
-    );
+    comptime if @target_os() == .Windows {
+        let exp = expected;
+        raw {
+            _ = WaitOnAddress(atomic_u32_addr(word), u32_ptr_noalloc(&exp), 4_usize, 0xFFFFFFFF_u32);
+        }
+    } else {
+        _ = syscall6(
+            sys_nr_futex(),
+            atomic_u32_addr(word),
+            FUTEX_WAIT_PRIVATE,
+            expected.widen.[u64](),
+            0_u64,
+            0_u64,
+            0_u64,
+        );
+    }
 }
 
 /// Like `futex_wait`, but gives up after `timeout_ms` milliseconds. After an `EINTR` interruption
@@ -284,46 +313,77 @@ pub fn futex_wait(word: *Atomic[u32], expected: u32) @noalloc {
 /// Returns `false` if the wait timed out (`ETIMEDOUT`, or the deadline passed during an
 /// interruption). Returns `true` otherwise: woken, value already different, or a spurious wakeup.
 pub fn futex_wait_timeout_ms(word: *Atomic[u32], expected: u32, timeout_ms: u64) -> bool @noalloc {
-    let deadline_ns = sat_add_u64(monotonic_now_ns(), sat_mul_u64(timeout_ms, 1000000_u64));
-    var rem_ns = sat_mul_u64(timeout_ms, 1000000_u64);
-    loop {
-        let ts = FutexTimespec.{
-            tv_sec: (rem_ns / 1000000000_u64).bitcast.[i64](),
-            tv_nsec: (rem_ns % 1000000000_u64).bitcast.[i64](),
-        };
-        let rc = syscall6(
-            sys_nr_futex(),
-            atomic_u32_addr(word),
-            FUTEX_WAIT_PRIVATE,
-            expected.widen.[u64](),
-            futex_timespec_addr(&ts),
-            0_u64,
-            0_u64,
-        );
-        if rc == EINTR {
-            let now = monotonic_now_ns();
-            if now >= deadline_ns {
-                return false;
+    comptime if @target_os() == .Windows {
+        let exp = expected;
+        let ms: u32 = if timeout_ms >= 0xFFFFFFFE_u64 { 0xFFFFFFFE_u32 } else { timeout_ms.trunc.[u32]() };
+        var ok: i32 = 0_i32;
+        var err: u32 = 0_u32;
+        raw {
+            ok = WaitOnAddress(atomic_u32_addr(word), u32_ptr_noalloc(&exp), 4_usize, ms);
+            if ok == 0_i32 {
+                err = GetLastError();
             }
-            rem_ns = deadline_ns - now;
-            continue;
         }
-        return rc != ETIMEDOUT;
+        if ok != 0_i32 {
+            return true;
+        }
+        // ERROR_TIMEOUT = 1460
+        return err != 1460_u32;
+    } else {
+        let deadline_ns = sat_add_u64(monotonic_now_ns(), sat_mul_u64(timeout_ms, 1000000_u64));
+        var rem_ns = sat_mul_u64(timeout_ms, 1000000_u64);
+        loop {
+            let ts = FutexTimespec.{
+                tv_sec: (rem_ns / 1000000000_u64).bitcast.[i64](),
+                tv_nsec: (rem_ns % 1000000000_u64).bitcast.[i64](),
+            };
+            let rc = syscall6(
+                sys_nr_futex(),
+                atomic_u32_addr(word),
+                FUTEX_WAIT_PRIVATE,
+                expected.widen.[u64](),
+                futex_timespec_addr(&ts),
+                0_u64,
+                0_u64,
+            );
+            if rc == EINTR {
+                let now = monotonic_now_ns();
+                if now >= deadline_ns {
+                    return false;
+                }
+                rem_ns = deadline_ns - now;
+                continue;
+            }
+            return rc != ETIMEDOUT;
+        }
     }
 }
 
 /// Wakes at most `count` threads waiting on `word`. Returns the number of threads woken, or a
 /// negative errno.
 pub fn futex_wake(word: *Atomic[u32], count: u32) -> i64 @noalloc {
-    return syscall6(
-        sys_nr_futex(),
-        atomic_u32_addr(word),
-        FUTEX_WAKE_PRIVATE,
-        count.widen.[u64](),
-        0_u64,
-        0_u64,
-        0_u64,
-    );
+    comptime if @target_os() == .Windows {
+        if count == 0_u32 {
+            return 0_i64;
+        }
+        let addr = atomic_u32_addr(word);
+        if count == 1_u32 {
+            raw { WakeByAddressSingle(addr); }
+            return 1_i64;
+        }
+        raw { WakeByAddressAll(addr); }
+        return count.widen.[i64]();
+    } else {
+        return syscall6(
+            sys_nr_futex(),
+            atomic_u32_addr(word),
+            FUTEX_WAKE_PRIVATE,
+            count.widen.[u64](),
+            0_u64,
+            0_u64,
+            0_u64,
+        );
+    }
 }
 
 // Mutex
