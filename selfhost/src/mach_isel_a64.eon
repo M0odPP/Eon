@@ -505,11 +505,11 @@ fn f32_bits_to_f16_bits(bits: u32) -> u16 {
 }
 
 // ============================================================================
-// Section 2: Optimized SSA EIR -> `MachFunc` ISel for AArch64 (`--release`)
+// Section 2: Instruction selection for release builds
 // ============================================================================
-// Lowers pure scalar/FP/control-flow/call SSA functions into `mach_ir.MachFunc`
-// targeting `TargetRegFile.aarch64_aapcs64()`, unlocking shared `mach_regalloc`
-// (26 GPRs + 30 FP/NEON regs) and `mach_opt_a64` peephole + emission!
+// Lowers functions with scalars, floats, control flow and calls to `mach_ir.MachFunc`. They then go
+// through the shared register allocator (`mach_regalloc`, with 26 integer and 30 vector registers)
+// and `mach_opt_a64`.
 
 fn is_fast_scalar_int_ty(env: *types.TypeEnv, ty: types.TyId) -> bool {
     let n = env.get(ty);
@@ -1077,9 +1077,9 @@ fn a64_lower_term_to_mach(
     return;
 }
 
-/// Attempts to lower an EIR function cleanly into `mach_ir.MachFunc` for AArch64.
-/// Returns `true` if eligible and lowered completely; returns `false` to fall back
-/// to the 100%-EIR-coverage `compile_fn_a64_direct`.
+/// Lowers an EIR function to `mach_ir.MachFunc`. Returns `false` if the function uses something
+/// that is not supported here. The caller then uses `compile_fn_a64_direct`, which supports all of
+/// EIR.
 pub fn try_lower_eir_to_mach_a64(
     alloc: *mut AllocCap,
     eir_prog: *eir.EirProgram,
@@ -1200,9 +1200,9 @@ pub fn try_lower_eir_to_mach_a64(
 }
 
 // ============================================================================
-// Section 3: Complete 100%-EIR AArch64 Direct Codegen (Frame & Linear Scan)
+// Section 3: Direct code generation for all of EIR
 // ============================================================================
-// Uses X19..X26 (8 callee-saved GPRs!) for scalar SSA values, X29=FP, X30=LR,
+// Uses X19..X26 (8 callee-saved registers) for scalar SSA values, X29=FP, X30=LR,
 // SP=16B-aligned stack, X8=ErrorUnion tag channel, X0..X7/V0..V7=ABI args,
 // X9..X15=scratch temps, X16/X17=assembler addressing scratch.
 
@@ -1595,8 +1595,9 @@ fn plan_a64_direct_frame(
     while v_i < nvals && v_i < dp_ro.len && v_i < ep_ro.len {
         let ty = eir_prog.fn_val_ty(fn_id, v_i.trunc.[u32]());
         if is_scalar_reg_cand(ty, env) && !need_addr.test(v_i) && dp_ro[v_i] != 0xFFFFFFFF_u32 && blks.len <= 1_usize {
-            // Single-block functions get exact live-range linear scan in X19..X26!
-            // Multi-block functions with loops keep SSA values safely on stack (or use fast MachIR path with full CFG liveness!).
+            // Functions with one block keep their values in X19..X26 (linear scan over exact live
+            // ranges). Functions with loops keep them on the stack, unless they went through
+            // MachIR.
             try cands.push(alloc, A64LiveIv.{ val: v_i.trunc.[u32](), start: dp_ro[v_i], end: ep_ro[v_i] });
         }
         v_i = v_i +% 1_usize;
@@ -1833,7 +1834,7 @@ fn cg_record_line(alloc: *mut AllocCap, cg: *mut A64Cg, sm: *span.SourceMap, sp:
 }
 
 /// Copies `size` bytes from `[src_base + src_disp]` to `[dst_base + dst_disp]`.
-/// Preserves `X0..X7`, `X9..X12`, `X19..X28`; uses ONLY `X13`, `X14`, `X15`, `X16`, `X17`!
+/// Preserves `X0..X7`, `X9..X12`, `X19..X28`; uses only `X13`, `X14`, `X15`, `X16`, `X17`.
 fn cg_copy_mem(
     alloc: *mut AllocCap,
     cg: *mut A64Cg,
@@ -2473,14 +2474,14 @@ fn cg_receive_params(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *eir.EirPro
     if cg.is_naked { return; }
     var gp_i: usize = 0_usize;
     var flt_i: usize = 0_usize;
-    var stk_off: i32 = 16_i32; // Caller overflow args live at [X29 + 16]!
+    var stk_off: i32 = 16_i32; // Further arguments start at [X29 + 16].
 
     if cg.frame.has_sret {
         if cg.is_export_c {
             // AAPCS64 C ABI passes sret pointer in X8
             try cg.buf.store_mem(alloc, a64_asm.X29_FP, cg.frame.sret_off, a64_asm.X8, 8_u8, a64_asm.X16);
         } else {
-            // EonCall passes sret pointer in X0 (keeping X8 exclusively for ErrorUnion!)
+            // EonCall passes sret pointer in X0 (keeping X8 exclusively for ErrorUnion).
             try cg.buf.store_mem(alloc, a64_asm.X29_FP, cg.frame.sret_off, a64_asm.X0, 8_u8, a64_asm.X16);
             gp_i = 1_usize;
         }
@@ -2535,7 +2536,7 @@ fn cg_receive_params(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *eir.EirPro
             .ByPtr => {
                 let dst_off = cg_val_off(cg, pv);
                 if let r = a64_gp_arg(gp_i) {
-                    // cg_copy_mem preserves X0..X7 completely!
+                    // cg_copy_mem preserves X0..X7 completely.
                     try cg_copy_mem(alloc, cg, a64_asm.X29_FP, dst_off, r, 0_i32, lay.size);
                     gp_i = gp_i +% 1_usize;
                 } else {
@@ -2930,7 +2931,7 @@ fn cg_emit_binary_vec(alloc: *mut AllocCap, cg: *mut A64Cg, env: *types.TypeEnv,
     let loff = cg_val_off(cg, lhs);
     let roff = cg_val_off(cg, rhs);
 
-    // NEON 128-bit packed fast path for f32x4 and f64x2!
+    // NEON 128-bit packed fast path for f32x4 and f64x2.
     if en.kind == .Float && ((en.u8_val == 32_u8 && lanes == 4_usize) || (en.u8_val == 64_u8 && lanes == 2_usize)) {
         let is64 = en.u8_val == 64_u8;
         if op == .Add || op == .Sub || op == .Mul || op == .Div {
@@ -3033,7 +3034,7 @@ fn cg_emit_binary_checked(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *eir.E
     } else if bits < 64_u8 {
         if !signed && op == .SubCheck {
             try cg.buf.sub_rr(alloc, true, true, a64_asm.X0, a64_asm.X0, a64_asm.X1);
-            try cg.buf.b_cond_label(alloc, .Cc, l_ovf); // ARM64: C=0 means borrow/underflow!
+            try cg.buf.b_cond_label(alloc, .Cc, l_ovf); // On AArch64, C=0 means a borrow.
         } else {
             match op {
                 .AddCheck => { try cg.buf.add_rr(alloc, true, false, a64_asm.X0, a64_asm.X0, a64_asm.X1); }
@@ -3838,7 +3839,7 @@ fn cg_emit_call(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *eir.EirProgram,
         pi = pi +% 1_usize;
     }
 
-    // 2. Register args (all sources are on stack or callee-saved X19..X26, never X0..X7!)
+    // 2. Register args (all sources are on stack or callee-saved X19..X26, never X0..X7).
     pi = 0_usize;
     while pi < ps.len {
         let s = ps[pi];
@@ -3907,12 +3908,12 @@ fn cg_emit_call(alloc: *mut AllocCap, cg: *mut A64Cg, eir_prog: *eir.EirProgram,
         .FnPtr => { try cg.buf.blr(alloc, a64_asm.X9); }
     }
 
-    // 5. Restore SP (does not touch X0, X1, X8, V0!)
+    // 5. Restore SP (does not touch X0, X1, X8, V0).
     if aligned_stk > 0_usize {
         try cg.buf.add_signed_imm(alloc, a64_asm.SP, a64_asm.SP, aligned_stk.widen.[u64]().bitcast.[i64](), a64_asm.X16);
     }
 
-    // 6. Capture return value (ErrorUnion uses X8 == 0 Ok / X8 != 0 Err!)
+    // 6. Capture return value (ErrorUnion uses X8 == 0 Ok / X8 != 0 Err).
     if dst != eir.EIR_NONE {
         let lay = env.x64_layout(ret_ty);
         match rc.kind {

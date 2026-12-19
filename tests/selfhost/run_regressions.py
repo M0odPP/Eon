@@ -38,7 +38,7 @@ def test_emi_invalidation(eonc: str):
     """Changed sources, damaged or missing cache files and changed options must cause a rebuild."""
     with tempfile.TemporaryDirectory(prefix="eon_emi_reg_") as td:
         td_p = Path(td)
-        # Create isolated project with local core/ + std/ copy so we can mutate a transitive core module!
+        # A project with its own copy of core/ and std/, so that a core module can be changed
         shutil.copytree(ROOT / "core", td_p / "core")
         shutil.copytree(ROOT / "std", td_p / "std")
         # Add a tiny custom helper inside core/mem.eon to test stdlib transitive body mutation
@@ -80,14 +80,15 @@ def test_emi_invalidation(eonc: str):
         assert r.returncode == 0, f"emi no-change build failed:\n{r.stderr}"
         assert subprocess.run([str(out_bin)]).returncode == 11
 
-        # 3. Mutate transitive stdlib `core/mem.eon` body with UNCHANGED signature -> MUST invalidate cache!
+        # 3. Change a function body in `core/mem.eon`, which is imported indirectly -> the cache is
+        #    invalid
         mem_path.write_text(orig_mem + helper_v2)
         r = run_cmd([eonc, "build", "--release", "--emi-cache", str(cache_dir), str(dep_path), str(main_path), "-o", str(out_bin)], cwd=td_p)
         assert r.returncode == 0, f"emi stdlib-edit build failed:\n{r.stderr}"
         rc2 = subprocess.run([str(out_bin)]).returncode
         assert rc2 == 22, f"STALE .emi CACHE BUG: core/mem.eon changed body (111->222), expected rc=22, got {rc2}!"
 
-        # 4. Mutate user dependency `dep.eon` body with UNCHANGED signature -> MUST update!
+        # 4. Change a function body in `dep.eon` -> the program changes
         dep_path.write_text(
             "module app.dep;\n"
             "import core.mem;\n"
@@ -98,7 +99,8 @@ def test_emi_invalidation(eonc: str):
         rc3 = subprocess.run([str(out_bin)]).returncode
         assert rc3 == 33, f"STALE .emi CACHE BUG: dep.eon changed body, expected rc=33, got {rc3}!"
 
-        # 4b. Interface edit (add new pub fn in dep.eon + call from main.eon) -> reverse-dep selective rebuild!
+        # 4b. Change the interface (new pub fn in dep.eon, called in main.eon) -> the dependent
+        #     modules are rebuilt
         dep_path.write_text(
             "module app.dep;\n"
             "import core.mem;\n"
@@ -120,7 +122,7 @@ def test_emi_invalidation(eonc: str):
         rc4b = subprocess.run([str(out_bin)]).returncode
         assert rc4b == 44, f"expected rc=44 after interface add, got {rc4b}"
 
-        # 4c. Breaking interface edit (change dep.get_val() signature without updating main.eon) -> MUST FAIL cleanly!
+        # 4c. Change the signature of dep.get_val() but not its call in main.eon -> error
         dep_path.write_text(
             "module app.dep;\n"
             "import core.mem;\n"
@@ -130,7 +132,7 @@ def test_emi_invalidation(eonc: str):
         r = run_cmd([eonc, "build", "--release", "--emi-cache", str(cache_dir), str(dep_path), str(main_path), "-o", str(out_bin)], cwd=td_p)
         assert r.returncode != 0, f"STALE .emi CACHE BUG: breaking interface change in dep.eon MUST fail main.eon build!"
 
-        # Restore valid dep.eon + main.eon -> MUST recover cleanly and return 33!
+        # Restore dep.eon and main.eon -> the program returns 33 again
         dep_path.write_text(
             "module app.dep;\n"
             "import core.mem;\n"
@@ -151,7 +153,7 @@ def test_emi_invalidation(eonc: str):
         assert r.returncode == 0, f"emi recover after breaking interface edit failed:\n{r.stderr}"
         assert subprocess.run([str(out_bin)]).returncode == 33
 
-        # 5. Corrupt/truncate cache manifest (simulating interrupted write) -> MUST safely fall back and succeed!
+        # 5. Truncate the cache manifest, like after an interrupted write -> full build
         man_file = cache_dir / "_inc_prog.emi"
         assert man_file.exists(), "expected _inc_prog.emi in cache dir"
         raw = man_file.read_bytes()
@@ -160,7 +162,8 @@ def test_emi_invalidation(eonc: str):
         assert r.returncode == 0, f"corrupted .emi fallback failed:\n{r.stderr}"
         assert subprocess.run([str(out_bin)]).returncode == 33
 
-        # 6. Single-byte corruption inside a cached module .emi (with out_bin removed) -> SHA-256 MUST reject and fall back cleanly!
+        # 6. Change one byte in a cached .emi file and remove the output -> the checksum does not
+        #    match, full build
         mod_emis = [p for p in cache_dir.glob("*.emi") if p.name != "_inc_prog.emi"]
         assert mod_emis, "expected at least one module .emi file"
         out_bin.unlink()
@@ -171,7 +174,8 @@ def test_emi_invalidation(eonc: str):
         assert r.returncode == 0, f"bit-flipped .emi fallback failed:\n{r.stderr}"
         assert subprocess.run([str(out_bin)]).returncode == 33
 
-        # 6b. Single-byte corruption of the output binary itself (unchanged sources) -> out_elf_sha256 MUST detect and relink!
+        # 6b. Change one byte of the output file -> its checksum does not match, the program is
+        #     linked again
         oraw = bytearray(out_bin.read_bytes())
         oraw[len(oraw) // 2] ^= 0xA5
         out_bin.write_bytes(bytes(oraw))
@@ -179,7 +183,7 @@ def test_emi_invalidation(eonc: str):
         assert r.returncode == 0, f"corrupted out_bin relink failed:\n{r.stderr}"
         assert subprocess.run([str(out_bin)]).returncode == 33
 
-        # 7. Profile/flag change (--dev with same --emi-cache) -> MUST NOT reuse --release cache!
+        # 7. Another profile (--dev) with the same --emi-cache -> the cache of --release is not used
         r = run_cmd([eonc, "build", "--dev", "--emi-cache", str(cache_dir), str(dep_path), str(main_path), "-o", str(out_bin)], cwd=td_p)
         assert r.returncode == 0, f"dev rebuild with shared .emi cache failed:\n{r.stderr}"
         assert subprocess.run([str(out_bin)]).returncode == 33
@@ -317,8 +321,9 @@ def test_real_native_stack_budget(eonc: str):
     """@stack(N) must count the machine frame, the callees and the registers saved by @interrupt."""
     with tempfile.TemporaryDirectory(prefix="eon_stk_reg_") as td:
         td_p = Path(td)
-        # Case A: @interrupt with @stack(128) — frontend saw ~16 B own frame,
-        # but real x86_64 @interrupt saves 40B HW + 112B 14 GPRs + 8B rbp = >= 160 B -> MUST FAIL E0701!
+        # Case A: @interrupt with @stack(128). The front end estimates 16 bytes, but an interrupt
+        # handler on x86-64 needs at least 160 bytes (40 pushed by the processor, 112 for 14
+        # registers, 8 for rbp) -> E0701
         f_isr = td_p / "bad_isr.eon"
         f_isr.write_text(
             "module test.bad_isr;\n"
@@ -332,8 +337,8 @@ def test_real_native_stack_budget(eonc: str):
             f"Expected E0701 for @interrupt @stack(128), got rc={r_isr.returncode}:\n{r_isr.stdout}\n{r_isr.stderr}"
         )
 
-        # Case B: @stack(400) passes frontend estimate (~224B), but real native machine frame after
-        # inlining + spills is 528 bytes -> MUST FAIL E0701 post-codegen!
+        # Case B: @stack(400) is enough for the estimate (about 224 bytes), but the frame in the
+        # machine code has 528 bytes after inlining -> E0701
         f_tight = td_p / "bad_callee_stack.eon"
         f_tight.write_text(
             "module test.bad_stack;\n"
@@ -359,7 +364,7 @@ def test_real_native_stack_budget(eonc: str):
             f"Expected post-codegen E0701 for caller exceeding @stack(400), got rc={r_tight.returncode}:\n{r_tight.stdout}\n{r_tight.stderr}"
         )
 
-        # Case C: Generous @stack(1024) for same caller+callee -> MUST PASS and run!
+        # Case C: @stack(1024) is enough for the same functions
         f_ok = td_p / "ok_callee_stack.eon"
         f_ok.write_text(
             "module test.ok_stack;\n"
@@ -573,7 +578,7 @@ def test_optimizer_and_bounds(eonc: str):
         rd_sym = run_cmd(["objdump", "-t", str(b_rel)])
         assert rd_sym.returncode == 0
         assert "dead_giant_fn" not in rd_sym.stdout, "Linker GC failed to dead-strip unreachable `dead_giant_fn`!"
-        # Safe ICF check: in -Oz, `icf_dup_a` and `icf_dup_b` must fold to the exact same .text address!
+        # With -Oz, `icf_dup_a` and `icf_dup_b` are identical and must have the same address.
         rd_oz = run_cmd(["objdump", "-t", str(b_oz)])
         assert rd_oz.returncode == 0
         icf_addrs = {}
@@ -930,7 +935,7 @@ def test_packages(eonc: str):
             f"Expected allow_hal escalation rejection, got rc={r_deny.returncode}:\n{r_deny.stdout}\n{r_deny.stderr}"
         )
 
-        # Grant explicit allow_hal in root build.eon -> MUST succeed
+        # Allow it with allow_hal in the build.eon of the program -> success
         (td_p / "halroot" / "build.eon").write_text(
             "module halroot.build;\n"
             "pub fn build(b: *mut BuildCap) {\n"
@@ -1008,7 +1013,7 @@ def test_packages(eonc: str):
         assert r_i2.returncode == 0, f"impl additive/private rebuild failed:\n{r_i2.stderr}"
         assert subprocess.run([str(out_bin)]).returncode == 22
 
-        # Breaking edit to pub impl method signature -> MUST fail
+        # Change the signature of a public method but not its calls -> error
         ctr_path.write_text(
             "module inc.ctr;\n"
             "pub struct Counter { pub v: i32; }\n"
@@ -1314,7 +1319,7 @@ def test_fmt_and_lsp(eonc: str):
         for keep in ("/// Doc comment preserved", "// line comment preserved", "/* block comment preserved */"):
             assert keep in fmt_txt, f"Formatter lost comment `{keep}`:\n{fmt_txt}"
         assert "let s = a +% b;" in fmt_txt, f"Expected canonical spacing in:\n{fmt_txt}"
-        # Second pass must be 100% idempotent
+        # A second pass must not change anything.
         r_chk2 = run_cmd([eonc, "fmt", "--check", str(messy)])
         assert r_chk2.returncode == 0, f"eonc fmt is not idempotent:\n{r_chk2.stderr}\n{fmt_txt}"
         # Formatted file must still compile and run
@@ -2271,7 +2276,8 @@ def test_gpu_shaders(eonc: str) -> None:
         r = run_cmd([eonc, "check", str(bad_bar)])
         assert r.returncode != 0 and "E0822" in r.stderr, f"expected E0822, got rc={r.returncode} err={r.stderr}"
 
-        # 2. Full GPUI-class Vertex + Fragment (with helper SDF, discard, texture sample, flat int) + Compute (@gpu_shared + barrier + while)
+        # 2. A vertex and a fragment shader (helper function, discard, texture sample, flat int) and
+        #    a compute shader (@gpu_shared, barrier, while)
         shaders = p / "shaders.eon"
         shaders.write_text(
             "module gpu_demo;\n\n"
@@ -2452,6 +2458,28 @@ def test_gpu_shaders(eonc: str) -> None:
     print("[PASS] @gpu shaders: diagnostics, SPIR-V and Metal output")
 
 
+def run_in_all_modes(eonc: str, src_path: Path, out_dir: Path):
+    """Run a program that exits with 0 in the interpreter, in the dev, release and sanitizer builds,
+    and on AArch64 and RISC-V under QEMU."""
+    name = src_path.stem
+    ri = run_cmd([eonc, "run", "--interp", str(src_path)])
+    assert ri.returncode == 0, f"{name}: --interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
+
+    for mode in ("dev", "release", "sanitize"):
+        exe = out_dir / f"{name}_{mode}"
+        rb = run_cmd([eonc, "build", f"--{mode}", str(src_path), "-o", str(exe)])
+        assert rb.returncode == 0, f"{name}: {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
+        rr = run_cmd([str(exe)])
+        assert rr.returncode == 0, f"{name}: {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
+
+    for arch in ("aarch64", "riscv64"):
+        exe = out_dir / f"{name}_{arch}"
+        rb = run_cmd([eonc, "build", "--native", f"--target={arch}-linux", str(src_path), "-o", str(exe)])
+        assert rb.returncode == 0, f"{name}: {arch} build failed:\n{rb.stderr}"
+        rr = run_cmd([f"qemu-{arch}", str(exe)])
+        assert rr.returncode == 0, f"{name}: {arch} run failed rc={rr.returncode}"
+
+
 def test_function_pointers(eonc: str):
     """Function pointers without captures take 8 bytes and may be stored anywhere. Capturing closures
     may not. A missing import of a type's methods is reported as E0132."""
@@ -2460,33 +2488,10 @@ def test_function_pointers(eonc: str):
         p = Path(td)
 
         # 1. Run the program in every mode and on every architecture
-        ri = run_cmd([eonc, "run", "--interp", str(src_path)])
-        assert ri.returncode == 0, f"function pointers: interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
+        run_in_all_modes(eonc, src_path, p)
 
-        for mode, flags in (("dev", ["--dev"]), ("release", ["--release"]), ("sanitize", ["--sanitize"])):
-            exe = p / f"function_pointers_{mode}"
-            rb = run_cmd([eonc, "build", *flags, str(src_path), "-o", str(exe)])
-            assert rb.returncode == 0, f"function pointers: {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
-            rr = run_cmd([str(exe)])
-            assert rr.returncode == 0, f"function pointers: {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
-
-        qa64 = shutil.which("qemu-aarch64")
-        if qa64:
-            exe_a64 = p / "function_pointers_a64"
-            ra = run_cmd([eonc, "build", "--native", "--target=aarch64-linux", str(src_path), "-o", str(exe_a64)])
-            assert ra.returncode == 0, f"function pointers: aarch64 build failed:\n{ra.stderr}"
-            rr = run_cmd([qa64, str(exe_a64)])
-            assert rr.returncode == 0, f"function pointers: aarch64 run failed rc={rr.returncode}"
-
-        qrv64 = shutil.which("qemu-riscv64")
-        if qrv64:
-            exe_rv64 = p / "function_pointers_rv64"
-            rr_b = run_cmd([eonc, "build", "--native", "--target=riscv64-linux", str(src_path), "-o", str(exe_rv64)])
-            assert rr_b.returncode == 0, f"function pointers: riscv64 build failed:\n{rr_b.stderr}"
-            rr = run_cmd([qrv64, str(exe_rv64)])
-            assert rr.returncode == 0, f"function pointers: riscv64 run failed rc={rr.returncode}"
-
-        # 2. Verify missing `import core.str;` on `str.bytes_eq(...)` fails with clean E0132 (NOT EIR-Lint!)
+        # 2. `str.bytes_eq(...)` without `import core.str;` -> E0132, not an internal error
+        #    (EIR-Lint)
         bad_str = p / "missing_str_import.eon"
         bad_str.write_text(
             "module test.missing_str;\n"
@@ -2502,7 +2507,7 @@ def test_function_pointers(eonc: str):
             f"Expected clean E0132 without EIR-Lint for missing core.str, got rc={r_str.returncode}:\n{out_str}"
         )
 
-        # 3. Verify comptime duplicate-keybinding check fails at compile time with E0520!
+        # 3. A comptime check for duplicate key bindings -> E0520
         bad_dup = p / "dup_keymap.eon"
         bad_dup.write_text(
             "module test.dup_keymap;\n"
@@ -2545,33 +2550,9 @@ def test_closure_abi(eonc: str):
     src_path = ROOT / "tests" / "selfhost" / "closure_abi.eon"
     with tempfile.TemporaryDirectory(prefix="eon_closure_") as td:
         p = Path(td)
-        ri = run_cmd([eonc, "run", "--interp", str(src_path)])
-        assert ri.returncode == 0, f"closure ABI: --interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
+        run_in_all_modes(eonc, src_path, p)
 
-        for mode, flags in (("dev", ["--dev"]), ("release", ["--release"]), ("sanitize", ["--sanitize"])):
-            exe = p / f"closure_abi_{mode}"
-            rb = run_cmd([eonc, "build", *flags, str(src_path), "-o", str(exe)])
-            assert rb.returncode == 0, f"closure ABI: {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
-            rr = run_cmd([str(exe)])
-            assert rr.returncode == 0, f"closure ABI: {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
-
-        qa64 = shutil.which("qemu-aarch64")
-        if qa64:
-            exe_a64 = p / "closure_abi_a64"
-            ra = run_cmd([eonc, "build", "--native", "--target=aarch64-linux", str(src_path), "-o", str(exe_a64)])
-            assert ra.returncode == 0, f"closure ABI: aarch64 build failed:\n{ra.stderr}"
-            rr = run_cmd([qa64, str(exe_a64)])
-            assert rr.returncode == 0, f"closure ABI: aarch64 run failed rc={rr.returncode}"
-
-        qrv64 = shutil.which("qemu-riscv64")
-        if qrv64:
-            exe_rv64 = p / "closure_abi_rv64"
-            rr_b = run_cmd([eonc, "build", "--native", "--target=riscv64-linux", str(src_path), "-o", str(exe_rv64)])
-            assert rr_b.returncode == 0, f"closure ABI: riscv64 build failed:\n{rr_b.stderr}"
-            rr = run_cmd([qrv64, str(exe_rv64)])
-            assert rr.returncode == 0, f"closure ABI: riscv64 run failed rc={rr.returncode}"
-
-        # Test extern "C" fn (`abs`) as BOTH bare 8-byte fn ptr AND 16-byte closure!
+        # An extern "C" function (`abs`) as a function pointer (8 bytes) and as a closure (16 bytes)
         ext_src = p / "extern_function.hal.eon"
         ext_src.write_text(
             "module test.extern_function @hal;\n"
@@ -2596,6 +2577,13 @@ def test_closure_abi(eonc: str):
             assert rr.returncode == 0, f"closure ABI: extern FnRef {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
 
     print("[PASS] Calls through closures")
+
+
+def test_void_tails(eonc: str):
+    """`if`, `match` and `loop` without a value may end the arms of a `match` without a value."""
+    with tempfile.TemporaryDirectory(prefix="eon_void_tail_") as td:
+        run_in_all_modes(eonc, ROOT / "tests" / "selfhost" / "void_if_match_tail.eon", Path(td))
+    print("[PASS] Arms of a match without a value")
 
 
 def test_shared_library(eonc: str):
@@ -3029,7 +3017,8 @@ def test_incremental_real_projects(eonc: str):
         assert main_emi.is_file(), "expected app.main.emi"
         main_emi_mtime_1 = main_emi.stat().st_mtime_ns
 
-        # 2. Warm `eon run --release` (0 edits) from app_dir, parent dir (relative `app`), and absolute path -> all hit the SAME cache!
+        # 2. `eon run --release` without changes, from the project, from its parent directory and
+        #    with an absolute path -> all use the same cache
         r2 = run_cmd([eonc, "run", "--release"], cwd=app_dir)
         assert r2.returncode == 37, f"expected rc=37 from warm eon run --release, got {r2.returncode}:\n{r2.stderr}"
         assert main_emi.stat().st_mtime_ns == main_emi_mtime_1
@@ -3114,7 +3103,7 @@ def test_incremental_real_projects(eonc: str):
         rs2 = subprocess.run([eonc, "run", "--release", str(one_file)], cwd=p, env=env_xdg, capture_output=True, text=True)
         assert rs2.returncode == 27, f"standalone run invalidation failed: {rs2}"
 
-        # 6. Removing allow_hal entry from build.eon MUST invalidate cache and fail whitelist check!
+        # 6. Remove the allow_hal entry from build.eon -> the cache is invalid, and the check fails
         build_file = p / "app" / "build.eon"
         build_file.write_text(
             build_file.read_text(encoding="utf-8").replace('    b.allow_hal("app.cbridge");\n', ""),
@@ -3183,6 +3172,7 @@ def main() -> int:
     test_gpu_shaders(eonc)
     test_function_pointers(eonc)
     test_closure_abi(eonc)
+    test_void_tails(eonc)
     test_shared_library(eonc)
     test_binary_hardening(eonc)
     print("All regression tests passed.")
