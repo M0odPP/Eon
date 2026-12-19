@@ -384,6 +384,46 @@ def test_real_native_stack_budget(eonc: str):
     print("[PASS] Real native @stack(N) machine frame verification (@interrupt, callee chain, valid budget)")
 
 
+def test_inline_stack_limit(eonc: str):
+    """Functions with large frames must not be inlined into a recursive caller, which would overflow the stack."""
+    with tempfile.TemporaryDirectory(prefix="eon_inl_stk_") as td:
+        src = Path(td) / "main.eon"
+        exe = Path(td) / "main"
+        src.write_text(
+            "module demo.inline_stack;\n"
+            "\n"
+            "fn fill(seed: u32) -> u32 {\n"
+            "    var buf: [16384]u8 = [0_u8; 16384];\n"
+            "    var i: usize = 0_usize;\n"
+            "    while i < 16384_usize {\n"
+            "        buf[i] = (seed +% i.trunc.[u32]()).trunc.[u8]();\n"
+            "        i = i +% 1_usize;\n"
+            "    }\n"
+            "    return buf[(seed % 16384_u32).widen.[usize]()].widen.[u32]();\n"
+            "}\n"
+            "\n"
+            "@recursive\n"
+            "fn walk(depth: u32, seed: u32) -> u32 {\n"
+            "    if depth == 0_u32 {\n"
+            "        return fill(seed);\n"
+            "    }\n"
+            "    let below = walk(depth - 1_u32, seed +% 1_u32);\n"
+            "    return below +% fill(seed);\n"
+            "}\n"
+            "\n"
+            "pub fn main(env: *mut Env) -> i32 {\n"
+            "    let n = env.args.len().trunc.[u32]();\n"
+            "    return if walk(2000_u32, n) != 0_u32 { 0_i32 } else { 1_i32 };\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r = run_cmd([eonc, "build", "--release", str(src), "-o", str(exe)])
+        assert r.returncode == 0, r.stderr
+        rc = subprocess.run(["sh", "-c", 'ulimit -s 8192; exec "$0"', str(exe)]).returncode
+        assert rc == 0, f"expected rc=0 with an 8 MiB stack, got {rc}"
+    print("[PASS] Functions with large stack frames are not inlined into recursive callers")
+
+
 def test_dwarf5_debug_info(eonc: str):
     """Verify DWARF5 .debug_info emits DW_TAG_subprogram, DW_TAG_base_type, formal params & locals for gdb."""
     with tempfile.TemporaryDirectory(prefix="eon_dwarf_reg_") as td:
@@ -3153,6 +3193,7 @@ def main() -> int:
     test_emi_user_error_tags_stable(eonc)
     test_incremental_real_projects(eonc)
     test_real_native_stack_budget(eonc)
+    test_inline_stack_limit(eonc)
     test_dwarf5_debug_info(eonc)
     test_m11_opt_and_dbm(eonc)
     test_cli_install(eonc)

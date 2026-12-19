@@ -4929,9 +4929,57 @@ fn find_inline_site_from(
     return res;
 }
 
+/// Largest estimated frame, in bytes, of a function that can be inlined. Merging bigger frames into one
+/// caller makes deep call chains overflow the stack.
+const INLINE_STACK_LIMIT: usize = 4096_usize;
+
+/// The same limit for functions marked `@inline`.
+const INLINE_HINT_STACK_LIMIT: usize = 32768_usize;
+
+/// Estimates the stack frame of `fn_id` in bytes: its slots plus values larger than two registers.
+/// Stops adding once the result is above both limits.
+fn fn_stack_bytes_est(
+    eir_prog: *eir.EirProgram,
+    env: *types.TypeEnv,
+    fn_id: u32,
+) -> usize {
+    var total: usize = 0_usize;
+    let slots = eir_prog.fn_slots(fn_id);
+    var si: usize = 0_usize;
+    while si < slots.len && total <= INLINE_HINT_STACK_LIMIT {
+        total = total +| env.x64_layout(slots[si].ty).size;
+        si = si +% 1_usize;
+    }
+    let vtys = eir_prog.fn_value_tys(fn_id);
+    var vi: usize = 0_usize;
+    while vi < vtys.len && total <= INLINE_HINT_STACK_LIMIT {
+        let sz = env.x64_layout(vtys[vi]).size;
+        if sz > 16_usize {
+            total = total +| sz;
+        }
+        vi = vi +% 1_usize;
+    }
+    return total;
+}
+
+fn fn_exceeds_inline_stack_limit(
+    eir_prog: *eir.EirProgram,
+    env: *types.TypeEnv,
+    fn_id: u32,
+) -> bool {
+    var limit = INLINE_STACK_LIMIT;
+    if let f = eir_prog.get_fn(fn_id) {
+        if f.sig.effects.is_inline {
+            limit = INLINE_HINT_STACK_LIMIT;
+        }
+    }
+    return fn_stack_bytes_est(eir_prog, env, fn_id) > limit;
+}
+
 fn pass_inline(
     alloc: *mut AllocCap,
     eir_prog: *mut eir.EirProgram,
+    env: *types.TypeEnv,
     stats: *mut OptStats,
     incremental_cgu: bool,
     opt_size: bool,
@@ -4958,7 +5006,12 @@ fn pass_inline(
 
     var fi0: usize = 0_usize;
     while fi0 < nfns {
-        u32_set(&mut fn_sizes, fi0, fn_reachable_inst_count(eir_prog, fi0.trunc.[u32]()).trunc.[u32]());
+        let fid0 = fi0.trunc.[u32]();
+        u32_set(&mut fn_sizes, fi0, fn_reachable_inst_count(eir_prog, fid0).trunc.[u32]());
+        // `has_asm` also marks the functions that are too large to inline.
+        if !has_asm.test(fi0) && fn_exceeds_inline_stack_limit(eir_prog, env, fid0) {
+            has_asm.set(fi0);
+        }
         fi0 = fi0 +% 1_usize;
     }
 
@@ -5045,6 +5098,9 @@ fn pass_inline(
                 }
                 _ = try eliminate_copies_fn(alloc, eir_prog, caller_fid);
                 u32_set(&mut fn_sizes, caller_i, fn_reachable_inst_count(eir_prog, caller_fid).trunc.[u32]());
+                if !has_asm.test(caller_i) && fn_exceeds_inline_stack_limit(eir_prog, env, caller_fid) {
+                    has_asm.set(caller_i);
+                }
             }
             in_loop.destroy(alloc);
         }
@@ -17040,7 +17096,11 @@ fn optimize_program_parallel(
         try find_recursive_fns(alloc, eir_prog, nfns, &mut is_rec, &mut callsite_cnt, &mut has_asm, &mut topo_order);
         var fi_s: usize = 0_usize;
         while fi_s < nfns {
-            u32_set(&mut fn_sizes, fi_s, fn_reachable_inst_count(eir_prog, fi_s.trunc.[u32]()).trunc.[u32]());
+            let fids = fi_s.trunc.[u32]();
+            u32_set(&mut fn_sizes, fi_s, fn_reachable_inst_count(eir_prog, fids).trunc.[u32]());
+            if !has_asm.test(fi_s) && fn_exceeds_inline_stack_limit(eir_prog, env, fids) {
+                has_asm.set(fi_s);
+            }
             fi_s = fi_s +% 1_usize;
         }
 
@@ -17164,6 +17224,15 @@ fn optimize_program_parallel(
                             alloc, eir_prog, w_batch, fn_loc.as_mut_slice(), new_sizes.as_slice(), &mut fn_sizes, &mut merge_sc,
                             &w0, &w1, &w2, &w3, &w4, &w5, &w6, &w7, &w8, &w9, &w10, &w11,
                         );
+                        var wbi: usize = 0_usize;
+                        while wbi < w_batch.len {
+                            let bu = w_batch[wbi];
+                            let bui = bu.widen.[usize]();
+                            if bui < nfns && !has_asm.test(bui) && fn_exceeds_inline_stack_limit(eir_prog, env, bu) {
+                                has_asm.set(bui);
+                            }
+                            wbi = wbi +% 1_usize;
+                        }
                         try release_all_opt_workers(
                             alloc, n_workers,
                             &mut w0, &mut w1, &mut w2, &mut w3, &mut w4, &mut w5,
@@ -17348,7 +17417,7 @@ fn optimize_program_impl(
 
     // Pass 2C: Smart Function Inlining + SlotAddr-Deref Canonicalization
     if !opt_should_run(&mut ctx) { return ctx.stats; }
-    try pass_inline(alloc, eir_prog, &mut ctx.stats, ctx.cfg.incremental_cgu, ctx.cfg.opt_size);
+    try pass_inline(alloc, eir_prog, env, &mut ctx.stats, ctx.cfg.incremental_cgu, ctx.cfg.opt_size);
     try fold_slot_addr_derefs_prog(alloc, eir_prog);
     try opt_verify_after_pass(alloc, eir_prog, &mut ctx, "inline", err_out);
     if profile_passes {
