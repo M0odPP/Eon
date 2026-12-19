@@ -4,12 +4,10 @@ import core.io;
 import std.rt;
 import utils.linux;
 
-/// Multi-core zero-libc `io_uring` Echo / HTTP/1.1 Server (`ehttpd`).
-/// Architecture:
-///   - 1 OS thread = 1 CPU core (`clone` + `sched_setaffinity` + `SO_REUSEPORT`, zero libc)
-///   - Per-worker Linux `io_uring` ring (512 entries, zero liburing)
-///   - Per-worker static pool of 256 cooperative connection fibers (pre-allocated mmap slab)
-///   - Per-request `Arena` reset in O(1) after each HTTP request (zero heap churn)
+// An HTTP/1.1 and echo server for Linux without libc.
+//   - One thread per CPU core. `SO_REUSEPORT` distributes the connections.
+//   - Every thread has its own `io_uring` with 512 entries and memory for 256 connections.
+//   - An `Arena` per request, reset afterwards.
 
 const MAX_CONNS: usize = 256_usize;
 const BUF_PER_CONN: usize = 2048_usize;
@@ -169,7 +167,7 @@ fn run_worker(ctl_and_id: usize) {
     };
 
     var conns: [256]ConnFiber = [ConnFiber.{ fd: -1_i32, active: false, keep_alive: true, send_len: 0_u32 }; 256];
-    // Keep 4 concurrent ACCEPT SQEs armed in the ring for zero-stall accept bursts
+    // Keep 4 accept operations in the ring, so that several connections can arrive at once
     var ai: usize = 0_usize;
     while ai < 4_usize {
         _ = ring.push_sqe(linux.IORING_OP_ACCEPT, lfd, 0_u64, 0_u32, 0_u32, pack_ud(TAG_ACCEPT, ai));
@@ -184,7 +182,7 @@ fn run_worker(ctl_and_id: usize) {
     while linux.atomic_load_u64_seq(ctl +% CTL_STOP) == 0_u64 {
         let ent = ring.submit_and_wait(1_u32);
         if ent < 0_i64 {
-            // EINTR (-4) or EAGAIN (-11): retry cleanly
+            // EINTR (-4) or EAGAIN (-11): try again
             if ent == -4_i64 || ent == -11_i64 {
                 continue;
             }
@@ -280,7 +278,7 @@ fn run_worker(ctl_and_id: usize) {
         }
     }
 
-    // Flush any remaining close SQEs and tear down cleanly
+    // Submit the remaining close operations
     _ = ring.submit_and_wait(0_u32);
     var ci: usize = 0_usize;
     while ci < MAX_CONNS {
@@ -399,7 +397,7 @@ pub fn main(env: *mut Env) -> i32 ! OutOfMemory | MemError {
     // Main thread executes worker 0 directly (1 thread = 1 core)
     run_worker(ctl | 0_usize);
 
-    // Wait for all sibling threads to finish cleanly before releasing stacks
+    // Wait for the other threads before their stacks are freed
     let total_workers = handles.len().widen.[u64]() +% 1_u64;
     var wspin: u64 = 0_u64;
     while linux.atomic_load_u64_seq(ctl +% CTL_DONE) < total_workers && wspin < 50000000_u64 {

@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Reproducible Eon vs Safe Rust benchmark harness (Phase 9.1).
+"""Compare Eon with safe Rust.
 
-Features:
 - Compiles Rust benchmarks with:
     rustc -C opt-level=3 -C lto=fat -C codegen-units=1 -C panic=abort -C target-cpu=native
 - Compiles Eon benchmarks with:
     <eonc> build <eon-flags> ...
-- Interleaved 1 warmup + N timed runs (default 15) to neutralize thermal/frequency drift.
-- Verifies `eon_checksum == rust_checksum` on EVERY run (warmup + timed).
+- Runs both programs alternately, once to warm up and then N times (default 15).
+- Checks in every run that both programs compute the same checksum.
 - Computes median, p10/p90, IQR%, CV%, noise indicator, Eon/Rust ratio,
   and geometric mean across runtime workloads (01-11) + cold & incremental compile ratios (12).
 - Collects Linux hardware PMU counters via `ctypes` `perf_event_open` syscall
   (cycles, instructions, IPC, L1d misses, LLC/cache misses, branch misses) when permitted,
-  with seamless fallback to `wait4` rusage + `elapsed_ns`.
+  and uses `wait4` and `elapsed_ns` otherwise.
 - Auto-saves structured JSON + Markdown report under `bench/results/` (or `--save <path>`).
 """
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""3-way Zero-C Differential Fuzzer: Reference EIR-Interp == Native x86_64 PIE == Native x86_64 --sanitize.
+"""Generates valid Eon programs and checks that the interpreter, the native build and the sanitizer
+build print the same.
 
-Generates random, valid Eon programs exercising:
+The programs use
 - integer arithmetic over standard (i8..i64, u8..u64) and arbitrary subword widths (u5, u12, i7, i12)
 - wrapping, saturating, checked (`+?`, `-?`, `*?`, `/?`, `%?`) + `catch`, shifts, bitwise, widen/trunc/clamp
 - structs, `@packed` structs, `bitfield`, and `view struct` with methods
@@ -193,7 +194,7 @@ class Gen:
         self.funcs.append((f"f{idx}", ptys, ret))
         return "\n".join(src)
 
-    # ---- Phase 5.5 feature snippets (randomly composed into every generated program) ----
+    # ---- Snippets of language features, combined at random ----
 
     def snippet_struct_union_niche(self, out_decls: list[str], main_lines: list[str]) -> None:
         a = self.r.randint(1, 100)
@@ -460,8 +461,7 @@ fn fz_run_loops_soa(alloc: *mut AllocCap) -> u64 ! OutOfMemory | MemError {{
         feature_decls: list[str] = []
         main_extra: list[str] = []
 
-        # Pick 2..4 distinct feature blocks per program to keep compile fast while
-        # exercising every single combination thoroughly across thousands of seeds!
+        # Every program gets 2 to 4 different snippets. Thousands of seeds cover the combinations.
         snippets = [
             self.snippet_struct_union_niche,
             self.snippet_view_slice_buf,

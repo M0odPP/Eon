@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Triple-bootstrap verifier for Eon: eonc0 -> eonc1 -> eonc2 -> eonc3.
+"""Bootstrap the compiler and check that it reproduces itself.
 
-Asserts bit-exact reproducibility: SHA-256(eonc2) == SHA-256(eonc3).
-Supports both `--dev` (default) and `--release` (Phase 9+) modes.
+The Rust seed (eonc0) builds eonc1, eonc1 builds eonc2, and eonc2 builds eonc3. eonc2 and eonc3 must
+be identical. Stages 2 and 3 are dev builds, or release builds with `--release`.
 """
 
 import argparse
@@ -80,9 +80,9 @@ def main() -> int:
     print(f"SHA-256(Stage 2) = {h2}", flush=True)
     print(f"SHA-256(Stage 3) = {h3}", flush=True)
     if h2 != h3:
-        print("MISMATCH: Stage 2 and Stage 3 binaries differ!", file=sys.stderr)
+        print("error: the binaries of stage 2 and stage 3 differ", file=sys.stderr)
         return 1
-    print("OK: Stage 2 == Stage 3 bit-for-bit identical!", flush=True)
+    print("OK: stage 2 and stage 3 are identical", flush=True)
     return 0
 
 

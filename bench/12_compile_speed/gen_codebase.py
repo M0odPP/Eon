@@ -851,7 +851,7 @@ def generate_module(lang: str, mod_idx: int, delta: int) -> str:
 
     # 9 bitmix + 8 fsm + 8 window + 7 loop_evolve + 7 pipe_combine = 39 kernels
     # + 5 helpers + 2..3 exports + eval_mod = ~47 functions, ~1,550 LOC/module
-    # 20 modules * ~1,550 LOC = ~31,000+ LOC!
+    # 20 modules * ~1,550 LOC = ~31,000 LOC
     for i in range(9):
         nm, body = emit_bitmix_kernel(lang, mod_idx, i)
         bitmix_names.append(nm)
@@ -989,7 +989,7 @@ panic = "abort"
 
 
 def mutate_one_function(base_dir: Path, delta: int) -> None:
-    """Mutate ONLY 1 function body (`inc_target_kernel` in `mod10`) in both Eon and Rust."""
+    """Change the body of one function (`inc_target_kernel` in `mod10`) in Eon and Rust."""
     eon_mod = base_dir / "gen_eon" / f"mod{TARGET_MOD_IDX:02d}.eon"
     rs_mod = base_dir / "gen_rs" / "src" / f"mod{TARGET_MOD_IDX:02d}.rs"
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""
-Phase 10.2 Verification & Benchmark Suite:
-  - Zero-libc ELF audit (`readelf -d`) on `ewc`, `egrep`, `ehttpd`
-  - Binary size comparison (Eon static-PIE zero-libc vs Rust opt-level=3 fat-LTO)
-  - `ewc` & `egrep` throughput (GB/s), peak RSS, and bit-exact match verification
-  - `ehttpd` (multi-core `io_uring`) vs safe Rust HTTP/1.1 server: RPS, p50/p99 latency, peak RSS
-  - `--sanitize` stress tests on `ewc`, `egrep`, and `ehttpd`
+"""Compare `ewc`, `egrep` and `ehttpd` with the same programs in safe Rust.
+
+  - Checks that the Eon programs use no shared libraries (`readelf -d`)
+  - Compares the sizes of the binaries
+  - Measures throughput and memory of `ewc` and `egrep` and checks that the results agree
+  - Measures requests per second, latency and memory of `ehttpd`
+  - Runs all three in a sanitizer build
 """
 import argparse
 import json
@@ -139,7 +139,7 @@ def check_zero_libc(bin_path: Path) -> None:
         raise RuntimeError(f"{bin_path} has dynamic NEEDED dependencies: {needed}")
     ph = subprocess.check_output(["readelf", "-l", str(bin_path)], text=True)
     if "INTERP" in ph:
-        raise RuntimeError(f"{bin_path} has PT_INTERP!")
+        raise RuntimeError(f"{bin_path} needs a dynamic loader")
 
 
 def read_proc_vmhwm_kib(pid: int) -> int:
@@ -235,13 +235,13 @@ def bench_http_server(name: str, cmd, port: int, loadgen: Path, conns: int, reqs
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eonc", default=str(ROOT / "selfhost/out/eonc2_rel"))
-    ap.add_argument("--save", default=str(ROOT / "utils/results/phase10_utils.json"))
+    ap.add_argument("--save", default=str(ROOT / "utils/results/utils.json"))
     args = ap.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     eonc = args.eonc
 
-    print("=== 1. Building Eon zero-libc utilities (--release) ===")
+    print("=== 1. Building the Eon programs ===")
     for name, src in [
         ("ewc", ["utils/ewc/main.eon", "utils/sys/linux_sys.hal.eon"]),
         ("egrep", ["utils/egrep/main.eon", "utils/sys/linux_sys.hal.eon"]),
@@ -250,15 +250,15 @@ def main():
         out_bin = OUT_DIR / name
         subprocess.run([eonc, "build", "--release", *src, "-o", str(out_bin)], cwd=ROOT, check=True)
         check_zero_libc(out_bin)
-        print(f"  [OK] {name}: {out_bin.stat().st_size} bytes (ZERO libc, ZERO PT_INTERP)")
+        print(f"  [OK] {name}: {out_bin.stat().st_size} bytes, no shared libraries")
 
-    print("=== 2. Building safe Rust (#![forbid(unsafe_code)]) references ===")
+    print("=== 2. Building the Rust programs ===")
     for name in ("ewc", "egrep", "ehttpd"):
         out_bin = OUT_DIR / f"{name}_rs"
         subprocess.run(["rustc", *RUST_FLAGS, str(ROOT / "utils/rust_ref" / f"{name}.rs"), "-o", str(out_bin)], check=True)
         print(f"  [OK] {name}_rs: {out_bin.stat().st_size} bytes")
 
-    print("=== 3. Building & running --sanitize stress tests ===")
+    print("=== 3. Running the sanitizer builds ===")
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         small = tdp / "small.txt"
@@ -273,7 +273,7 @@ def main():
         subprocess.run([str(tdp / "ewc_san"), str(small)], check=True, capture_output=True)
         subprocess.run([str(tdp / "egrep_san"), "-c", "Eon_SIMD_v10_marker_42", str(small)], check=True, capture_output=True)
         subprocess.run([str(tdp / "egrep_san"), "-c", "^Eon_SIMD.*42:", str(small)], check=True, capture_output=True)
-        # Stress ehttpd_san with 2,000 live HTTP requests + graceful shutdown (verifies live_allocs == 0!)
+        # 2,000 requests, then ehttpd stops and reports leaks
         loadgen = tdp / "loadgen"
         lg_c = tdp / "loadgen.c"
         lg_c.write_text(LOADGEN_C)
@@ -290,7 +290,7 @@ def main():
             raise RuntimeError(f"ehttpd --sanitize failed rc={san_srv.returncode} err={san_err}")
         print(f"  [OK] --sanitize stress: ewc=PASS, egrep(literal+regex)=PASS, ehttpd(2000 reqs)=PASS ({san_out.strip()})")
 
-        print("=== 4. Benchmarking ewc & egrep (32 MiB corpus x 20 reps) ===")
+        print("=== 4. Measuring ewc and egrep (32 MiB, 20 times) ===")
         corpus = tdp / "corpus_32m.txt"
         generate_corpus(corpus, size_mb=32)
         corpus_bytes = corpus.stat().st_size
@@ -306,13 +306,13 @@ def main():
             return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", s)}
 
         kv_ewc_e, kv_ewc_r = parse_kv(ewc_eon_out), parse_kv(ewc_rs_out)
-        assert (kv_ewc_e["lines"], kv_ewc_e["words"], kv_ewc_e["bytes"]) == (kv_ewc_r["lines"], kv_ewc_r["words"], kv_ewc_r["bytes"]), "ewc mismatch!"
+        assert (kv_ewc_e["lines"], kv_ewc_e["words"], kv_ewc_e["bytes"]) == (kv_ewc_r["lines"], kv_ewc_r["words"], kv_ewc_r["bytes"]), "ewc: different results"
         kv_egl_e, kv_egl_r = parse_kv(eg_lit_eon_out), parse_kv(eg_lit_rs_out)
-        assert kv_egl_e["matches"] == kv_egl_r["matches"] and kv_egl_e["matches"] > 0, "egrep literal mismatch!"
+        assert kv_egl_e["matches"] == kv_egl_r["matches"] and kv_egl_e["matches"] > 0, "egrep: different results for the literal"
         kv_egr_e, kv_egr_r = parse_kv(eg_re_eon_out), parse_kv(eg_re_rs_out)
-        assert kv_egr_e["matches"] == kv_egr_r["matches"] == kv_egl_e["matches"], "egrep regex mismatch!"
+        assert kv_egr_e["matches"] == kv_egr_r["matches"] == kv_egl_e["matches"], "egrep: different results for the regular expression"
 
-        print("=== 5. Benchmarking ehttpd (4-core io_uring) vs Rust ehttpd_rs (4-core) ===")
+        print("=== 5. Measuring ehttpd (4 threads) ===")
         http_eon = bench_http_server(
             "ehttpd",
             [str(OUT_DIR / "ehttpd"), "--port", "18190", "--threads", "4"],

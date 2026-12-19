@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""
-Build and boot `EonOS-Micro` (`kernel/`) in QEMU x86_64 (`-nographic -smp 2`).
-Verifies:
-  1. `--audit-tcb` confirms ZERO `@hal`/`raw`/`asm` inside `kernel/src/`.
-  2. QEMU boots `kernel/out/eonos.elf` via Xen PVH / Multiboot2 freestanding ELF64.
-  3. Serial output confirms: UART MmioReg, GDT/TSS/IDT, LAPIC/IOAPIC, PMM linear PhysPage + errdefer,
-     4-level paging (`bitfield PageEntry` + `PhysAddr`/`VirtAddr`), SMP (`cpus_online=2`),
-     cooperative fibers (30 switches), and >= 1,000 hardware timer IRQs via `@interrupt @noalloc @stack(512)`.
-  4. QEMU exits cleanly via `isa-debug-exit` (`port 0xF4`, `val 0x10` -> exit code `33`).
+"""Build EonOS-Micro (`kernel/`) and boot it in QEMU with two processors.
+
+Checks that
+  1. `kernel/src` contains no unsafe code (`--audit-tcb`),
+  2. no segment of the kernel is both writable and executable,
+  3. the kernel reports on the serial port that all of its own checks passed,
+  4. it leaves QEMU with exit code 33 (`isa-debug-exit`).
 """
 import argparse
 import shutil
@@ -52,17 +50,17 @@ def main() -> int:
     sys.stdout.write(b.stdout)
     sys.stderr.write(b.stderr)
     if b.returncode != 0:
-        print(f"[kernel] BUILD FAILED (rc={b.returncode})", file=sys.stderr)
+        print(f"[kernel] build failed (rc={b.returncode})", file=sys.stderr)
         return 1
 
-    # Verify TCB audit: no kernel/src/*.eon file may appear as @hal/raw
+    # The audit must not list a file of kernel/src
     combined_build = b.stdout + "\n" + b.stderr
     for line in combined_build.splitlines():
         if "kernel/src/" in line and ("@hal" in line or "raw" in line):
-            print(f"[kernel] TCB VIOLATION in kernel/src: {line}", file=sys.stderr)
+            print(f"[kernel] unsafe code in kernel/src: {line}", file=sys.stderr)
             return 1
 
-    # Verify strict W^X ELF PT_LOAD segments (no simultaneous W and X flags)
+    # No segment may be both writable and executable
     re_out = subprocess.check_output(["readelf", "-l", "-W", str(out_path)], text=True)
     load_flags = []
     for line in re_out.splitlines():
@@ -74,12 +72,12 @@ def main() -> int:
             flg = " ".join(parts[6:-1])
             load_flags.append(flg)
             if "W" in flg and "E" in flg:
-                print(f"[kernel] W^X ELF VIOLATION: PT_LOAD segment has RWE flags: {line}", file=sys.stderr)
+                print(f"[kernel] segment is writable and executable: {line}", file=sys.stderr)
                 return 1
     if not load_flags or not any("E" in f and "W" not in f for f in load_flags):
-        print(f"[kernel] W^X ELF VIOLATION: expected R E code segment, got {load_flags}", file=sys.stderr)
+        print(f"[kernel] no read-only code segment, got {load_flags}", file=sys.stderr)
         return 1
-    print(f"[kernel] W^X ELF check: ok (PT_LOAD flags={load_flags})")
+    print(f"[kernel] no segment is writable and executable (flags={load_flags})")
 
     qemu_cmd = [
         find_qemu(),
@@ -107,14 +105,14 @@ def main() -> int:
         "[EonOS-Micro] smp cpus_online=2",
         "[EonOS-Micro] fibers: switches=30",
         "(>= 1000): ok",
-        "[EonOS-Micro] ALL CHECKS PASSED",
+        "[EonOS-Micro] all checks passed",
     ]
     missing = [m for m in required_markers if m not in r.stdout]
     if r.returncode != 33 or missing:
-        print(f"[kernel] VERIFICATION FAILED: rc={r.returncode}, missing={missing}", file=sys.stderr)
+        print(f"[kernel] failed: rc={r.returncode}, missing={missing}", file=sys.stderr)
         return 1
 
-    print(f"[kernel] EonOS-Micro PASS (elf={out_path.stat().st_size} bytes, rc=33)")
+    print(f"[kernel] passed (kernel: {out_path.stat().st_size} bytes)")
     return 0
 
 

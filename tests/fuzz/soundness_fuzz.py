@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Soundness Fuzzer for `verify.rs`, `borrow.rs`, `cfg_analysis.rs`, and `effects.rs`.
+"""Generates invalid Eon programs and checks that the compiler rejects every one of them with the
+expected error.
 
-Generates deliberately invalid / mutated Eon programs across 7 soundness families and asserts
-that `eonc check` rejects EVERY SINGLE ONE with the expected Zero-Mercy / safety diagnostic
-(0 missed out of N).
-
-Soundness families covered:
+Kinds of errors:
   1. Bounds off-by-one & slice bounds (`E0107`)
   2. Integer overflow / underflow / div0 / bad shift / signed MIN neg (`E0108`)
   3. Law of Exclusivity & borrow/closure/view-struct aliasing (`E0118`)
