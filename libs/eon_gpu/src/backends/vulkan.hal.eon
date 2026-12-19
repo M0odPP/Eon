@@ -226,6 +226,16 @@ pub fn ptr_paths(_s: *[scene.PathVertex]) -> u64 {
 }
 
 @naked
+pub fn ptr_blurs(_s: *[scene.BackdropBlur]) -> u64 {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
 pub fn vk_c1(_fp: u64, _a0: u64) -> u64 {
     comptime if @target_os() == .Windows {
         raw { asm("mov rax, rdi; mov rcx, rsi; push r11; push r11; push r11; push r11; push r11; call rax; pop r11; pop r11; pop r11; pop r11; pop r11; ret", options(noreturn)); }
@@ -617,6 +627,34 @@ pub struct VulkanRenderer {
     pub ssbo_mems: [12]u64;
     pub ssbo_ptrs: [12]u64;
 
+    // In-window backdrop blur pipelines, offscreen ping-pong targets, and compatible render passes
+    pub blur_desc_layout: u64;
+    pub blur_pipe_layout: u64;
+    pub blur_desc_pool: u64;
+    pub blur_desc_sets: [4]u64;
+    pub blur_pipe: u64;
+    pub backdrop_pipe: u64;
+    pub blit_pipe: u64;
+    pub blur_ssbo_buf: u64;
+    pub blur_ssbo_mem: u64;
+    pub blur_ssbo_ptr: u64;
+    pub rp_off_clear: u64;
+    pub rp_off_load: u64;
+    pub rp_blur: u64;
+    pub rp_swap_blit: u64;
+    pub off_w: u32;
+    pub off_h: u32;
+    pub blur_w: u32;
+    pub blur_h: u32;
+    pub scene_imgs: [2]u64;
+    pub scene_mems: [2]u64;
+    pub scene_views: [2]u64;
+    pub scene_fbs: [2]u64;
+    pub blur_imgs: [2]u64;
+    pub blur_mems: [2]u64;
+    pub blur_views: [2]u64;
+    pub blur_fbs: [2]u64;
+
     // Atlas textures (0 = R8 mono, 1..4 = poly shelf pages 0..3, 5..12 = full-res slots 16..23)
     pub sampler: u64;
     pub atlas_imgs: [13]u64;
@@ -709,6 +747,13 @@ impl VulkanRenderer {
             desc_layout: 0_u64, pipe_layout: 0_u64, desc_pool: 0_u64,
             desc_sets: [0_u64; 12], poly_desc_sets: [0_u64; 24], pipelines: [0_u64; 6],
             ssbo_bufs: [0_u64; 12], ssbo_mems: [0_u64; 12], ssbo_ptrs: [0_u64; 12],
+            blur_desc_layout: 0_u64, blur_pipe_layout: 0_u64, blur_desc_pool: 0_u64,
+            blur_desc_sets: [0_u64; 4], blur_pipe: 0_u64, backdrop_pipe: 0_u64, blit_pipe: 0_u64,
+            blur_ssbo_buf: 0_u64, blur_ssbo_mem: 0_u64, blur_ssbo_ptr: 0_u64,
+            rp_off_clear: 0_u64, rp_off_load: 0_u64, rp_blur: 0_u64, rp_swap_blit: 0_u64,
+            off_w: 0_u32, off_h: 0_u32, blur_w: 0_u32, blur_h: 0_u32,
+            scene_imgs: [0_u64; 2], scene_mems: [0_u64; 2], scene_views: [0_u64; 2], scene_fbs: [0_u64; 2],
+            blur_imgs: [0_u64; 2], blur_mems: [0_u64; 2], blur_views: [0_u64; 2], blur_fbs: [0_u64; 2],
             sampler: 0_u64, atlas_imgs: [0_u64; 13], atlas_mems: [0_u64; 13], atlas_views: [0_u64; 13],
             atlas_w: [0_u32; 13], atlas_h: [0_u32; 13], atlas_gen: [0_u64; 13], atlas_init: [false; 13],
             staging_buf: 0_u64, staging_mem: 0_u64, staging_ptr: 0_u64, staging_cap: 0_u64, staging_off: 0_u64,
@@ -876,6 +921,439 @@ impl VulkanRenderer {
         _ = vk_c3(fn_destroy_sm, self.device, fs_mod, 0_u64);
         if rc != 0_i32 { return 0_u64; }
         return pipe;
+    }
+
+    fn create_simple_rp(
+        self: *Self,
+        fn_create_rp: u64,
+        load_op: u32,
+        init_layout: u32,
+        final_layout: u32,
+    ) -> u64 {
+        var att: [36]u8 = [0_u8; 36];
+        w32(&mut att, 4_usize, self.swap_format);
+        w32(&mut att, 8_usize, 1_u32);
+        w32(&mut att, 12_usize, load_op);
+        w32(&mut att, 16_usize, 0_u32); // STORE
+        w32(&mut att, 20_usize, 2_u32); // DONT_CARE
+        w32(&mut att, 24_usize, 1_u32); // DONT_CARE
+        w32(&mut att, 28_usize, init_layout);
+        w32(&mut att, 32_usize, final_layout);
+
+        var att_ref: [8]u8 = [0_u8; 8];
+        w32(&mut att_ref, 0_usize, 0_u32);
+        w32(&mut att_ref, 4_usize, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+        var subpass: [72]u8 = [0_u8; 72];
+        w32(&mut subpass, 4_usize, 0_u32);
+        w32(&mut subpass, 24_usize, 1_u32);
+        w64(&mut subpass, 32_usize, ptr_mut_u8(&mut att_ref));
+
+        var deps: [56]u8 = [0_u8; 56];
+        // Dep 0: EXTERNAL -> 0
+        w32(&mut deps, 0_usize, 0xFFFFFFFF_u32);
+        w32(&mut deps, 4_usize, 0_u32);
+        w32(&mut deps, 8_usize, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        w32(&mut deps, 12_usize, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        w32(&mut deps, 16_usize, 0x120_u32); // SHADER_READ | COLOR_ATTACHMENT_WRITE
+        w32(&mut deps, 20_usize, 0x180_u32); // COLOR_ATTACHMENT_READ | COLOR_ATTACHMENT_WRITE
+        w32(&mut deps, 24_usize, 1_u32);     // BY_REGION
+        // Dep 1: 0 -> EXTERNAL (for SHADER_READ_ONLY_OPTIMAL targets)
+        w32(&mut deps, 28_usize, 0_u32);
+        w32(&mut deps, 32_usize, 0xFFFFFFFF_u32);
+        w32(&mut deps, 36_usize, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        w32(&mut deps, 40_usize, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        w32(&mut deps, 44_usize, 0x100_u32); // COLOR_ATTACHMENT_WRITE
+        w32(&mut deps, 48_usize, 0x1A0_u32); // SHADER_READ | COLOR_ATTACHMENT_READ | COLOR_ATTACHMENT_WRITE
+        w32(&mut deps, 52_usize, 1_u32);     // BY_REGION
+
+        let dep_cnt: u32 = if final_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR { 1_u32 } else { 2_u32 };
+        var rpci: [64]u8 = [0_u8; 64];
+        w32(&mut rpci, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
+        w32(&mut rpci, 20_usize, 1_u32);
+        w64(&mut rpci, 24_usize, ptr_mut_u8(&mut att));
+        w32(&mut rpci, 32_usize, 1_u32);
+        w64(&mut rpci, 40_usize, ptr_mut_u8(&mut subpass));
+        w32(&mut rpci, 48_usize, dep_cnt);
+        w64(&mut rpci, 56_usize, ptr_mut_u8(&mut deps));
+        var rph: u64 = 0_u64;
+        if vk_c4(fn_create_rp, self.device, ptr_mut_u8(&mut rpci), 0_u64, ptr_u64(&mut rph)).trunc.[i32]() != 0_i32 {
+            return 0_u64;
+        }
+        return rph;
+    }
+
+    fn create_post_pipeline(
+        self: *Self,
+        fn_create_sm: u64,
+        fn_destroy_sm: u64,
+        fn_create_gp: u64,
+        vs_spv: *[u8],
+        vs_entry_z: *[u8],
+        fs_spv: *[u8],
+        fs_entry_z: *[u8],
+    ) -> u64 {
+        let vs_mod = self.create_shader_mod(fn_create_sm, vs_spv);
+        let fs_mod = self.create_shader_mod(fn_create_sm, fs_spv);
+        if vs_mod == 0_u64 || fs_mod == 0_u64 {
+            if vs_mod != 0_u64 { _ = vk_c3(fn_destroy_sm, self.device, vs_mod, 0_u64); }
+            if fs_mod != 0_u64 { _ = vk_c3(fn_destroy_sm, self.device, fs_mod, 0_u64); }
+            return 0_u64;
+        }
+        var stages: [96]u8 = [0_u8; 96];
+        w32(&mut stages, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+        w32(&mut stages, 20_usize, VK_SHADER_STAGE_VERTEX_BIT);
+        w64(&mut stages, 24_usize, vs_mod);
+        w64(&mut stages, 32_usize, ptr_u8(vs_entry_z));
+        w32(&mut stages, 48_usize, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+        w32(&mut stages, 68_usize, VK_SHADER_STAGE_FRAGMENT_BIT);
+        w64(&mut stages, 72_usize, fs_mod);
+        w64(&mut stages, 80_usize, ptr_u8(fs_entry_z));
+
+        var vi: [48]u8 = [0_u8; 48];
+        w32(&mut vi, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+        var ia: [32]u8 = [0_u8; 32];
+        w32(&mut ia, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+        w32(&mut ia, 20_usize, 3_u32);
+        var vp: [48]u8 = [0_u8; 48];
+        w32(&mut vp, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+        w32(&mut vp, 20_usize, 1_u32);
+        w32(&mut vp, 32_usize, 1_u32);
+        var rs: [64]u8 = [0_u8; 64];
+        w32(&mut rs, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+        wf32(&mut rs, 60_usize, 1.0_f32);
+        var ms: [48]u8 = [0_u8; 48];
+        w32(&mut ms, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+        w32(&mut ms, 20_usize, 1_u32);
+
+        // blendEnable = VK_FALSE (blur, backdrop composite and blit write final colors)
+        var cba: [32]u8 = [0_u8; 32];
+        w32(&mut cba, 28_usize, 15_u32); // RGBA write mask
+        var cb: [56]u8 = [0_u8; 56];
+        w32(&mut cb, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+        w32(&mut cb, 28_usize, 1_u32);
+        w64(&mut cb, 32_usize, ptr_mut_u8(&mut cba));
+
+        var dyn_arr: [8]u8 = [0_u8; 8];
+        w32(&mut dyn_arr, 0_usize, 0_u32);
+        w32(&mut dyn_arr, 4_usize, 1_u32);
+        var ds: [32]u8 = [0_u8; 32];
+        w32(&mut ds, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+        w32(&mut ds, 20_usize, 2_u32);
+        w64(&mut ds, 24_usize, ptr_mut_u8(&mut dyn_arr));
+
+        var gp: [144]u8 = [0_u8; 144];
+        w32(&mut gp, 0_usize, VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+        w32(&mut gp, 20_usize, 2_u32);
+        w64(&mut gp, 24_usize, ptr_mut_u8(&mut stages));
+        w64(&mut gp, 32_usize, ptr_mut_u8(&mut vi));
+        w64(&mut gp, 40_usize, ptr_mut_u8(&mut ia));
+        w64(&mut gp, 56_usize, ptr_mut_u8(&mut vp));
+        w64(&mut gp, 64_usize, ptr_mut_u8(&mut rs));
+        w64(&mut gp, 72_usize, ptr_mut_u8(&mut ms));
+        w64(&mut gp, 88_usize, ptr_mut_u8(&mut cb));
+        w64(&mut gp, 96_usize, ptr_mut_u8(&mut ds));
+        w64(&mut gp, 104_usize, self.blur_pipe_layout);
+        w64(&mut gp, 112_usize, self.rp_blur);
+
+        var pipe: u64 = 0_u64;
+        let rc = vk_c6(fn_create_gp, self.device, 0_u64, 1_u64, ptr_mut_u8(&mut gp), 0_u64, ptr_u64(&mut pipe)).trunc.[i32]();
+        _ = vk_c3(fn_destroy_sm, self.device, vs_mod, 0_u64);
+        _ = vk_c3(fn_destroy_sm, self.device, fs_mod, 0_u64);
+        if rc != 0_i32 { return 0_u64; }
+        return pipe;
+    }
+
+    fn create_offscreen_target(
+        self: *Self,
+        w: u32,
+        h: u32,
+        rp: u64,
+        out_img: *mut u64,
+        out_mem: *mut u64,
+        out_view: *mut u64,
+        out_fb: *mut u64,
+    ) -> bool {
+        var ici: [88]u8 = [0_u8; 88];
+        w32(&mut ici, 0_usize, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        w32(&mut ici, 20_usize, 1_u32); // 2D
+        w32(&mut ici, 24_usize, self.swap_format);
+        w32(&mut ici, 28_usize, w);
+        w32(&mut ici, 32_usize, h);
+        w32(&mut ici, 36_usize, 1_u32);
+        w32(&mut ici, 40_usize, 1_u32);
+        w32(&mut ici, 44_usize, 1_u32);
+        w32(&mut ici, 48_usize, 1_u32);
+        w32(&mut ici, 52_usize, 0_u32); // OPTIMAL
+        w32(&mut ici, 56_usize, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        var img: u64 = 0_u64;
+        if vk_c4(self.fn_create_img, self.device, ptr_mut_u8(&mut ici), 0_u64, ptr_u64(&mut img)).trunc.[i32]() != 0_i32 || img == 0_u64 {
+            return false;
+        }
+        var req: [24]u8 = [0_u8; 24];
+        _ = vk_c3(self.fn_get_img_req, self.device, img, ptr_mut_u8(&mut req));
+        let mt = self.find_mem_type(r32(&req, 16_usize), 0_u32);
+        var mai: [32]u8 = [0_u8; 32];
+        w32(&mut mai, 0_usize, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        w64(&mut mai, 16_usize, r64(&req, 0_usize));
+        w32(&mut mai, 24_usize, mt);
+        var mem: u64 = 0_u64;
+        if vk_c4(self.fn_alloc_mem, self.device, ptr_mut_u8(&mut mai), 0_u64, ptr_u64(&mut mem)).trunc.[i32]() != 0_i32 || mem == 0_u64 {
+            _ = vk_c3(self.fn_destroy_img, self.device, img, 0_u64);
+            return false;
+        }
+        if vk_c4(self.fn_bind_img_mem, self.device, img, mem, 0_u64).trunc.[i32]() != 0_i32 {
+            _ = vk_c3(self.fn_destroy_img, self.device, img, 0_u64);
+            _ = vk_c3(self.fn_free_mem, self.device, mem, 0_u64);
+            return false;
+        }
+        var ivci: [80]u8 = [0_u8; 80];
+        w32(&mut ivci, 0_usize, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        w64(&mut ivci, 24_usize, img);
+        w32(&mut ivci, 32_usize, 1_u32);
+        w32(&mut ivci, 36_usize, self.swap_format);
+        w32(&mut ivci, 56_usize, 1_u32);
+        w32(&mut ivci, 64_usize, 1_u32);
+        w32(&mut ivci, 72_usize, 1_u32);
+        var vh: u64 = 0_u64;
+        if vk_c4(self.fn_create_view, self.device, ptr_mut_u8(&mut ivci), 0_u64, ptr_u64(&mut vh)).trunc.[i32]() != 0_i32 || vh == 0_u64 {
+            _ = vk_c3(self.fn_destroy_img, self.device, img, 0_u64);
+            _ = vk_c3(self.fn_free_mem, self.device, mem, 0_u64);
+            return false;
+        }
+        var att_h = vh;
+        var fbci: [64]u8 = [0_u8; 64];
+        w32(&mut fbci, 0_usize, VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+        w64(&mut fbci, 24_usize, rp);
+        w32(&mut fbci, 32_usize, 1_u32);
+        w64(&mut fbci, 40_usize, ptr_u64(&mut att_h));
+        w32(&mut fbci, 48_usize, w);
+        w32(&mut fbci, 52_usize, h);
+        w32(&mut fbci, 56_usize, 1_u32);
+        var fbh: u64 = 0_u64;
+        if vk_c4(self.fn_create_fb, self.device, ptr_mut_u8(&mut fbci), 0_u64, ptr_u64(&mut fbh)).trunc.[i32]() != 0_i32 || fbh == 0_u64 {
+            _ = vk_c3(self.fn_destroy_view, self.device, vh, 0_u64);
+            _ = vk_c3(self.fn_destroy_img, self.device, img, 0_u64);
+            _ = vk_c3(self.fn_free_mem, self.device, mem, 0_u64);
+            return false;
+        }
+        out_img.* = img;
+        out_mem.* = mem;
+        out_view.* = vh;
+        out_fb.* = fbh;
+        return true;
+    }
+
+    fn destroy_blur_targets(self: *mut Self) {
+        if self.device == 0_u64 { return; }
+        var i: usize = 0_usize;
+        while i < 2_usize {
+            if self.scene_fbs[i] != 0_u64 && self.fn_destroy_fb != 0_u64 { _ = vk_c3(self.fn_destroy_fb, self.device, self.scene_fbs[i], 0_u64); }
+            if self.scene_views[i] != 0_u64 && self.fn_destroy_view != 0_u64 { _ = vk_c3(self.fn_destroy_view, self.device, self.scene_views[i], 0_u64); }
+            if self.scene_imgs[i] != 0_u64 && self.fn_destroy_img != 0_u64 { _ = vk_c3(self.fn_destroy_img, self.device, self.scene_imgs[i], 0_u64); }
+            if self.scene_mems[i] != 0_u64 && self.fn_free_mem != 0_u64 { _ = vk_c3(self.fn_free_mem, self.device, self.scene_mems[i], 0_u64); }
+            self.scene_fbs[i] = 0_u64; self.scene_views[i] = 0_u64; self.scene_imgs[i] = 0_u64; self.scene_mems[i] = 0_u64;
+
+            if self.blur_fbs[i] != 0_u64 && self.fn_destroy_fb != 0_u64 { _ = vk_c3(self.fn_destroy_fb, self.device, self.blur_fbs[i], 0_u64); }
+            if self.blur_views[i] != 0_u64 && self.fn_destroy_view != 0_u64 { _ = vk_c3(self.fn_destroy_view, self.device, self.blur_views[i], 0_u64); }
+            if self.blur_imgs[i] != 0_u64 && self.fn_destroy_img != 0_u64 { _ = vk_c3(self.fn_destroy_img, self.device, self.blur_imgs[i], 0_u64); }
+            if self.blur_mems[i] != 0_u64 && self.fn_free_mem != 0_u64 { _ = vk_c3(self.fn_free_mem, self.device, self.blur_mems[i], 0_u64); }
+            self.blur_fbs[i] = 0_u64; self.blur_views[i] = 0_u64; self.blur_imgs[i] = 0_u64; self.blur_mems[i] = 0_u64;
+            i = i +% 1_usize;
+        }
+        self.off_w = 0_u32;
+        self.off_h = 0_u32;
+        self.blur_w = 0_u32;
+        self.blur_h = 0_u32;
+    }
+
+    fn write_blur_ds(self: *Self, dset: u64, view1: u64, view2: u64) {
+        if dset == 0_u64 || view1 == 0_u64 || view2 == 0_u64 || self.blur_ssbo_buf == 0_u64 { return; }
+        var bi: [24]u8 = [0_u8; 24];
+        w64(&mut bi, 0_usize, self.blur_ssbo_buf);
+        w64(&mut bi, 8_usize, 0_u64);
+        w64(&mut bi, 16_usize, 4096_u64);
+
+        var ii1: [24]u8 = [0_u8; 24];
+        w64(&mut ii1, 0_usize, self.sampler);
+        w64(&mut ii1, 8_usize, view1);
+        w32(&mut ii1, 16_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        var ii2: [24]u8 = [0_u8; 24];
+        w64(&mut ii2, 0_usize, self.sampler);
+        w64(&mut ii2, 8_usize, view2);
+        w32(&mut ii2, 16_usize, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        var writes: [192]u8 = [0_u8; 192];
+        // Write 0: binding 0 = BackdropBlur SSBO
+        w32(&mut writes, 0_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w64(&mut writes, 16_usize, dset);
+        w32(&mut writes, 24_usize, 0_u32);
+        w32(&mut writes, 32_usize, 1_u32);
+        w32(&mut writes, 36_usize, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        w64(&mut writes, 48_usize, ptr_mut_u8(&mut bi));
+        // Write 1: binding 1 = primary sampled image
+        w32(&mut writes, 64_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w64(&mut writes, 80_usize, dset);
+        w32(&mut writes, 88_usize, 1_u32);
+        w32(&mut writes, 96_usize, 1_u32);
+        w32(&mut writes, 100_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        w64(&mut writes, 104_usize, ptr_mut_u8(&mut ii1));
+        // Write 2: binding 2 = secondary sampled image
+        w32(&mut writes, 128_usize, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w64(&mut writes, 144_usize, dset);
+        w32(&mut writes, 152_usize, 2_u32);
+        w32(&mut writes, 160_usize, 1_u32);
+        w32(&mut writes, 164_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        w64(&mut writes, 168_usize, ptr_mut_u8(&mut ii2));
+        _ = vk_c5(self.fn_update_ds, self.device, 3_u64, ptr_mut_u8(&mut writes), 0_u64, 0_u64);
+    }
+
+    fn ensure_blur_targets(self: *mut Self, w: u32, h: u32) -> bool {
+        if w == 0_u32 || h == 0_u32 || self.rp_off_clear == 0_u64 || self.rp_off_load == 0_u64
+            || self.rp_blur == 0_u64 || self.rp_swap_blit == 0_u64
+            || self.blur_pipe == 0_u64 || self.backdrop_pipe == 0_u64 || self.blit_pipe == 0_u64
+        {
+            return false;
+        }
+        if self.off_w == w && self.off_h == h
+            && self.scene_fbs[0_usize] != 0_u64 && self.scene_fbs[1_usize] != 0_u64
+            && self.blur_fbs[0_usize] != 0_u64 && self.blur_fbs[1_usize] != 0_u64
+        {
+            return true;
+        }
+        self.destroy_blur_targets();
+        let bw = if w > 1_u32 { w / 2_u32 } else { 1_u32 };
+        let bh = if h > 1_u32 { h / 2_u32 } else { 1_u32 };
+        var i: usize = 0_usize;
+        while i < 2_usize {
+            var si: u64 = 0_u64; var sm: u64 = 0_u64; var sv: u64 = 0_u64; var sf: u64 = 0_u64;
+            if !self.create_offscreen_target(w, h, self.rp_off_clear, &mut si, &mut sm, &mut sv, &mut sf) {
+                self.destroy_blur_targets();
+                return false;
+            }
+            self.scene_imgs[i] = si; self.scene_mems[i] = sm; self.scene_views[i] = sv; self.scene_fbs[i] = sf;
+
+            var bi: u64 = 0_u64; var bm: u64 = 0_u64; var bv: u64 = 0_u64; var bf: u64 = 0_u64;
+            if !self.create_offscreen_target(bw, bh, self.rp_blur, &mut bi, &mut bm, &mut bv, &mut bf) {
+                self.destroy_blur_targets();
+                return false;
+            }
+            self.blur_imgs[i] = bi; self.blur_mems[i] = bm; self.blur_views[i] = bv; self.blur_fbs[i] = bf;
+            i = i +% 1_usize;
+        }
+        self.off_w = w;
+        self.off_h = h;
+        self.blur_w = bw;
+        self.blur_h = bh;
+        self.write_blur_ds(self.blur_desc_sets[0_usize], self.scene_views[0_usize], self.blur_views[1_usize]);
+        self.write_blur_ds(self.blur_desc_sets[1_usize], self.scene_views[1_usize], self.blur_views[1_usize]);
+        self.write_blur_ds(self.blur_desc_sets[2_usize], self.blur_views[0_usize], self.blur_views[1_usize]);
+        self.write_blur_ds(self.blur_desc_sets[3_usize], self.blur_views[1_usize], self.blur_views[0_usize]);
+        return true;
+    }
+
+    fn record_blur_pass(self: *Self, cmd_buf: u64, dst_fb: u64, dst_w: u32, dst_h: u32, dset_idx: usize, step_u: f32, step_v: f32) {
+        var rpbi: [64]u8 = [0_u8; 64];
+        w32(&mut rpbi, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+        w64(&mut rpbi, 16_usize, self.rp_blur);
+        w64(&mut rpbi, 24_usize, dst_fb);
+        w32(&mut rpbi, 40_usize, dst_w);
+        w32(&mut rpbi, 44_usize, dst_h);
+        _ = vk_c3(self.fn_begin_rp, cmd_buf, ptr_mut_u8(&mut rpbi), 0_u64);
+
+        var vp: [24]u8 = [0_u8; 24];
+        wf32(&mut vp, 8_usize, dst_w.to_float.[f32]());
+        wf32(&mut vp, 12_usize, dst_h.to_float.[f32]());
+        wf32(&mut vp, 20_usize, 1.0_f32);
+        _ = vk_c4(self.fn_set_vp, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut vp));
+
+        var sc_r: [16]u8 = [0_u8; 16];
+        w32(&mut sc_r, 8_usize, dst_w);
+        w32(&mut sc_r, 12_usize, dst_h);
+        _ = vk_c4(self.fn_set_sc, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut sc_r));
+
+        _ = vk_c3(self.fn_bind_pipe, cmd_buf, 0_u64, self.blur_pipe);
+        var dsh = if dset_idx < 4_usize { self.blur_desc_sets[dset_idx] } else { self.blur_desc_sets[0_usize] };
+        _ = vk_c8(self.fn_bind_ds, cmd_buf, 0_u64, self.blur_pipe_layout, 0_u64, 1_u64, ptr_u64(&mut dsh), 0_u64, 0_u64);
+
+        var pc: [16]u8 = [0_u8; 16];
+        wf32(&mut pc, 0_usize, step_u);
+        wf32(&mut pc, 4_usize, step_v);
+        _ = vk_c6(self.fn_push_const, cmd_buf, self.blur_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
+        _ = vk_c5(self.fn_draw, cmd_buf, 3_u64, 1_u64, 0_u64, 0_u64);
+        _ = vk_c1(self.fn_end_rp, cmd_buf);
+    }
+
+    fn record_blur_and_composite(self: *Self, cmd_buf: u64, cur_scene: usize, blur_idx: usize, blur_radius: f32) {
+        let sw_f = if self.swap_w > 0_u32 { self.swap_w.to_float.[f32]() } else { 1.0_f32 };
+        let bw_f = if self.blur_w > 0_u32 { self.blur_w.to_float.[f32]() } else { 1.0_f32 };
+        let bh_f = if self.blur_h > 0_u32 { self.blur_h.to_float.[f32]() } else { 1.0_f32 };
+        var r_norm = blur_radius * 0.05_f32; // blur_radius / 20.0
+        if r_norm < 0.35_f32 { r_norm = 0.35_f32; }
+        if r_norm > 1.8_f32 { r_norm = 1.8_f32; }
+
+        // 6-pass half-res separable 9-tap Gaussian (3 horizontal and vertical iterations)
+        self.record_blur_pass(cmd_buf, self.blur_fbs[0_usize], self.blur_w, self.blur_h, cur_scene, (1.2_f32 * r_norm) / sw_f, 0.0_f32);
+        self.record_blur_pass(cmd_buf, self.blur_fbs[1_usize], self.blur_w, self.blur_h, 2_usize, 0.0_f32, (1.0_f32 * r_norm) / bh_f);
+        self.record_blur_pass(cmd_buf, self.blur_fbs[0_usize], self.blur_w, self.blur_h, 3_usize, (1.4_f32 * r_norm) / bw_f, 0.0_f32);
+        self.record_blur_pass(cmd_buf, self.blur_fbs[1_usize], self.blur_w, self.blur_h, 2_usize, 0.0_f32, (1.4_f32 * r_norm) / bh_f);
+        self.record_blur_pass(cmd_buf, self.blur_fbs[0_usize], self.blur_w, self.blur_h, 3_usize, (1.8_f32 * r_norm) / bw_f, 0.0_f32);
+        self.record_blur_pass(cmd_buf, self.blur_fbs[1_usize], self.blur_w, self.blur_h, 2_usize, 0.0_f32, (1.8_f32 * r_norm) / bh_f);
+
+        // Composite `(scene[cur_scene], blur[1]) -> scene[1 - cur_scene]` with rounded-rectangle coverage
+        let next_scene: usize = if cur_scene == 0_usize { 1_usize } else { 0_usize };
+        var rpbi: [64]u8 = [0_u8; 64];
+        w32(&mut rpbi, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+        w64(&mut rpbi, 16_usize, self.rp_blur);
+        w64(&mut rpbi, 24_usize, self.scene_fbs[next_scene]);
+        w32(&mut rpbi, 40_usize, self.swap_w);
+        w32(&mut rpbi, 44_usize, self.swap_h);
+        _ = vk_c3(self.fn_begin_rp, cmd_buf, ptr_mut_u8(&mut rpbi), 0_u64);
+
+        var vp: [24]u8 = [0_u8; 24];
+        wf32(&mut vp, 8_usize, self.swap_w.to_float.[f32]());
+        wf32(&mut vp, 12_usize, self.swap_h.to_float.[f32]());
+        wf32(&mut vp, 20_usize, 1.0_f32);
+        _ = vk_c4(self.fn_set_vp, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut vp));
+
+        var sc_r: [16]u8 = [0_u8; 16];
+        w32(&mut sc_r, 8_usize, self.swap_w);
+        w32(&mut sc_r, 12_usize, self.swap_h);
+        _ = vk_c4(self.fn_set_sc, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut sc_r));
+
+        _ = vk_c3(self.fn_bind_pipe, cmd_buf, 0_u64, self.backdrop_pipe);
+        var dsh = if cur_scene == 0_usize { self.blur_desc_sets[0_usize] } else { self.blur_desc_sets[1_usize] };
+        _ = vk_c8(self.fn_bind_ds, cmd_buf, 0_u64, self.blur_pipe_layout, 0_u64, 1_u64, ptr_u64(&mut dsh), 0_u64, 0_u64);
+        _ = vk_c5(self.fn_draw, cmd_buf, 3_u64, 1_u64, 0_u64, blur_idx.widen.[u64]());
+        _ = vk_c1(self.fn_end_rp, cmd_buf);
+    }
+
+    fn record_blit_to_swap(self: *Self, cmd_buf: u64, swap_fb: u64, cur_scene: usize) {
+        var rpbi: [64]u8 = [0_u8; 64];
+        w32(&mut rpbi, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+        w64(&mut rpbi, 16_usize, self.rp_swap_blit);
+        w64(&mut rpbi, 24_usize, swap_fb);
+        w32(&mut rpbi, 40_usize, self.swap_w);
+        w32(&mut rpbi, 44_usize, self.swap_h);
+        _ = vk_c3(self.fn_begin_rp, cmd_buf, ptr_mut_u8(&mut rpbi), 0_u64);
+
+        var vp: [24]u8 = [0_u8; 24];
+        wf32(&mut vp, 8_usize, self.swap_w.to_float.[f32]());
+        wf32(&mut vp, 12_usize, self.swap_h.to_float.[f32]());
+        wf32(&mut vp, 20_usize, 1.0_f32);
+        _ = vk_c4(self.fn_set_vp, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut vp));
+
+        var sc_r: [16]u8 = [0_u8; 16];
+        w32(&mut sc_r, 8_usize, self.swap_w);
+        w32(&mut sc_r, 12_usize, self.swap_h);
+        _ = vk_c4(self.fn_set_sc, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut sc_r));
+
+        _ = vk_c3(self.fn_bind_pipe, cmd_buf, 0_u64, self.blit_pipe);
+        var dsh = if cur_scene == 0_usize { self.blur_desc_sets[0_usize] } else { self.blur_desc_sets[1_usize] };
+        _ = vk_c8(self.fn_bind_ds, cmd_buf, 0_u64, self.blur_pipe_layout, 0_u64, 1_u64, ptr_u64(&mut dsh), 0_u64, 0_u64);
+        _ = vk_c5(self.fn_draw, cmd_buf, 3_u64, 1_u64, 0_u64, 0_u64);
+        _ = vk_c1(self.fn_end_rp, cmd_buf);
     }
 
     pub fn create_host_buffer(
@@ -1621,6 +2099,12 @@ impl VulkanRenderer {
                 return false;
             }
 
+            // Create compatible render passes for in-window backdrop blur (all 1 attachment, swap_format, 1 sample)
+            self.rp_off_clear = self.create_simple_rp(fn_create_rp, 1_u32, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            self.rp_off_load = self.create_simple_rp(fn_create_rp, 0_u32, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            self.rp_blur = self.create_simple_rp(fn_create_rp, 2_u32, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            self.rp_swap_blit = self.create_simple_rp(fn_create_rp, 2_u32, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+
             // Create Framebuffers
             si = 0_u32;
             while si < self.swap_count {
@@ -1700,6 +2184,80 @@ impl VulkanRenderer {
             {
                 self.destroy();
                 return false;
+            }
+
+            // Create Backdrop Blur descriptor set layout (b0=SSBO, b1=sampler, b2=sampler), pipeline layout & 3 pipelines
+            if self.rp_blur != 0_u64 {
+                var b_binds: [72]u8 = [0_u8; 72];
+                w32(&mut b_binds, 0_usize, 0_u32);
+                w32(&mut b_binds, 4_usize, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                w32(&mut b_binds, 8_usize, 1_u32);
+                w32(&mut b_binds, 12_usize, VK_SHADER_STAGE_VERTEX_BIT);
+
+                w32(&mut b_binds, 24_usize, 1_u32);
+                w32(&mut b_binds, 28_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                w32(&mut b_binds, 32_usize, 1_u32);
+                w32(&mut b_binds, 36_usize, VK_SHADER_STAGE_FRAGMENT_BIT);
+
+                w32(&mut b_binds, 48_usize, 2_u32);
+                w32(&mut b_binds, 52_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                w32(&mut b_binds, 56_usize, 1_u32);
+                w32(&mut b_binds, 60_usize, VK_SHADER_STAGE_FRAGMENT_BIT);
+
+                var bdslci: [32]u8 = [0_u8; 32];
+                w32(&mut bdslci, 0_usize, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+                w32(&mut bdslci, 20_usize, 3_u32);
+                w64(&mut bdslci, 24_usize, ptr_mut_u8(&mut b_binds));
+                if vk_c4(fn_create_dlayout, self.device, ptr_mut_u8(&mut bdslci), 0_u64, ptr_u64(&mut self.blur_desc_layout)).trunc.[i32]() == 0_i32 {
+                    var bpcr: [12]u8 = [0_u8; 12];
+                    w32(&mut bpcr, 0_usize, VK_SHADER_STAGE_VERTEX_BIT);
+                    w32(&mut bpcr, 4_usize, 0_u32);
+                    w32(&mut bpcr, 8_usize, 16_u32);
+                    var bdsl_h = self.blur_desc_layout;
+                    var bplci: [48]u8 = [0_u8; 48];
+                    w32(&mut bplci, 0_usize, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+                    w32(&mut bplci, 20_usize, 1_u32);
+                    w64(&mut bplci, 24_usize, ptr_u64(&mut bdsl_h));
+                    w32(&mut bplci, 32_usize, 1_u32);
+                    w64(&mut bplci, 40_usize, ptr_mut_u8(&mut bpcr));
+                    if vk_c4(fn_create_playout, self.device, ptr_mut_u8(&mut bplci), 0_u64, ptr_u64(&mut self.blur_pipe_layout)).trunc.[i32]() == 0_i32 {
+                        self.blur_pipe = self.create_post_pipeline(fn_create_sm, fn_destroy_sm, fn_create_gp, @embed_gpu_spirv("blur_vs"), "blur_vs\0".as_bytes(), @embed_gpu_spirv("blur_fs"), "blur_fs\0".as_bytes());
+                        self.backdrop_pipe = self.create_post_pipeline(fn_create_sm, fn_destroy_sm, fn_create_gp, @embed_gpu_spirv("backdrop_vs"), "backdrop_vs\0".as_bytes(), @embed_gpu_spirv("backdrop_fs"), "backdrop_fs\0".as_bytes());
+                        self.blit_pipe = self.create_post_pipeline(fn_create_sm, fn_destroy_sm, fn_create_gp, @embed_gpu_spirv("blit_vs"), "blit_vs\0".as_bytes(), @embed_gpu_spirv("blit_fs"), "blit_fs\0".as_bytes());
+                    }
+
+                    var bpsizes: [16]u8 = [0_u8; 16];
+                    w32(&mut bpsizes, 0_usize, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+                    w32(&mut bpsizes, 4_usize, 4_u32);
+                    w32(&mut bpsizes, 8_usize, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+                    w32(&mut bpsizes, 12_usize, 8_u32);
+                    var bdpci: [40]u8 = [0_u8; 40];
+                    w32(&mut bdpci, 0_usize, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+                    w32(&mut bdpci, 20_usize, 4_u32);
+                    w32(&mut bdpci, 24_usize, 2_u32);
+                    w64(&mut bdpci, 32_usize, ptr_mut_u8(&mut bpsizes));
+                    if vk_c4(fn_create_dpool, self.device, ptr_mut_u8(&mut bdpci), 0_u64, ptr_u64(&mut self.blur_desc_pool)).trunc.[i32]() == 0_i32 {
+                        var bl4: [32]u8 = [0_u8; 32];
+                        var bli: usize = 0_usize;
+                        while bli < 4_usize { w64(&mut bl4, bli *% 8_usize, self.blur_desc_layout); bli = bli +% 1_usize; }
+                        var bdsai: [40]u8 = [0_u8; 40];
+                        w32(&mut bdsai, 0_usize, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+                        w64(&mut bdsai, 16_usize, self.blur_desc_pool);
+                        w32(&mut bdsai, 24_usize, 4_u32);
+                        w64(&mut bdsai, 32_usize, ptr_mut_u8(&mut bl4));
+                        var bds_out: [32]u8 = [0_u8; 32];
+                        if vk_c3(fn_alloc_ds, self.device, ptr_mut_u8(&mut bdsai), ptr_mut_u8(&mut bds_out)).trunc.[i32]() == 0_i32 {
+                            bli = 0_usize;
+                            while bli < 4_usize { self.blur_desc_sets[bli] = r64(&bds_out, bli *% 8_usize); bli = bli +% 1_usize; }
+                        }
+                    }
+                    var bbh: u64 = 0_u64; var bmh: u64 = 0_u64; var bmp: u64 = 0_u64;
+                    if self.create_host_buffer(fn_create_buf, fn_get_buf_req, fn_bind_buf_mem, fn_map_mem, 4096_u64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &mut bbh, &mut bmh, &mut bmp) {
+                        self.blur_ssbo_buf = bbh;
+                        self.blur_ssbo_mem = bmh;
+                        self.blur_ssbo_ptr = bmp;
+                    }
+                }
             }
 
             // Create 12 persistent mapped SSBOs (2 frames-in-flight x 6 layers) + 8 MiB staging buffer
@@ -1925,7 +2483,8 @@ impl VulkanRenderer {
             self.swap_pre_tf = pre_tf;
             self.swap_comp_alpha = comp_alpha;
 
-            // Destroy old framebuffers & swapchain image views before creating replacement swapchain
+            // Destroy old framebuffers, offscreen blur targets & swapchain image views before creating replacement swapchain
+            self.destroy_blur_targets();
             var di: usize = 0_usize;
             while di < 8_usize {
                 if self.framebuffers[di] != 0_u64 && self.fn_destroy_fb != 0_u64 {
@@ -2374,6 +2933,41 @@ impl VulkanRenderer {
         poly_dw: u32,
         poly_dh: u32,
     ) -> bool {
+        let no_blurs: [0]scene.BackdropBlur = [];
+        return self.render_batches_ex_with_blurs(
+            target_w, target_h, clear_col,
+            quads, shadows, underlines, mono_sprites, poly_sprites, &no_blurs, path_verts,
+            atlas_r8, atlas_r8_w, atlas_r8_h, atlas_r8_gen,
+            atlas_rgba, atlas_rgba_w, atlas_rgba_h, atlas_rgba_gen,
+            poly_dx, poly_dy, poly_dw, poly_dh,
+        );
+    }
+
+    pub fn render_batches_ex_with_blurs(
+        self: *mut Self,
+        target_w: u32,
+        target_h: u32,
+        clear_col: color.Rgba,
+        quads: *[scene.Quad],
+        shadows: *[scene.Shadow],
+        underlines: *[scene.Underline],
+        mono_sprites: *[scene.MonoSprite],
+        poly_sprites: *[scene.PolySprite],
+        blurs: *[scene.BackdropBlur],
+        path_verts: *[scene.PathVertex],
+        atlas_r8: *[u8],
+        atlas_r8_w: u32,
+        atlas_r8_h: u32,
+        atlas_r8_gen: u64,
+        atlas_rgba: *[u8],
+        atlas_rgba_w: u32,
+        atlas_rgba_h: u32,
+        atlas_rgba_gen: u64,
+        poly_dx: u32,
+        poly_dy: u32,
+        poly_dw: u32,
+        poly_dh: u32,
+    ) -> bool {
         comptime if @target_os() == .Linux || @target_os() == .Windows || @target_os() == .Android {
             if !self.ready { return false; }
 
@@ -2403,8 +2997,8 @@ impl VulkanRenderer {
 
             let poly_need = atlas_rgba_w > 0_u32 && atlas_rgba_h > 0_u32 && atlas_rgba.len > 0_usize
                 && !(self.atlas_gen[1_usize] == atlas_rgba_gen && self.atlas_w[1_usize] == atlas_rgba_w && self.atlas_h[1_usize] == atlas_rgba_h && atlas_rgba_gen != 0_u64 && self.atlas_init[1_usize]);
-            if r8_need || poly_need {
-                // Only sync the other frame-in-flight when mutating shared staging/atlas GPU images!
+            if r8_need || poly_need || blurs.len > 0_usize {
+                // Only sync the other frame-in-flight when mutating shared staging/atlas/blur GPU images.
                 self.wait_other_frame_idle(fi);
             }
             if r8_need && r8_bytes > ATLAS_CHUNK_MAX_BYTES {
@@ -2476,6 +3070,15 @@ impl VulkanRenderer {
             if n_poly > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 4_usize), ptr_polys(poly_sprites), n_poly *% 96_usize); }
             if n_path > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 5_usize), ptr_paths(path_verts), n_path *% 48_usize); }
 
+            let n_blurs = if blurs.len <= 64_usize { blurs.len } else { 64_usize };
+            var use_blur = n_blurs > 0_usize && self.blur_ssbo_ptr != 0_u64;
+            if use_blur {
+                use_blur = self.ensure_blur_targets(self.swap_w, self.swap_h);
+                if use_blur {
+                    memcpy_raw(self.blur_ssbo_ptr, ptr_blurs(blurs), n_blurs *% 64_usize);
+                }
+            }
+
             _ = vk_c2(self.fn_reset_cmd, cmd_buf, 0_u64);
             var cbbi: [32]u8 = [0_u8; 32];
             w32(&mut cbbi, 0_usize, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -2500,10 +3103,11 @@ impl VulkanRenderer {
             wf32(&mut clr, 12_usize, ca);
 
             let fb_h = if fb_idx < 8_usize { self.framebuffers[fb_idx] } else { self.framebuffers[0_usize] };
+            var cur_scene: usize = 0_usize;
             var rpbi: [64]u8 = [0_u8; 64];
             w32(&mut rpbi, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-            w64(&mut rpbi, 16_usize, self.render_pass);
-            w64(&mut rpbi, 24_usize, fb_h);
+            w64(&mut rpbi, 16_usize, if use_blur { self.rp_off_clear } else { self.render_pass });
+            w64(&mut rpbi, 24_usize, if use_blur { self.scene_fbs[0_usize] } else { fb_h });
             w32(&mut rpbi, 40_usize, self.swap_w);
             w32(&mut rpbi, 44_usize, self.swap_h);
             w32(&mut rpbi, 48_usize, 1_u32);
@@ -2531,12 +3135,13 @@ impl VulkanRenderer {
             _ = vk_c6(self.fn_push_const, cmd_buf, self.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
 
             // Exact `order: u32` k-way run-coalescing painter's merge (matching `soft.eon`!).
-            // Modals, menus, popovers, and tooltips ALWAYS paint on top of background text & icons!
+            // Modals, menus, popovers, tooltips and backdrop blurs are painted in z-order.
             var qi: usize = 0_usize;
             var si: usize = 0_usize;
             var ui: usize = 0_usize;
             var mi: usize = 0_usize;
             var pi_idx: usize = 0_usize;
+            var bi_idx: usize = 0_usize;
             var cur_pipe: usize = 99_usize;
             loop {
                 var best_slot: usize = 99_usize;
@@ -2561,8 +3166,34 @@ impl VulkanRenderer {
                     best_order = mono_sprites[mi].order;
                     best_slot = 3_usize;
                 }
+                if use_blur && bi_idx < n_blurs && bi_idx < blurs.len && blurs[bi_idx].order < best_order {
+                    best_order = blurs[bi_idx].order;
+                    best_slot = 6_usize;
+                }
                 if best_slot == 99_usize {
                     break;
+                }
+
+                if best_slot == 6_usize && bi_idx < n_blurs && bi_idx < blurs.len {
+                    let b_idx = bi_idx;
+                    let b_rad = blurs[b_idx].blur_radius;
+                    bi_idx = bi_idx +% 1_usize;
+                    _ = vk_c1(self.fn_end_rp, cmd_buf);
+                    self.record_blur_and_composite(cmd_buf, cur_scene, b_idx, b_rad);
+                    cur_scene = if cur_scene == 0_usize { 1_usize } else { 0_usize };
+
+                    var rp_ld: [64]u8 = [0_u8; 64];
+                    w32(&mut rp_ld, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+                    w64(&mut rp_ld, 16_usize, self.rp_off_load);
+                    w64(&mut rp_ld, 24_usize, self.scene_fbs[cur_scene]);
+                    w32(&mut rp_ld, 40_usize, self.swap_w);
+                    w32(&mut rp_ld, 44_usize, self.swap_h);
+                    _ = vk_c3(self.fn_begin_rp, cmd_buf, ptr_mut_u8(&mut rp_ld), 0_u64);
+                    _ = vk_c4(self.fn_set_vp, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut vp));
+                    _ = vk_c4(self.fn_set_sc, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut sc_rect));
+                    _ = vk_c6(self.fn_push_const, cmd_buf, self.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
+                    cur_pipe = 99_usize;
+                    continue;
                 }
 
                 var next_other_order: u32 = 0xFFFFFFFF_u32;
@@ -2580,6 +3211,9 @@ impl VulkanRenderer {
                 }
                 if best_slot != 3_usize && mi < n_mono && mi < mono_sprites.len && mono_sprites[mi].order < next_other_order {
                     next_other_order = mono_sprites[mi].order;
+                }
+                if use_blur && bi_idx < n_blurs && bi_idx < blurs.len && blurs[bi_idx].order < next_other_order {
+                    next_other_order = blurs[bi_idx].order;
                 }
 
                 var run_start: usize = 0_usize;
@@ -2651,6 +3285,9 @@ impl VulkanRenderer {
             }
 
             _ = vk_c1(self.fn_end_rp, cmd_buf);
+            if use_blur {
+                self.record_blit_to_swap(cmd_buf, fb_h, cur_scene);
+            }
             _ = vk_c1(self.fn_end_cmd, cmd_buf);
 
             // Reset fence STRICTLY after acquire succeeded, immediately before `vkQueueSubmit`!
@@ -2694,7 +3331,7 @@ impl VulkanRenderer {
         } else {
             _ = self; _ = target_w; _ = target_h; _ = clear_col;
             _ = quads; _ = shadows; _ = underlines;
-            _ = mono_sprites; _ = poly_sprites; _ = path_verts;
+            _ = mono_sprites; _ = poly_sprites; _ = blurs; _ = path_verts;
             _ = atlas_r8; _ = atlas_r8_w; _ = atlas_r8_h; _ = atlas_r8_gen;
             _ = atlas_rgba; _ = atlas_rgba_w; _ = atlas_rgba_h; _ = atlas_rgba_gen;
             _ = poly_dx; _ = poly_dy; _ = poly_dw; _ = poly_dh;
@@ -2715,6 +3352,33 @@ impl VulkanRenderer {
         underlines: *[scene.Underline],
         mono_sprites: *[scene.MonoSprite],
         poly_sprites: *[scene.PolySprite],
+        path_verts: *[scene.PathVertex],
+        atlas_r8: *[u8],
+        atlas_r8_w: u32,
+        atlas_r8_h: u32,
+        atlas_r8_gen: u64,
+        atlas_pool: *atlas.PolyAtlasPool,
+    ) -> bool {
+        let no_blurs: [0]scene.BackdropBlur = [];
+        return self.render_batches_pool_with_blurs(
+            target_w, target_h, clear_col,
+            quads, shadows, underlines, mono_sprites, poly_sprites, &no_blurs, path_verts,
+            atlas_r8, atlas_r8_w, atlas_r8_h, atlas_r8_gen,
+            atlas_pool,
+        );
+    }
+
+    pub fn render_batches_pool_with_blurs(
+        self: *mut Self,
+        target_w: u32,
+        target_h: u32,
+        clear_col: color.Rgba,
+        quads: *[scene.Quad],
+        shadows: *[scene.Shadow],
+        underlines: *[scene.Underline],
+        mono_sprites: *[scene.MonoSprite],
+        poly_sprites: *[scene.PolySprite],
+        blurs: *[scene.BackdropBlur],
         path_verts: *[scene.PathVertex],
         atlas_r8: *[u8],
         atlas_r8_w: u32,
@@ -2764,7 +3428,7 @@ impl VulkanRenderer {
                     ps_chk = ps_chk +% 1_usize;
                 }
             }
-            if any_atlas_dirty {
+            if any_atlas_dirty || blurs.len > 0_usize {
                 self.wait_other_frame_idle(fi);
             }
             if r8_need {
@@ -2852,6 +3516,15 @@ impl VulkanRenderer {
             if n_poly > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 4_usize), ptr_polys(poly_sprites), n_poly *% 96_usize); }
             if n_path > 0_usize { memcpy_raw(self.ssbo_ptr_at(fi, 5_usize), ptr_paths(path_verts), n_path *% 48_usize); }
 
+            let n_blurs = if blurs.len <= 64_usize { blurs.len } else { 64_usize };
+            var use_blur = n_blurs > 0_usize && self.blur_ssbo_ptr != 0_u64;
+            if use_blur {
+                use_blur = self.ensure_blur_targets(self.swap_w, self.swap_h);
+                if use_blur {
+                    memcpy_raw(self.blur_ssbo_ptr, ptr_blurs(blurs), n_blurs *% 64_usize);
+                }
+            }
+
             _ = vk_c2(self.fn_reset_cmd, cmd_buf, 0_u64);
             var cbbi: [32]u8 = [0_u8; 32];
             w32(&mut cbbi, 0_usize, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -2898,10 +3571,11 @@ impl VulkanRenderer {
             wf32(&mut clr, 12_usize, ca);
 
             let fb_h = if fb_idx < 8_usize { self.framebuffers[fb_idx] } else { self.framebuffers[0_usize] };
+            var cur_scene: usize = 0_usize;
             var rpbi: [64]u8 = [0_u8; 64];
             w32(&mut rpbi, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
-            w64(&mut rpbi, 16_usize, self.render_pass);
-            w64(&mut rpbi, 24_usize, fb_h);
+            w64(&mut rpbi, 16_usize, if use_blur { self.rp_off_clear } else { self.render_pass });
+            w64(&mut rpbi, 24_usize, if use_blur { self.scene_fbs[0_usize] } else { fb_h });
             w32(&mut rpbi, 40_usize, self.swap_w);
             w32(&mut rpbi, 44_usize, self.swap_h);
             w32(&mut rpbi, 48_usize, 1_u32);
@@ -2926,12 +3600,13 @@ impl VulkanRenderer {
             wf32(&mut pc, 12_usize, self.atlas_h[1_usize].to_float.[f32]());
             _ = vk_c6(self.fn_push_const, cmd_buf, self.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
 
-            // Exact `order: u32` k-way run-coalescing painter's merge with per-atlas PolySprite batching
+            // Merge the primitive streams by `order`, joining runs that can share one draw call.
             var qi: usize = 0_usize;
             var si: usize = 0_usize;
             var ui: usize = 0_usize;
             var mi: usize = 0_usize;
             var pi_idx: usize = 0_usize;
+            var bi_idx: usize = 0_usize;
             var cur_pipe: usize = 99_usize;
             var cur_poly_slot: usize = 99_usize;
             loop {
@@ -2957,8 +3632,35 @@ impl VulkanRenderer {
                     best_order = mono_sprites[mi].order;
                     best_slot = 3_usize;
                 }
+                if use_blur && bi_idx < n_blurs && bi_idx < blurs.len && blurs[bi_idx].order < best_order {
+                    best_order = blurs[bi_idx].order;
+                    best_slot = 6_usize;
+                }
                 if best_slot == 99_usize {
                     break;
+                }
+
+                if best_slot == 6_usize && bi_idx < n_blurs && bi_idx < blurs.len {
+                    let b_idx = bi_idx;
+                    let b_rad = blurs[b_idx].blur_radius;
+                    bi_idx = bi_idx +% 1_usize;
+                    _ = vk_c1(self.fn_end_rp, cmd_buf);
+                    self.record_blur_and_composite(cmd_buf, cur_scene, b_idx, b_rad);
+                    cur_scene = if cur_scene == 0_usize { 1_usize } else { 0_usize };
+
+                    var rp_ld: [64]u8 = [0_u8; 64];
+                    w32(&mut rp_ld, 0_usize, VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+                    w64(&mut rp_ld, 16_usize, self.rp_off_load);
+                    w64(&mut rp_ld, 24_usize, self.scene_fbs[cur_scene]);
+                    w32(&mut rp_ld, 40_usize, self.swap_w);
+                    w32(&mut rp_ld, 44_usize, self.swap_h);
+                    _ = vk_c3(self.fn_begin_rp, cmd_buf, ptr_mut_u8(&mut rp_ld), 0_u64);
+                    _ = vk_c4(self.fn_set_vp, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut vp));
+                    _ = vk_c4(self.fn_set_sc, cmd_buf, 0_u64, 1_u64, ptr_mut_u8(&mut sc_rect));
+                    _ = vk_c6(self.fn_push_const, cmd_buf, self.pipe_layout, VK_SHADER_STAGE_VERTEX_BIT.widen.[u64](), 0_u64, 16_u64, ptr_mut_u8(&mut pc));
+                    cur_pipe = 99_usize;
+                    cur_poly_slot = 99_usize;
+                    continue;
                 }
 
                 var next_other_order: u32 = 0xFFFFFFFF_u32;
@@ -2976,6 +3678,9 @@ impl VulkanRenderer {
                 }
                 if best_slot != 3_usize && mi < n_mono && mi < mono_sprites.len && mono_sprites[mi].order < next_other_order {
                     next_other_order = mono_sprites[mi].order;
+                }
+                if use_blur && bi_idx < n_blurs && bi_idx < blurs.len && blurs[bi_idx].order < next_other_order {
+                    next_other_order = blurs[bi_idx].order;
                 }
 
                 var run_start: usize = 0_usize;
@@ -3067,6 +3772,9 @@ impl VulkanRenderer {
             }
 
             _ = vk_c1(self.fn_end_rp, cmd_buf);
+            if use_blur {
+                self.record_blit_to_swap(cmd_buf, fb_h, cur_scene);
+            }
             _ = vk_c1(self.fn_end_cmd, cmd_buf);
 
             _ = vk_c3(self.fn_reset_fences, self.device, 1_u64, ptr_u64(&mut fence_h));
@@ -3107,7 +3815,7 @@ impl VulkanRenderer {
         } else {
             _ = self; _ = target_w; _ = target_h; _ = clear_col;
             _ = quads; _ = shadows; _ = underlines;
-            _ = mono_sprites; _ = poly_sprites; _ = path_verts;
+            _ = mono_sprites; _ = poly_sprites; _ = blurs; _ = path_verts;
             _ = atlas_r8; _ = atlas_r8_w; _ = atlas_r8_h; _ = atlas_r8_gen;
             _ = atlas_pool;
             return false;
@@ -3160,6 +3868,19 @@ impl VulkanRenderer {
                 si = si +% 1_usize;
             }
             if self.render_pass != 0_u64 && self.fn_destroy_rp != 0_u64 { _ = vk_c3(self.fn_destroy_rp, self.device, self.render_pass, 0_u64); }
+            self.destroy_blur_targets();
+            if self.blur_pipe != 0_u64 && self.fn_destroy_pipe != 0_u64 { _ = vk_c3(self.fn_destroy_pipe, self.device, self.blur_pipe, 0_u64); }
+            if self.backdrop_pipe != 0_u64 && self.fn_destroy_pipe != 0_u64 { _ = vk_c3(self.fn_destroy_pipe, self.device, self.backdrop_pipe, 0_u64); }
+            if self.blit_pipe != 0_u64 && self.fn_destroy_pipe != 0_u64 { _ = vk_c3(self.fn_destroy_pipe, self.device, self.blit_pipe, 0_u64); }
+            if self.blur_ssbo_buf != 0_u64 && self.fn_destroy_buf != 0_u64 { _ = vk_c3(self.fn_destroy_buf, self.device, self.blur_ssbo_buf, 0_u64); }
+            if self.blur_ssbo_mem != 0_u64 && self.fn_free_mem != 0_u64 { _ = vk_c3(self.fn_free_mem, self.device, self.blur_ssbo_mem, 0_u64); }
+            if self.blur_desc_pool != 0_u64 && self.fn_destroy_dpool != 0_u64 { _ = vk_c3(self.fn_destroy_dpool, self.device, self.blur_desc_pool, 0_u64); }
+            if self.blur_pipe_layout != 0_u64 && self.fn_destroy_playout != 0_u64 { _ = vk_c3(self.fn_destroy_playout, self.device, self.blur_pipe_layout, 0_u64); }
+            if self.blur_desc_layout != 0_u64 && self.fn_destroy_dlayout != 0_u64 { _ = vk_c3(self.fn_destroy_dlayout, self.device, self.blur_desc_layout, 0_u64); }
+            if self.rp_off_clear != 0_u64 && self.fn_destroy_rp != 0_u64 { _ = vk_c3(self.fn_destroy_rp, self.device, self.rp_off_clear, 0_u64); }
+            if self.rp_off_load != 0_u64 && self.fn_destroy_rp != 0_u64 { _ = vk_c3(self.fn_destroy_rp, self.device, self.rp_off_load, 0_u64); }
+            if self.rp_blur != 0_u64 && self.fn_destroy_rp != 0_u64 { _ = vk_c3(self.fn_destroy_rp, self.device, self.rp_blur, 0_u64); }
+            if self.rp_swap_blit != 0_u64 && self.fn_destroy_rp != 0_u64 { _ = vk_c3(self.fn_destroy_rp, self.device, self.rp_swap_blit, 0_u64); }
             if self.swapchain != 0_u64 && self.fn_destroy_swap != 0_u64 { _ = vk_c3(self.fn_destroy_swap, self.device, self.swapchain, 0_u64); }
             if self.fn_destroy_dev != 0_u64 { _ = vk_c2(self.fn_destroy_dev, self.device, 0_u64); }
             self.device = 0_u64;

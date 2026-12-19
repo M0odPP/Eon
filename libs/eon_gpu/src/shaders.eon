@@ -718,6 +718,137 @@ pub fn path_fs(
     return f32x4.{ color.x * a, color.y * a, color.z * a, a };
 }
 
+// ----------------------------------------------------------------------------
+// 7. Fullscreen Separable 9-Tap Gaussian Blur (`blur_vs` / `blur_fs`)
+// ----------------------------------------------------------------------------
+
+@layout(std430)
+pub struct BlurVsOut {
+    @position pub pos: f32x4;
+    @location(0) pub uv: f32x2;
+    @location(1) pub step_uv: f32x2;
+}
+
+@gpu(.Vertex)
+pub fn blur_vs(
+    @push_const params: f32x4,
+) -> BlurVsOut {
+    let vi = @gpu_vertex_index();
+    let ux: f32 = if vi == 1_u32 { 2.0_f32 } else { 0.0_f32 };
+    let uy: f32 = if vi == 2_u32 { 2.0_f32 } else { 0.0_f32 };
+    return BlurVsOut.{
+        pos: f32x4.{ ux * 2.0_f32 - 1.0_f32, uy * 2.0_f32 - 1.0_f32, 0.0_f32, 1.0_f32 },
+        uv: f32x2.{ ux, uy },
+        step_uv: f32x2.{ params.x, params.y },
+    };
+}
+
+@gpu(.Fragment)
+pub fn blur_fs(
+    @binding(0, 1) src_img: read GpuImage2D[f32x4],
+    @location(0) uv: f32x2,
+    @location(1) step_uv: f32x2,
+) -> f32x4 {
+    let o1 = f32x2.{ step_uv.x * 1.3846154_f32, step_uv.y * 1.3846154_f32 };
+    let o2 = f32x2.{ step_uv.x * 3.2307692_f32, step_uv.y * 3.2307692_f32 };
+    let c0 = src_img.sample(uv);
+    let c1 = src_img.sample(f32x2.{ uv.x + o1.x, uv.y + o1.y });
+    let c2 = src_img.sample(f32x2.{ uv.x - o1.x, uv.y - o1.y });
+    let c3 = src_img.sample(f32x2.{ uv.x + o2.x, uv.y + o2.y });
+    let c4 = src_img.sample(f32x2.{ uv.x - o2.x, uv.y - o2.y });
+    let w0 = 0.22702703_f32;
+    let w1 = 0.31621622_f32;
+    let w2 = 0.07027027_f32;
+    return f32x4.{
+        c0.x * w0 + (c1.x + c2.x) * w1 + (c3.x + c4.x) * w2,
+        c0.y * w0 + (c1.y + c2.y) * w1 + (c3.y + c4.y) * w2,
+        c0.z * w0 + (c1.z + c2.z) * w1 + (c3.z + c4.z) * w2,
+        c0.w * w0 + (c1.w + c2.w) * w1 + (c3.w + c4.w) * w2,
+    };
+}
+
+// ----------------------------------------------------------------------------
+// 8. Rounded-Rect Backdrop Composite (`backdrop_vs` / `backdrop_fs`)
+// Composites blurred backdrop inside `BackdropBlur` rounded rect over sharp scene.
+// ----------------------------------------------------------------------------
+
+@layout(std430)
+pub struct BackdropVsOut {
+    @position pub pos: f32x4;
+    @location(0) pub uv: f32x2;
+    @location(1) pub bounds: f32x4;
+    @location(2) pub clip_mask: f32x4;
+    @location(3) pub corner_radii: f32x4;
+}
+
+@gpu(.Vertex)
+pub fn backdrop_vs(
+    @binding(0, 0) blurs: read GpuBuf[scene.BackdropBlur],
+) -> BackdropVsOut {
+    let vi = @gpu_vertex_index();
+    let ii = @gpu_instance_index();
+    let b = blurs[ii];
+    let ux: f32 = if vi == 1_u32 { 2.0_f32 } else { 0.0_f32 };
+    let uy: f32 = if vi == 2_u32 { 2.0_f32 } else { 0.0_f32 };
+    return BackdropVsOut.{
+        pos: f32x4.{ ux * 2.0_f32 - 1.0_f32, uy * 2.0_f32 - 1.0_f32, 0.0_f32, 1.0_f32 },
+        uv: f32x2.{ ux, uy },
+        bounds: b.bounds,
+        clip_mask: b.clip_mask,
+        corner_radii: b.corner_radii,
+    };
+}
+
+@gpu(.Fragment)
+pub fn backdrop_fs(
+    @binding(0, 1) sharp_img: read GpuImage2D[f32x4],
+    @binding(0, 2) blur_img: read GpuImage2D[f32x4],
+    @location(0) uv: f32x2,
+    @location(1) bounds: f32x4,
+    @location(2) clip_mask: f32x4,
+    @location(3) corner_radii: f32x4,
+) -> f32x4 {
+    let sharp = sharp_img.sample(uv);
+    let blurred = blur_img.sample(uv);
+    let fc = @gpu_frag_coord();
+    let clip_min = @gpu_min(@gpu_min(fc.x - clip_mask.x, fc.y - clip_mask.y), @gpu_min(clip_mask.z - fc.x, clip_mask.w - fc.y));
+    let hs = f32x2.{ bounds.z * 0.5_f32, bounds.w * 0.5_f32 };
+    let lp = f32x2.{ fc.x - (bounds.x + hs.x), fc.y - (bounds.y + hs.y) };
+    let raw_cov = rounded_rect_coverage(lp, hs, corner_radii);
+    let cov: f32 = if clip_min < 0.0_f32 { 0.0_f32 } else { raw_cov };
+    return @gpu_mix(sharp, blurred, cov);
+}
+
+// ----------------------------------------------------------------------------
+// 9. Fullscreen Present Blit (`blit_vs` / `blit_fs`)
+// ----------------------------------------------------------------------------
+
+@layout(std430)
+pub struct BlitVsOut {
+    @position pub pos: f32x4;
+    @location(0) pub uv: f32x2;
+}
+
+@gpu(.Vertex)
+pub fn blit_vs() -> BlitVsOut {
+    let vi = @gpu_vertex_index();
+    let ux: f32 = if vi == 1_u32 { 2.0_f32 } else { 0.0_f32 };
+    let uy: f32 = if vi == 2_u32 { 2.0_f32 } else { 0.0_f32 };
+    return BlitVsOut.{
+        pos: f32x4.{ ux * 2.0_f32 - 1.0_f32, uy * 2.0_f32 - 1.0_f32, 0.0_f32, 1.0_f32 },
+        uv: f32x2.{ ux, uy },
+    };
+}
+
+@gpu(.Fragment)
+pub fn blit_fs(
+    @binding(0, 1) src_img: read GpuImage2D[f32x4],
+    @location(0) uv: f32x2,
+) -> f32x4 {
+    return src_img.sample(uv);
+}
+
 // Entry points (`quad_vs`/`quad_fs`, `shadow_vs`/`shadow_fs`, `underline_vs`/`underline_fs`,
-// `mono_vs`/`mono_fs`, `poly_vs`/`poly_fs`, `path_vs`/`path_fs`) are embedded directly by
+// `mono_vs`/`mono_fs`, `poly_vs`/`poly_fs`, `path_vs`/`path_fs`,
+// `blur_vs`/`blur_fs`, `backdrop_vs`/`backdrop_fs`, `blit_vs`/`blit_fs`) are embedded directly by
 // callers via `@embed_gpu_spirv(shaders.<entry>)` and `@embed_gpu_msl(shaders.<entry>)`.
