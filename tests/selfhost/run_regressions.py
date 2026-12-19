@@ -183,6 +183,133 @@ def test_emi_invalidation(eonc: str):
     print("[PASS] .emi invalidation (cold, unchanged, transitive core/ body edit, user dep edit, truncated/bit-flipped cache, flag change)")
 
 
+def test_emi_user_error_tags_stable(eonc: str):
+    """Verify that tags of user error variants stay the same across incremental .emi rebuilds,
+    even when new definitions or files earlier in the compilation shift the definition ids."""
+    with tempfile.TemporaryDirectory(prefix="eon_emi_errtag_") as td:
+        td_p = Path(td)
+        a_pad = td_p / "a_pad.eon"
+        b_err = td_p / "b_err.eon"
+        c_main = td_p / "c_main.eon"
+        a_extra = td_p / "a_extra.eon"
+
+        a_pad.write_text(
+            "module app.a_pad;\n"
+            "pub error PadErr { Fail, OtherPad }\n"
+            "pub fn pad0() -> u32 ! PadErr { return .Fail; }\n",
+            encoding="utf-8",
+        )
+        b_err.write_text(
+            "module app.b_err;\n"
+            "pub error ProtoErr { Fail, Disconnected, BadPacket }\n"
+            "pub fn emit_err(which: u32) -> u32 ! ProtoErr {\n"
+            "    if which == 0_u32 { return .Fail; }\n"
+            "    if which == 1_u32 { return .Disconnected; }\n"
+            "    return .BadPacket;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        def write_main(ok_code: int):
+            c_main.write_text(
+                "module app.c_main;\n"
+                "import app.a_pad;\n"
+                "import app.b_err;\n"
+                "fn forward_proto(which: u32) -> u32 ! b_err.ProtoErr {\n"
+                "    return try b_err.emit_err(which);\n"
+                "}\n"
+                "pub fn main() -> i32 {\n"
+                "    let c0: u32 = b_err.emit_err(0_u32) catch |e| match e {\n"
+                "        .Fail => 1_u32,\n"
+                "        .Disconnected => 10_u32,\n"
+                "        .BadPacket => 20_u32,\n"
+                "    };\n"
+                "    let c1: u32 = forward_proto(1_u32) catch |e| match e {\n"
+                "        .Fail => 2_u32,\n"
+                "        .Disconnected => 3_u32,\n"
+                "        .BadPacket => 4_u32,\n"
+                "    };\n"
+                "    let c2: u32 = b_err.emit_err(2_u32) catch |e| match e {\n"
+                "        .Fail => 5_u32,\n"
+                "        .Disconnected => 6_u32,\n"
+                "        .BadPacket => 7_u32,\n"
+                "    };\n"
+                "    let p0: u32 = a_pad.pad0() catch |e| match e {\n"
+                "        .Fail => 11_u32,\n"
+                "        .OtherPad => 12_u32,\n"
+                "    };\n"
+                "    if c0 == 1_u32 && c1 == 3_u32 && c2 == 7_u32 && p0 == 11_u32 {\n"
+                f"        return {ok_code}_i32;\n"
+                "    }\n"
+                "    return 99_i32;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+        for mode_name, flags in [("release", ["--release"]), ("dev", ["--dev"])]:
+            cache_dir = td_p / f"cache_{mode_name}"
+            out_bin = td_p / f"app_{mode_name}"
+            a_pad.write_text(
+                "module app.a_pad;\n"
+                "pub error PadErr { Fail, OtherPad }\n"
+                "pub fn pad0() -> u32 ! PadErr { return .Fail; }\n",
+                encoding="utf-8",
+            )
+            write_main(42)
+
+            # 1. Cold build populates cached app.b_err.emi
+            r1 = run_cmd(
+                [eonc, "build", *flags, "--emi-cache", str(cache_dir), str(a_pad), str(b_err), str(c_main), "-o", str(out_bin)],
+                cwd=td_p,
+            )
+            assert r1.returncode == 0, f"cold {mode_name} build failed:\n{r1.stdout}\n{r1.stderr}"
+            rc1 = subprocess.run([str(out_bin)]).returncode
+            assert rc1 == 42, f"cold {mode_name}: expected rc=42, got {rc1}"
+            b_emi = cache_dir / "app.b_err.emi"
+            assert b_emi.is_file(), f"expected cached {b_emi}"
+            b_mtime_1 = b_emi.stat().st_mtime_ns
+
+            # 2a. Shift DefIds by adding extra defs to earlier unrelated module a_pad,
+            #     and edit c_main (fresh caller) while leaving b_err untouched (cached callee)
+            a_pad.write_text(
+                "module app.a_pad;\n"
+                "pub error ExtraErrA { E0, E1, E2 }\n"
+                "pub error ExtraErrB { E3, E4, E5 }\n"
+                "pub error PadErr { Fail, OtherPad }\n"
+                "pub fn pad0() -> u32 ! PadErr { return .Fail; }\n"
+                + "".join(f"pub fn pad_shift_{k}() -> u32 {{ return {k}_u32; }}\n" for k in range(12)),
+                encoding="utf-8",
+            )
+            write_main(57)
+
+            r2 = run_cmd(
+                [eonc, "build", *flags, "--emi-cache", str(cache_dir), str(a_pad), str(b_err), str(c_main), "-o", str(out_bin)],
+                cwd=td_p,
+            )
+            assert r2.returncode == 0, f"shifted {mode_name} build failed:\n{r2.stdout}\n{r2.stderr}"
+            assert b_emi.stat().st_mtime_ns == b_mtime_1, f"{mode_name}: expected b_err.emi to stay cached"
+            rc2 = subprocess.run([str(out_bin)]).returncode
+            assert rc2 == 57, f"{mode_name}: error tags changed when definition ids shifted (expected rc=57, got {rc2})"
+
+            # 2b. Also add a brand-new earlier file to shift module_id + DefId further
+            a_extra.write_text(
+                "module app.a_extra;\n"
+                "pub error ExtraFileErr { X0, X1 }\n"
+                + "".join(f"pub fn extra_{k}() -> u32 {{ return {k}_u32; }}\n" for k in range(8)),
+                encoding="utf-8",
+            )
+            write_main(63)
+            r3 = run_cmd(
+                [eonc, "build", *flags, "--emi-cache", str(cache_dir), str(a_extra), str(a_pad), str(b_err), str(c_main), "-o", str(out_bin)],
+                cwd=td_p,
+            )
+            assert r3.returncode == 0, f"extra-file {mode_name} build failed:\n{r3.stdout}\n{r3.stderr}"
+            rc3 = subprocess.run([str(out_bin)]).returncode
+            assert rc3 == 63, f"extra-file {mode_name}: expected rc=63, got {rc3}"
+
+    print("[PASS] Error variant tags stay the same across incremental .emi rebuilds (release + dev)")
+
+
 def test_real_native_stack_budget(eonc: str):
     """Verify post-codegen native @stack(N) catches real machine frame + callee chain + @interrupt saves."""
     with tempfile.TemporaryDirectory(prefix="eon_stk_reg_") as td:
@@ -3023,6 +3150,7 @@ def main() -> int:
     test_ui_suites(eonc)
     test_baseline_ivy(eonc)
     test_emi_invalidation(eonc)
+    test_emi_user_error_tags_stable(eonc)
     test_incremental_real_projects(eonc)
     test_real_native_stack_budget(eonc)
     test_dwarf5_debug_info(eonc)
