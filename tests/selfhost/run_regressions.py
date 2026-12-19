@@ -16,6 +16,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
+# Checks that need one of these tools are skipped when it is missing.
+OPTIONAL_TOOLS = (
+    "cc", "gdb", "openssl", "qemu-aarch64", "qemu-riscv64", "qemu-x86_64",
+    "qemu-system-aarch64", "qemu-system-riscv64", "qemu-system-x86_64", "spirv-val", "wine",
+)
+
 
 def run_cmd(cmd, cwd=ROOT):
     return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
@@ -566,11 +572,11 @@ def test_m11_opt_and_dbm(eonc: str):
         assert r_oz.returncode == 0, f"m11_opt -Oz failed:\n{r_oz.stderr}"
         assert subprocess.run([str(b_oz)]).returncode == 0
         # Dead-strip check: `dead_giant_fn` must be absent from symbol table
-        rd_sym = run_cmd(["llvm-objdump", "-t", str(b_rel)])
+        rd_sym = run_cmd(["objdump", "-t", str(b_rel)])
         assert rd_sym.returncode == 0
         assert "dead_giant_fn" not in rd_sym.stdout, "Linker GC failed to dead-strip unreachable `dead_giant_fn`!"
         # Safe ICF check: in -Oz, `icf_dup_a` and `icf_dup_b` must fold to the exact same .text address!
-        rd_oz = run_cmd(["llvm-objdump", "-t", str(b_oz)])
+        rd_oz = run_cmd(["objdump", "-t", str(b_oz)])
         assert rd_oz.returncode == 0
         icf_addrs = {}
         for line in rd_oz.stdout.splitlines():
@@ -1811,7 +1817,7 @@ def test_m22_aarch64_backend(eonc: str) -> None:
             out_bin = p / f"a64_suite_{mode[2:]}"
             cp_b = run_cmd([eonc, "build", mode, "--target=aarch64-linux", str(src), "-o", str(out_bin)])
             assert cp_b.returncode == 0, f"AArch64 {mode} build failed:\n{cp_b.stderr}"
-            cp_h = run_cmd(["llvm-readelf", "-h", str(out_bin)])
+            cp_h = run_cmd(["readelf", "-h", str(out_bin)])
             assert "AArch64" in cp_h.stdout, f"Expected EM_AARCH64:\n{cp_h.stdout}"
             cp_r = run_cmd([qemu, str(out_bin)])
             assert cp_r.returncode == 0 and "M22_AARCH64_ALL_OK" in cp_r.stdout, (
@@ -1829,7 +1835,7 @@ def test_m22_aarch64_backend(eonc: str) -> None:
         so_path = p / "libmath_a64.so"
         cp_so = run_cmd([eonc, "build", "--release", "--shared", "--target=aarch64-linux", str(lib_src), "-o", str(so_path)])
         assert cp_so.returncode == 0, f"AArch64 --shared build failed:\n{cp_so.stderr}"
-        cp_so_h = run_cmd(["llvm-readelf", "-h", "--dyn-syms", str(so_path)])
+        cp_so_h = run_cmd(["readelf", "-W", "-h", "--dyn-syms", str(so_path)])
         assert "AArch64" in cp_so_h.stdout and "DYN" in cp_so_h.stdout and "a64_add_mul" in cp_so_h.stdout, cp_so_h.stdout
 
         nostd_src = p / "kern_a64.eon"
@@ -1844,7 +1850,7 @@ def test_m22_aarch64_backend(eonc: str) -> None:
         kern_bin = p / "kern_a64.elf"
         cp_k = run_cmd([eonc, "build", "--release", "--target=aarch64-nostd", str(nostd_src), "-o", str(kern_bin)])
         assert cp_k.returncode == 0, f"AArch64 nostd build failed:\n{cp_k.stderr}"
-        cp_k_h = run_cmd(["llvm-readelf", "-h", str(kern_bin)])
+        cp_k_h = run_cmd(["readelf", "-h", str(kern_bin)])
         assert "AArch64" in cp_k_h.stdout and "EXEC" in cp_k_h.stdout, cp_k_h.stdout
 
     print("[PASS] M2.2 Native AArch64 Backend (AAPCS64/NEON, ELF64 EM_AARCH64, std/core live on qemu-aarch64, --shared & nostd)")
@@ -1931,7 +1937,7 @@ def test_m23_riscv64_backend(eonc: str) -> None:
             out_bin = p / f"rv64_suite_{mode[2:]}"
             cp_b = run_cmd([eonc, "build", mode, "--target=riscv64-linux", str(src), "-o", str(out_bin)])
             assert cp_b.returncode == 0, f"RISC-V 64 {mode} build failed:\n{cp_b.stderr}"
-            cp_h = run_cmd(["llvm-readelf", "-h", str(out_bin)])
+            cp_h = run_cmd(["readelf", "-h", str(out_bin)])
             assert "RISC-V" in cp_h.stdout, f"Expected EM_RISCV:\n{cp_h.stdout}"
             cp_r = run_cmd([qemu, str(out_bin)])
             assert cp_r.returncode == 0 and "M23_RISCV64_ALL_OK" in cp_r.stdout, (
@@ -1948,7 +1954,7 @@ def test_m23_riscv64_backend(eonc: str) -> None:
         so_path = p / "libmath_rv64.so"
         cp_so = run_cmd([eonc, "build", "--release", "--shared", "--target=riscv64-linux", str(lib_src), "-o", str(so_path)])
         assert cp_so.returncode == 0, f"RISC-V 64 --shared build failed:\n{cp_so.stderr}"
-        cp_so_h = run_cmd(["llvm-readelf", "-h", "--dyn-syms", str(so_path)])
+        cp_so_h = run_cmd(["readelf", "-W", "-h", "--dyn-syms", str(so_path)])
         assert "RISC-V" in cp_so_h.stdout and "DYN" in cp_so_h.stdout and "rv64_add_mul" in cp_so_h.stdout, cp_so_h.stdout
 
         nostd_src = p / "kern_rv64.eon"
@@ -1963,22 +1969,10 @@ def test_m23_riscv64_backend(eonc: str) -> None:
         kern_bin = p / "kern_rv64.elf"
         cp_k = run_cmd([eonc, "build", "--release", "--target=riscv64-nostd", str(nostd_src), "-o", str(kern_bin)])
         assert cp_k.returncode == 0, f"RISC-V 64 nostd build failed:\n{cp_k.stderr}"
-        cp_k_h = run_cmd(["llvm-readelf", "-h", str(kern_bin)])
+        cp_k_h = run_cmd(["readelf", "-h", str(kern_bin)])
         assert "RISC-V" in cp_k_h.stdout and "EXEC" in cp_k_h.stdout, cp_k_h.stdout
 
     print("[PASS] M2.3 Native RISC-V 64 Backend (RV64IMAFD/LP64D, ELF64 EM_RISCV, std/core live on qemu-riscv64, --shared & nostd)")
-
-
-def _find_qemu_sys(name: str) -> tuple[str | None, dict[str, str]]:
-    env = os.environ.copy()
-    local_bin = Path.home() / ".local/usr/bin" / name
-    if local_bin.exists():
-        lib_dir = str(Path.home() / ".local/usr/lib")
-        prev = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{prev}" if prev else lib_dir
-        return str(local_bin), env
-    found = shutil.which(name)
-    return found, env
 
 
 def test_m24_linkers_and_nostd_fb(eonc: str):
@@ -2221,7 +2215,7 @@ def test_m24_linkers_and_nostd_fb(eonc: str):
             kelf = p / f"fb_{arch}.elf"
             rb = run_cmd([eonc, "build", "--release", f"--target={triple}", str(ksrc), str(ROOT / f"kernel/arch/{arch}/fb.hal.eon"), "-o", str(kelf)])
             assert rb.returncode == 0, f"{triple} build failed:\n{rb.stderr}"
-            qbin, qenv = _find_qemu_sys(qname)
+            qbin = shutil.which(qname)
             if qbin:
                 if arch == "x86_64":
                     qcmd = [qbin, "-nographic", "-m", "128M", "-vga", "std", "-no-reboot", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-kernel", str(kelf)]
@@ -2232,7 +2226,7 @@ def test_m24_linkers_and_nostd_fb(eonc: str):
                 else:
                     qcmd = [qbin, "-M", "virt", "-bios", str(kelf), "-m", "256M", "-device", "ramfb", "-nographic"]
                     exp_rc = 0
-                qr = subprocess.run(qcmd, env=qenv, capture_output=True, text=True, timeout=20)
+                qr = subprocess.run(qcmd, capture_output=True, text=True, timeout=20)
                 assert qr.returncode == exp_rc and f"[Eon-nostd-fb] {arch} 800x600 OK" in qr.stdout, (
                     f"{qname} failed rc={qr.returncode} out={qr.stdout!r} err={qr.stderr[:300]!r}"
                 )
@@ -3172,13 +3166,12 @@ def test_baseline_ivy(eonc: str):
                     if shutil.which("qemu-x86_64") else [[str(exe)]]):
             result = run_cmd(cmd)
             assert result.returncode == 0, (cmd, result.returncode, result.stderr)
-        if shutil.which("objdump"):
-            dump = run_cmd(["objdump", "-d", "--no-show-raw-insn", str(exe)])
-            assert dump.returncode == 0, dump.stderr
-            for line in dump.stdout.splitlines():
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].endswith(":"):
-                    assert not parts[1].startswith(("v", "lzcnt", "tzcnt")), line
+        dump = run_cmd(["objdump", "-d", "--no-show-raw-insn", str(exe)])
+        assert dump.returncode == 0, dump.stderr
+        for line in dump.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                assert not parts[1].startswith(("v", "lzcnt", "tzcnt")), line
     print("[PASS] x86-64 baseline byte masks, broadcasts and bit counts")
 
 
@@ -3187,6 +3180,9 @@ def main() -> int:
     ap.add_argument("--eonc", default=str(ROOT / "selfhost/out/eonc2_rel"))
     args = ap.parse_args()
     eonc = str(Path(args.eonc).resolve())
+    missing = [tool for tool in OPTIONAL_TOOLS if shutil.which(tool) is None]
+    if missing:
+        print(f"[SKIP] Checks that need these tools: {', '.join(missing)}")
     test_ui_suites(eonc)
     test_baseline_ivy(eonc)
     test_emi_invalidation(eonc)

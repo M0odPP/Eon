@@ -10,7 +10,6 @@ Verifies:
   4. QEMU exits cleanly via `isa-debug-exit` (`port 0xF4`, `val 0x10` -> exit code `33`).
 """
 import argparse
-import os
 import shutil
 import subprocess
 import sys
@@ -19,18 +18,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def find_qemu() -> tuple[str, dict[str, str]]:
-    env = os.environ.copy()
-    local_qemu = Path.home() / ".local/usr/bin/qemu-system-x86_64"
-    if local_qemu.exists():
-        lib_dir = str(Path.home() / ".local/usr/lib")
-        prev = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{prev}" if prev else lib_dir
-        return str(local_qemu), env
-    sys_qemu = shutil.which("qemu-system-x86_64")
-    if sys_qemu:
-        return sys_qemu, env
-    raise RuntimeError("qemu-system-x86_64 not found")
+def find_qemu() -> str:
+    qemu = shutil.which("qemu-system-x86_64")
+    if qemu is None:
+        raise RuntimeError("qemu-system-x86_64 not found")
+    return qemu
 
 
 def main() -> int:
@@ -89,9 +81,8 @@ def main() -> int:
         return 1
     print(f"[kernel] W^X ELF check: ok (PT_LOAD flags={load_flags})")
 
-    qemu_bin, env = find_qemu()
     qemu_cmd = [
-        qemu_bin,
+        find_qemu(),
         "-nographic",
         "-smp", "2",
         "-m", "128M",
@@ -100,7 +91,7 @@ def main() -> int:
         "-kernel", str(out_path),
     ]
     print(f"[kernel] booting QEMU: {' '.join(qemu_cmd)}")
-    r = subprocess.run(qemu_cmd, env=env, capture_output=True, text=True, timeout=args.timeout)
+    r = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
     print("--- QEMU serial output ---")
     sys.stdout.write(r.stdout)
     if r.stderr.strip():

@@ -1,4 +1,4 @@
-name: Eon CI
+name: CI
 
 on:
   push:
@@ -9,211 +9,190 @@ permissions:
   contents: read
 
 jobs:
-  seed-rust:
-    name: Stage 0 Seed (Rust)
+  seed:
+    name: Seed compiler (Rust)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
-      - name: Install spirv-tools (spirv-val)
+      - name: Install spirv-val
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends spirv-tools
 
-      - name: Clippy (zero warnings, unsafe forbidden)
+      - name: Run Clippy
         working-directory: compiler
         run: cargo clippy --all-targets
 
-      - name: Rust unit & integration test suite
+      # The two skipped tests measure time, which is not reliable on shared machines.
+      - name: Run the Rust tests
         working-directory: compiler
-        run: cargo test -- --skip phase6_3_vdso_clock_monotonic_speed --skip phase6_4_sub_budget_slab_vs_malloc_and_sanitize_traps
+        run: >
+          cargo test --
+          --skip phase6_3_vdso_clock_monotonic_speed
+          --skip phase6_4_sub_budget_slab_vs_malloc_and_sanitize_traps
 
-      - name: Build release Stage 0 seed (eonc0)
+      - name: Build the seed compiler
         working-directory: compiler
         run: cargo build --release
 
-      - name: UI diagnostic suite (eonc0)
+      - name: Run the diagnostics tests
         run: compiler/target/release/eonc test tests/ui
 
-      - name: Zero-C isolated-PATH check (eonc0)
-        run: |
-          set -euo pipefail
-          EONC="$(pwd)/compiler/target/release/eonc"
-          ISO_BIN="$(mktemp -d)"
-          WORK="$(mktemp -d)"
-          trap 'rm -rf "$ISO_BIN" "$WORK"' EXIT
-          ln -s "$(command -v sed)" "$ISO_BIN/sed"
-          (
-            export PATH="$ISO_BIN"
-            for tool in gcc clang cc ld as; do
-              if command -v "$tool" >/dev/null 2>&1; then
-                echo "ERROR: $tool unexpectedly found in isolated PATH" >&2
-                exit 1
-              fi
-            done
-            for ex in examples/compiler_spike examples/json_parser examples/layout_proto; do
-              name="${ex##*/}"
-              i_out="$("$EONC" run --interp "$ex" | sed -E 's/ elapsed_ns=[0-9]+//g')"
-              "$EONC" build -o "$WORK/${name}_pie" "$ex"
-              n_out="$("$WORK/${name}_pie" | sed -E 's/ elapsed_ns=[0-9]+//g')"
-              "$EONC" build --sanitize -o "$WORK/${name}_san" "$ex"
-              s_out="$("$WORK/${name}_san" | sed -E 's/ elapsed_ns=[0-9]+//g')"
-              test "$i_out" = "$n_out"
-              test "$n_out" = "$s_out"
-              echo "OK (eonc0): $ex"
-            done
-          )
+      - name: Run the examples without a C toolchain
+        run: tests/check_examples.sh compiler/target/release/eonc
 
-      - name: Upload Stage 0 seed binary
-        uses: actions/upload-artifact@v4
+      - name: Upload the seed compiler
+        uses: actions/upload-artifact@v7
         with:
-          name: eonc0-linux-x86_64
+          name: eonc-seed
           path: compiler/target/release/eonc
           retention-days: 1
 
-  bootstrap-and-verify:
-    name: Triple Bootstrap, Determinism & Regressions
+  bootstrap:
+    name: Bootstrap and regression tests
     runs-on: ubuntu-latest
-    needs: seed-rust
+    needs: seed
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install gdb for DWARF5 verification
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gdb
+      # The regression tests skip checks whose tool is missing, so install them all except Wine.
+      - name: Install test tools
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          binutils gdb openssl qemu-user qemu-system-arm qemu-system-riscv qemu-system-x86 spirv-tools
 
-      - name: Download Stage 0 seed binary
-        uses: actions/download-artifact@v4
+      - name: Download the seed compiler
+        uses: actions/download-artifact@v8
         with:
-          name: eonc0-linux-x86_64
+          name: eonc-seed
           path: compiler/target/release
 
-      - name: Make Stage 0 binary executable
+      - name: Make the seed compiler executable
         run: chmod +x compiler/target/release/eonc
 
-      - name: Stage 1 + Stage 2 == Stage 3 Triple Bootstrap (--release)
+      - name: Bootstrap the release compiler
         run: python3 tools/bootstrap_stage3.py --release
 
-      - name: Stage 2 == Stage 3 Triple Bootstrap (--dev)
+      - name: Bootstrap the dev compiler
         run: python3 tools/bootstrap_stage3.py --skip-stage1
 
-      - name: Multi-threaded determinism matrix (-j 1 == -j 4 == auto)
+      - name: Check that the number of threads does not change the output
         run: |
-          python3 - <<'PY'
-          import hashlib, os, shutil, subprocess, tempfile
-          tmp = tempfile.mkdtemp(prefix="eon_ci_det_")
-          try:
-              for mode, flags in [("rel", ["--release"]), ("dev", [])]:
-                  hashes = {}
-                  for j in ["1", "4", "auto"]:
-                      outp = os.path.join(tmp, f"sh_{mode}_{j}")
-                      cmd = ["selfhost/out/eonc2_rel", "build"] + flags + (["-j", j] if j != "auto" else []) + ["selfhost/src", "-o", outp]
-                      subprocess.run(cmd, check=True)
-                      hashes[j] = hashlib.sha256(open(outp, "rb").read()).hexdigest()
-                  assert len(set(hashes.values())) == 1, f"Non-deterministic {mode}: {hashes}"
-                  print(f"[PASS] selfhost {mode} determinism: {hashes['auto']}")
-          finally:
-              shutil.rmtree(tmp, ignore_errors=True)
-          PY
-
-      - name: Selfhost soundness regressions (UI, .emi, @stack, DWARF5 + gdb)
-        run: |
-          python3 tests/selfhost/run_regressions.py --eonc selfhost/out/eonc2_rel
-          python3 tests/selfhost/run_regressions.py --eonc selfhost/out/eonc2
-
-      - name: Zero-C isolated-PATH check & --audit-tcb (eonc2_rel)
-        run: |
-          set -euo pipefail
-          EONC="$(pwd)/selfhost/out/eonc2_rel"
-          "$EONC" build --audit-tcb selfhost/src -o /tmp/eonc_tcb_chk
-          rm -f /tmp/eonc_tcb_chk
-          ISO_BIN="$(mktemp -d)"
-          WORK="$(mktemp -d)"
-          trap 'rm -rf "$ISO_BIN" "$WORK"' EXIT
-          ln -s "$(command -v sed)" "$ISO_BIN/sed"
-          (
-            export PATH="$ISO_BIN"
-            for tool in gcc clang cc ld as; do
-              if command -v "$tool" >/dev/null 2>&1; then
-                echo "ERROR: $tool unexpectedly found in isolated PATH" >&2
-                exit 1
-              fi
+          for mode in --release --dev; do
+            for jobs in 1 4; do
+              selfhost/out/eonc2_rel build $mode -j $jobs selfhost/src -o "$RUNNER_TEMP/jobs_$jobs"
             done
-            for ex in examples/compiler_spike examples/json_parser examples/layout_proto; do
-              name="${ex##*/}"
-              i_out="$("$EONC" run --interp "$ex" | sed -E 's/ elapsed_ns=[0-9]+//g')"
-              "$EONC" build --release -o "$WORK/${name}_rel" "$ex"
-              n_out="$("$WORK/${name}_rel" | sed -E 's/ elapsed_ns=[0-9]+//g')"
-              "$EONC" build --sanitize -o "$WORK/${name}_san" "$ex"
-              s_out="$("$WORK/${name}_san" | sed -E 's/ elapsed_ns=[0-9]+//g')"
-              test "$i_out" = "$n_out"
-              test "$n_out" = "$s_out"
-              echo "OK (eonc2_rel): $ex"
-            done
-          )
+            selfhost/out/eonc2_rel build $mode selfhost/src -o "$RUNNER_TEMP/jobs_auto"
+            cmp "$RUNNER_TEMP/jobs_1" "$RUNNER_TEMP/jobs_4"
+            cmp "$RUNNER_TEMP/jobs_1" "$RUNNER_TEMP/jobs_auto"
+          done
 
-      - name: Upload Stage 2 self-hosted compiler (eonc2_rel)
-        uses: actions/upload-artifact@v4
+      - name: Run the regression tests with the release compiler
+        run: python3 tests/selfhost/run_regressions.py --eonc selfhost/out/eonc2_rel
+
+      - name: Run the regression tests with the dev compiler
+        run: python3 tests/selfhost/run_regressions.py --eonc selfhost/out/eonc2
+
+      - name: List the unsafe code of the compiler
+        run: selfhost/out/eonc2_rel build --audit-tcb selfhost/src -o "$RUNNER_TEMP/audited"
+
+      - name: Run the examples without a C toolchain
+        run: tests/check_examples.sh selfhost/out/eonc2_rel --release
+
+      - name: Upload the compiler
+        uses: actions/upload-artifact@v7
         with:
-          name: eonc2-rel-linux-x86_64
+          name: eonc2-rel
           path: selfhost/out/eonc2_rel
           retention-days: 1
 
-  fuzz-release:
-    name: Differential & Soundness Fuzzing
+  libraries:
+    name: Formatting and libraries
     runs-on: ubuntu-latest
-    needs: bootstrap-and-verify
+    needs: bootstrap
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Download Stage 2 compiler
-        uses: actions/download-artifact@v4
+      - name: Install D-Bus
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus-bin dbus-daemon
+
+      - name: Download the compiler
+        uses: actions/download-artifact@v8
         with:
-          name: eonc2-rel-linux-x86_64
+          name: eonc2-rel
           path: selfhost/out
 
-      - name: Make Stage 2 compiler executable
+      - name: Make the compiler executable
         run: chmod +x selfhost/out/eonc2_rel
 
-      - name: Soundness mutation fuzzer (3,000 mutations)
+      # tests/ui holds programs with errors on fixed lines and columns.
+      - name: Check the formatting
+        run: git ls-files '*.eon' | grep -v '^tests/ui/' | xargs selfhost/out/eonc2_rel fmt --check
+
+      - name: Run the library tests
+        run: |
+          eonc="$PWD/selfhost/out/eonc2_rel"
+          for dir in libs/*/tests; do
+            echo "== $dir"
+            (cd "$dir" && dbus-run-session -- "$eonc" run --release)
+          done
+
+      - name: Build the calculator
+        run: selfhost/out/eonc2_rel build --release apps/eon_calc
+
+  fuzz:
+    name: Fuzzing
+    runs-on: ubuntu-latest
+    needs: bootstrap
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the compiler
+        uses: actions/download-artifact@v8
+        with:
+          name: eonc2-rel
+          path: selfhost/out
+
+      - name: Make the compiler executable
+        run: chmod +x selfhost/out/eonc2_rel
+
+      - name: Check that broken programs are rejected
         run: python3 tests/fuzz/soundness_fuzz.py -n 3000 --jobs 4 --eonc selfhost/out/eonc2_rel
 
-      - name: Differential fuzzer (Interp == --dev == --release with --verify-opt)
+      - name: Compare the interpreter, dev and release builds
         run: python3 tests/fuzz/diff_backends.py -n 5000 --jobs 4 --release --verify-opt --eonc selfhost/out/eonc2_rel
 
-      - name: 3-way Sanitizer differential fuzzer (Interp == --dev == --sanitize)
+      - name: Compare the interpreter, dev and sanitizer builds
         run: python3 tests/fuzz/diff_backends.py -n 2000 --jobs 4 --eonc selfhost/out/eonc2_rel
 
   kernel-and-utils:
-    name: EonOS-Micro (QEMU) & Zero-libc Utilities
+    name: Kernel and utilities
     runs-on: ubuntu-latest
-    needs: bootstrap-and-verify
+    needs: bootstrap
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Install Rust (for utility reference parity) & QEMU
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install qemu-system-x86
+      - name: Install QEMU
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
 
-      - name: Download Stage 2 compiler
-        uses: actions/download-artifact@v4
+      - name: Download the compiler
+        uses: actions/download-artifact@v8
         with:
-          name: eonc2-rel-linux-x86_64
+          name: eonc2-rel
           path: selfhost/out
 
-      - name: Make Stage 2 compiler executable
+      - name: Make the compiler executable
         run: chmod +x selfhost/out/eonc2_rel
 
-      - name: Boot EonOS-Micro in QEMU (SMP=2, 1,000 timer IRQs, paging, PMM, W^X)
+      - name: Boot the kernel in QEMU
         run: python3 kernel/run_qemu.py --eonc selfhost/out/eonc2_rel
 
-      - name: Verify zero-libc utilities & multi-core io_uring server (ewc, egrep, ehttpd)
-        run: python3 utils/bench_utils.py --eonc selfhost/out/eonc2_rel --save utils/results/ci_phase10_utils.json
+      - name: Test the utilities and compare them with Rust versions
+        run: python3 utils/bench_utils.py --eonc selfhost/out/eonc2_rel --save "$RUNNER_TEMP/utils.json"
