@@ -71,6 +71,7 @@ pub struct PlatformWindow {
     pub mouse_delta_y: f32;
     pub queue: events.EventQueue;
     pub clipboard: events.ClipboardBuf;
+    clipboard_text: wayland.OwnedByteBuf;
 
     // Platform backend slots (pinned inside caller storage so OS callbacks stay valid)
     wl: wayland.WaylandWindow;
@@ -109,6 +110,7 @@ impl PlatformWindow {
             mouse_delta_y: 0.0_f32,
             queue: events.EventQueue.new(),
             clipboard: events.ClipboardBuf.new(),
+            clipboard_text: wayland.OwnedByteBuf.empty(),
             wl: wayland.WaylandWindow.empty(),
             x11_win: x11.X11Window.empty(),
             w32: win32.Win32Window.empty(),
@@ -141,6 +143,7 @@ impl PlatformWindow {
         }
         self.headless_rx_fallback = false;
         self.headless_rx.free();
+        self.clipboard_text.free();
         self.queue.clear();
 
         if opts.headless {
@@ -286,6 +289,8 @@ impl PlatformWindow {
                 self.width = self.w32.state.width;
                 self.height = self.w32.state.height;
                 self.scale_factor = self.w32.state.scale_factor;
+                self.maximized = self.w32.state.is_maximized;
+                self.is_fullscreen = self.w32.state.is_fullscreen;
                 self.mouse_delta_x = self.mouse_delta_x + self.w32.state.rel_dx;
                 self.mouse_delta_y = self.mouse_delta_y + self.w32.state.rel_dy;
                 self.w32.state.rel_dx = 0.0_f32;
@@ -322,6 +327,19 @@ impl PlatformWindow {
             .X11 => {
                 self.x11_win.wait_events_timeout_ms(&mut self.queue, timeout_ms);
                 self.sync_x11_state();
+            }
+            .Win32 => {
+                self.w32.wait_events_timeout_ms(&mut self.queue, timeout_ms);
+                self.width = self.w32.state.width;
+                self.height = self.w32.state.height;
+                self.scale_factor = self.w32.state.scale_factor;
+                self.maximized = self.w32.state.is_maximized;
+                self.is_fullscreen = self.w32.state.is_fullscreen;
+                self.mouse_delta_x = self.mouse_delta_x + self.w32.state.rel_dx;
+                self.mouse_delta_y = self.mouse_delta_y + self.w32.state.rel_dy;
+                self.w32.state.rel_dx = 0.0_f32;
+                self.w32.state.rel_dy = 0.0_f32;
+                if self.w32.state.should_close { self.should_close = true; }
             }
             .Headless => {}
             _ => {
@@ -564,6 +582,7 @@ impl PlatformWindow {
     pub fn set_minimized(self: *mut Self) {
         match self.backend {
             .Wayland => { self.wl.set_minimized(); }
+            .Win32 => { self.w32.set_minimized(); }
             _ => {}
         }
     }
@@ -573,6 +592,10 @@ impl PlatformWindow {
             .Wayland => {
                 self.wl.toggle_maximized();
                 self.maximized = self.wl.st.is_maximized;
+            }
+            .Win32 => {
+                self.w32.toggle_maximized();
+                self.maximized = self.w32.state.is_maximized;
             }
             .Headless => {
                 self.maximized = !self.maximized;
@@ -777,6 +800,7 @@ impl PlatformWindow {
         self.is_fullscreen = fs;
         match self.backend {
             .Wayland => { self.wl.set_fullscreen(fs); }
+            .Win32 => { self.w32.set_fullscreen(fs); }
             _ => {}
         }
     }
@@ -803,6 +827,7 @@ impl PlatformWindow {
 
     pub fn clipboard_set(self: *mut Self, text: *[u8]) -> bool {
         self.clipboard.set_bytes(text);
+        _ = self.clipboard_text.set_bytes(text, wayland.MAX_CLIPBOARD_BYTES);
         match self.backend {
             .Wayland => {
                 return self.wl.set_clipboard_multi(
@@ -841,6 +866,41 @@ impl PlatformWindow {
         return dst.len > 0_usize;
     }
 
+    /// Copies UTF-8 clipboard text into `out`, at most `events.CLIPBOARD_TEXT_MAX` bytes, and returns its length.
+    pub fn clipboard_get_into(self: *mut Self, out: *mut [u8]) -> usize {
+        if out.len == 0_usize { return 0_usize; }
+        let cap: usize = if out.len <= events.CLIPBOARD_TEXT_MAX { out.len } else { events.CLIPBOARD_TEXT_MAX };
+        match self.backend {
+            .Wayland => {
+                let n = self.wl.clipboard_get_into(out[0_usize..cap]);
+                if n > 0_usize { return n; }
+            }
+            .Win32 => {
+                let n = self.w32.clipboard_get_into(out[0_usize..cap]);
+                if n > 0_usize { return n; }
+            }
+            _ => {}
+        }
+        if self.clipboard_text.len > 0_usize {
+            let src = self.clipboard_text.as_slice();
+            let n: usize = if src.len <= cap { src.len } else { cap };
+            var i: usize = 0_usize;
+            while i < n {
+                out[i] = src[i];
+                i = i +% 1_usize;
+            }
+            return n;
+        }
+        let fallback = self.clipboard.as_bytes();
+        let n: usize = if fallback.len <= cap { fallback.len } else { cap };
+        var i: usize = 0_usize;
+        while i < n {
+            out[i] = fallback[i];
+            i = i +% 1_usize;
+        }
+        return n;
+    }
+
     // ------------------------------------------------------------------------
     // Phase 3 Track E3: Multi-MIME Clipboard, Primary Selection, Drag-and-Drop,
     // IME v3, XDG Activation & Deterministic Headless QA Injection
@@ -859,6 +919,7 @@ impl PlatformWindow {
         _ = alloc;
         if plain_utf8.len > 0_usize {
             self.clipboard.set_bytes(plain_utf8);
+            _ = self.clipboard_text.set_bytes(plain_utf8, wayland.MAX_CLIPBOARD_BYTES);
         }
         match self.backend {
             .Wayland => {
@@ -890,6 +951,7 @@ impl PlatformWindow {
     pub fn clipboard_clear(self: *mut Self, is_primary: bool) {
         if !is_primary {
             self.clipboard.clear();
+            self.clipboard_text.free();
         }
         match self.backend {
             .Wayland => { self.wl.clear_clipboard(is_primary); }
@@ -1158,7 +1220,7 @@ impl PlatformWindow {
         var stored_len: usize = 0_usize;
         self.headless_rx_fallback = false;
         let eff_ok: bool = if ok && bytes.len > 0_usize {
-            comptime if @target_os() == .Linux {
+            comptime if @target_os() == .Linux || @target_os() == .Windows {
                 if self.headless_rx.set_bytes(bytes, wayland.MAX_CLIPBOARD_BYTES) {
                     stored_len = self.headless_rx.len;
                     true
@@ -1235,6 +1297,7 @@ impl PlatformWindow {
 
     pub fn close(self: *mut Self) {
         self.headless_rx.free();
+        self.clipboard_text.free();
         self.headless_rx_fallback = false;
         self.headless_clip_mask = 0_u16;
         self.headless_primary_mask = 0_u16;

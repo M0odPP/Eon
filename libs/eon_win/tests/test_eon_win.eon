@@ -7,6 +7,7 @@ import std.rt;
 import eon_win.events;
 import eon_win.lib as win_lib;
 import eon_win.platform.wayland as wl_plat;
+import eon_win.platform.x11 as x11_plat;
 
 fn fail(msg: *str) -> i32 {
     rt.eprint_str("FAIL [eon_win]: ");
@@ -248,6 +249,57 @@ fn test_headless_clipboard_and_primary(alloc: *mut AllocCap) -> bool {
     if !win.clipboard_get(&mut cbuf) || !str.bytes_eq(cbuf.as_bytes(), "/tmp/a.txt".as_bytes()) { return false; }
     win.clipboard_clear(false);
     if win.clipboard_offer_mask(false) != 0_u16 { return false; }
+
+    // 1b) Large >512 B UTF-8 clipboard roundtrip via clipboard_get_into (up to 16384 B)
+    var large_clip = col.DynBuf.[u8].init(alloc, 4096_usize) catch { return false; };
+    defer large_clip.destroy(alloc);
+    var li: usize = 0_usize;
+    while li < 4096_usize {
+        large_clip.push(alloc, b'A' +% (li % 26_usize).trunc.[u8]()) catch { return false; };
+        li = li +% 1_usize;
+    }
+    if !win.clipboard_set(large_clip.as_slice()) { return false; }
+    var clip_out = col.DynBuf.[u8].init(alloc, 16384_usize) catch { return false; };
+    defer clip_out.destroy(alloc);
+    var ci: usize = 0_usize;
+    while ci < 16384_usize {
+        clip_out.push(alloc, 0_u8) catch { return false; };
+        ci = ci +% 1_usize;
+    }
+    let got_large = win.clipboard_get_into(clip_out.as_mut_slice());
+    let clip_sl1 = clip_out.as_slice();
+    if got_large != 4096_usize || got_large > clip_sl1.len || !str.bytes_eq(clip_sl1[0_usize..got_large], large_clip.as_slice()) { return false; }
+    // Regression: >511B outbound clipboard_set MUST survive clear_received_transfer and failed/empty inject_clipboard_read_ready
+    win.clear_received_transfer();
+    let got_after_clear_rx = win.clipboard_get_into(clip_out.as_mut_slice());
+    let clip_sl_rx1 = clip_out.as_slice();
+    if got_after_clear_rx != 4096_usize || got_after_clear_rx > clip_sl_rx1.len || !str.bytes_eq(clip_sl_rx1[0_usize..got_after_clear_rx], large_clip.as_slice()) { return false; }
+    win.inject_clipboard_read_ready(alloc, 901_u32, false, false, false, events.MIME_TEXT_PLAIN, "".as_bytes());
+    let _rx_fail_ev = win.next_event() orelse return false;
+    let got_after_fail_rx = win.clipboard_get_into(clip_out.as_mut_slice());
+    let clip_sl_rx2 = clip_out.as_slice();
+    if got_after_fail_rx != 4096_usize || got_after_fail_rx > clip_sl_rx2.len || !str.bytes_eq(clip_sl_rx2[0_usize..got_after_fail_rx], large_clip.as_slice()) { return false; }
+    win.inject_clipboard_read_ready(alloc, 902_u32, false, false, true, events.MIME_TEXT_PLAIN, "".as_bytes());
+    let _rx_empty_ev = win.next_event() orelse return false;
+    let got_after_empty_rx = win.clipboard_get_into(clip_out.as_mut_slice());
+    let clip_sl_rx3 = clip_out.as_slice();
+    if got_after_empty_rx != 4096_usize || got_after_empty_rx > clip_sl_rx3.len || !str.bytes_eq(clip_sl_rx3[0_usize..got_after_empty_rx], large_clip.as_slice()) { return false; }
+    // Legacy clipboard_get remains 100% backwards-compatible (511 B cap)
+    if !win.clipboard_get(&mut cbuf) || cbuf.len != 511_usize { return false; }
+    // Exact 16384 B cap boundary check
+    var max_clip = col.DynBuf.[u8].init(alloc, 16384_usize) catch { return false; };
+    defer max_clip.destroy(alloc);
+    ci = 0_usize;
+    while ci < 16384_usize {
+        max_clip.push(alloc, b'0' +% (ci % 10_usize).trunc.[u8]()) catch { return false; };
+        ci = ci +% 1_usize;
+    }
+    if !win.clipboard_set(max_clip.as_slice()) { return false; }
+    let got_max = win.clipboard_get_into(clip_out.as_mut_slice());
+    let clip_sl2 = clip_out.as_slice();
+    if got_max != 16384_usize || got_max > clip_sl2.len || !str.bytes_eq(clip_sl2[0_usize..got_max], max_clip.as_slice()) { return false; }
+    win.clipboard_clear(false);
+    if win.clipboard_get_into(clip_out.as_mut_slice()) != 0_usize { return false; }
 
     // 2) Primary selection set / offer / request / clear
     if !win.set_primary_selection("middle-paste".as_bytes(), 501_u32) { return false; }
@@ -637,125 +689,129 @@ fn test_external_fd_and_foreign_parent_headless() -> bool {
 }
 
 fn test_wayland_real_epoll_external_fds() -> bool {
-    var wl = wl_plat.WaylandWindow.empty();
-    if !wl.init_epoll_for_test() { return false; }
-    var q = events.EventQueue.new();
+    comptime if @target_os() != .Linux {
+        return true;
+    } else {
+        var wl = wl_plat.WaylandWindow.empty();
+        if !wl.init_epoll_for_test() { return false; }
+        var q = events.EventQueue.new();
 
-    var efd1 = event.EventFd.create() catch {
-        wl.close();
-        return false;
-    };
-    defer efd1.close();
-    var efd2 = event.EventFd.create() catch {
-        wl.close();
-        return false;
-    };
-    defer efd2.close();
+        var efd1 = event.EventFd.create() catch {
+            wl.close();
+            return false;
+        };
+        defer efd1.close();
+        var efd2 = event.EventFd.create() catch {
+            wl.close();
+            return false;
+        };
+        defer efd2.close();
 
-    let fd1 = efd1.raw_fd();
-    let fd2 = efd2.raw_fd();
+        let fd1 = efd1.raw_fd();
+        let fd2 = efd2.raw_fd();
 
-    // Register fd1 for EPOLLIN
-    if !wl.register_external_fd(fd1, events.EXT_FD_IN, 0x1111_u64) {
-        wl.close();
-        return false;
-    }
-    // Quiet FD must produce 0 events on non-blocking poll
-    if wl.poll_epoll_once(&mut q, 0_i32) != 0_i32 || !q.is_empty() {
-        wl.close();
-        return false;
-    }
+        // Register fd1 for EPOLLIN
+        if !wl.register_external_fd(fd1, events.EXT_FD_IN, 0x1111_u64) {
+            wl.close();
+            return false;
+        }
+        // Quiet FD must produce 0 events on non-blocking poll
+        if wl.poll_epoll_once(&mut q, 0_i32) != 0_i32 || !q.is_empty() {
+            wl.close();
+            return false;
+        }
 
-    // Signal fd1 -> epoll must wake immediately and emit ExternalFdReady with exact fd/tag/events
-    efd1.signal() catch {
-        wl.close();
-        return false;
-    };
-    if wl.poll_epoll_once(&mut q, 50_i32) != 1_i32 {
-        wl.close();
-        return false;
-    }
-    let ev1 = q.pop() orelse {
-        wl.close();
-        return false;
-    };
-    match ev1 {
-        .ExternalFdReady(e) => {
-            if e.fd != fd1 || e.tag != 0x1111_u64 || (e.events & events.EXT_FD_IN) == 0_u32 {
+        // Signal fd1 -> epoll must wake immediately and emit ExternalFdReady with exact fd/tag/events
+        efd1.signal() catch {
+            wl.close();
+            return false;
+        };
+        if wl.poll_epoll_once(&mut q, 50_i32) != 1_i32 {
+            wl.close();
+            return false;
+        }
+        let ev1 = q.pop() orelse {
+            wl.close();
+            return false;
+        };
+        match ev1 {
+            .ExternalFdReady(e) => {
+                if e.fd != fd1 || e.tag != 0x1111_u64 || (e.events & events.EXT_FD_IN) == 0_u32 {
+                    wl.close();
+                    return false;
+                }
+            }
+            _ => {
                 wl.close();
                 return false;
             }
         }
-        _ => {
+
+        // Drain fd1 -> quiet again
+        let drained1 = efd1.drain() catch {
+            wl.close();
+            return false;
+        };
+        if drained1 != 1_u64 || wl.poll_epoll_once(&mut q, 0_i32) != 0_i32 {
             wl.close();
             return false;
         }
-    }
 
-    // Drain fd1 -> quiet again
-    let drained1 = efd1.drain() catch {
-        wl.close();
-        return false;
-    };
-    if drained1 != 1_u64 || wl.poll_epoll_once(&mut q, 0_i32) != 0_i32 {
-        wl.close();
-        return false;
-    }
-
-    // Modify unregistered fd2 fails; modify registered fd1 to EXT_FD_IN|EXT_FD_OUT updates tag & wakes immediately
-    if wl.modify_external_fd(fd2, events.EXT_FD_IN, 0x9999_u64) {
-        wl.close();
-        return false;
-    }
-    if !wl.modify_external_fd(fd1, events.EXT_FD_IN | events.EXT_FD_OUT, 0x2222_u64) {
-        wl.close();
-        return false;
-    }
-    if wl.poll_epoll_once(&mut q, 0_i32) != 1_i32 {
-        wl.close();
-        return false;
-    }
-    let ev2 = q.pop() orelse {
-        wl.close();
-        return false;
-    };
-    match ev2 {
-        .ExternalFdReady(e) => {
-            if e.fd != fd1 || e.tag != 0x2222_u64 || (e.events & events.EXT_FD_OUT) == 0_u32 {
+        // Modify unregistered fd2 fails; modify registered fd1 to EXT_FD_IN|EXT_FD_OUT updates tag & wakes immediately
+        if wl.modify_external_fd(fd2, events.EXT_FD_IN, 0x9999_u64) {
+            wl.close();
+            return false;
+        }
+        if !wl.modify_external_fd(fd1, events.EXT_FD_IN | events.EXT_FD_OUT, 0x2222_u64) {
+            wl.close();
+            return false;
+        }
+        if wl.poll_epoll_once(&mut q, 0_i32) != 1_i32 {
+            wl.close();
+            return false;
+        }
+        let ev2 = q.pop() orelse {
+            wl.close();
+            return false;
+        };
+        match ev2 {
+            .ExternalFdReady(e) => {
+                if e.fd != fd1 || e.tag != 0x2222_u64 || (e.events & events.EXT_FD_OUT) == 0_u32 {
+                    wl.close();
+                    return false;
+                }
+            }
+            _ => {
                 wl.close();
                 return false;
             }
         }
-        _ => {
+
+        // Unregister fd1 -> no longer fires; register fd2 and leave registered across wl.close()
+        if !wl.unregister_external_fd(fd1) {
             wl.close();
             return false;
         }
-    }
+        if wl.unregister_external_fd(fd1) {
+            wl.close();
+            return false;
+        }
+        if !wl.register_external_fd(fd2, events.EXT_FD_IN, 0x3333_u64) {
+            wl.close();
+            return false;
+        }
+        if wl.poll_epoll_once(&mut q, 0_i32) != 0_i32 {
+            wl.close();
+            return false;
+        }
 
-    // Unregister fd1 -> no longer fires; register fd2 and leave registered across wl.close()
-    if !wl.unregister_external_fd(fd1) {
+        // wl.close() must EPOLL_CTL_DEL fd2 cleanly WITHOUT closing caller-owned fd2!
         wl.close();
-        return false;
+        efd2.signal() catch { return false; };
+        let drained2 = efd2.drain() catch { return false; };
+        if drained2 != 1_u64 { return false; }
+        return q.is_empty();
     }
-    if wl.unregister_external_fd(fd1) {
-        wl.close();
-        return false;
-    }
-    if !wl.register_external_fd(fd2, events.EXT_FD_IN, 0x3333_u64) {
-        wl.close();
-        return false;
-    }
-    if wl.poll_epoll_once(&mut q, 0_i32) != 0_i32 {
-        wl.close();
-        return false;
-    }
-
-    // wl.close() must EPOLL_CTL_DEL fd2 cleanly WITHOUT closing caller-owned fd2!
-    wl.close();
-    efd2.signal() catch { return false; };
-    let drained2 = efd2.drain() catch { return false; };
-    if drained2 != 1_u64 { return false; }
-    return q.is_empty();
 }
 
 fn test_window_options_app_id() -> bool {
@@ -857,6 +913,101 @@ fn test_frame_pacing_and_scroll_coalescing() -> bool {
     return true;
 }
 
+fn test_wayland_key_repeat_and_x11_keyboard() -> bool {
+    // 1) Wayland key repeat delay/rate, modifier exclusion, stall cap (max 8), Ctrl suppression & leave cleanup
+    var wl = wl_plat.WaylandWindow.empty();
+    var q = events.EventQueue.new();
+    wl.st.repeat_delay_ms = 400_i32;
+    wl.st.repeat_rate_hz = 25_i32; // 40 ms interval
+
+    // Modifier keys must not arm repeat
+    wl_plat.arm_key_repeat(&mut wl.st, 56_u32, .Alt, .Alt, 0_u32, 1_u32, 1000000000_u64);
+    if wl.st.repeat_active { return false; }
+
+    // Non-modifier printable key arms repeat after 400 ms delay
+    wl_plat.arm_key_repeat(&mut wl.st, 30_u32, .A, .A, 97_u32, 2_u32, 1000000000_u64);
+    if !wl.st.repeat_active { return false; }
+    if wl_plat.pump_key_repeat_at(&mut wl.st, &mut q, 1399999999_u64) != 0_u32 { return false; }
+    if !q.is_empty() { return false; }
+
+    // At +400 ms: emits 1 KeyDown(repeat=true) + 1 TextInput('a')
+    if wl_plat.pump_key_repeat_at(&mut wl.st, &mut q, 1400000000_u64) != 1_u32 { return false; }
+    if q.len() != 2_usize { return false; }
+    let r0 = q.pop() orelse return false;
+    match r0 {
+        .KeyDown(ke) => { if ke.key != .A || ke.scancode != 30_u32 || !ke.repeat { return false; } }
+        _ => { return false; }
+    }
+    let r1 = q.pop() orelse return false;
+    match r1 {
+        .TextInput(cp) => { if cp != 97_u32 { return false; } }
+        _ => { return false; }
+    }
+
+    // With Ctrl held, repeat emits KeyDown(repeat=true) WITHOUT TextInput
+    wl.st.mods = events.MOD_CTRL;
+    if wl_plat.pump_key_repeat_at(&mut wl.st, &mut q, 1440000000_u64) != 1_u32 { return false; }
+    if q.len() != 1_usize { return false; }
+    let r2 = q.pop() orelse return false;
+    match r2 {
+        .KeyDown(ke) => { if !ke.repeat || !ke.mods.has_ctrl() { return false; } }
+        _ => { return false; }
+    }
+
+    // Long stall (+5 seconds) is capped at max 8 repeats per poll (never floods queue)
+    wl.st.mods = 0_u8;
+    let burst = wl_plat.pump_key_repeat_at(&mut wl.st, &mut q, 6500000000_u64);
+    if burst != 8_u32 || q.len() != 16_usize { return false; }
+    q.clear();
+    if wl_plat.pump_key_repeat_at(&mut wl.st, &mut q, 6500000001_u64) != 0_u32 { return false; }
+
+    // wl_keyboard::leave clears mods (no stuck Alt after Alt+Tab) AND clears active key repeat
+    wl.st.mods = events.MOD_ALT | events.MOD_SHIFT;
+    wl_plat.handle_wl_keyboard_leave(&mut wl.st);
+    if wl.st.mods != 0_u8 || wl.st.repeat_active { return false; }
+    if wl_plat.pump_key_repeat_at(&mut wl.st, &mut q, 9999000000_u64) != 0_u32 { return false; }
+
+    // repeat_rate_hz == 0 disables repeat arming
+    wl.st.repeat_rate_hz = 0_i32;
+    wl_plat.arm_key_repeat(&mut wl.st, 14_u32, .Backspace, .Backspace, 0_u32, 3_u32, 1000000000_u64);
+    if wl.st.repeat_active { return false; }
+
+    // 2) X11 pressed keycode tracking (detectable auto-repeat + FocusOut clear)
+    var mask: [32]u8 = [0_u8; 32];
+    if x11_plat.x11_key_mark_down(&mut mask, 38_u32) { return false; }  // first press -> repeat=false
+    if !x11_plat.x11_key_mark_down(&mut mask, 38_u32) { return false; } // held -> repeat=true
+    if x11_plat.x11_key_mark_down(&mut mask, 255_u32) { return false; }
+    if !x11_plat.x11_key_mark_down(&mut mask, 255_u32) { return false; }
+    x11_plat.x11_key_mark_up(&mut mask, 38_u32);
+    if x11_plat.x11_key_mark_down(&mut mask, 38_u32) { return false; }  // released & re-pressed -> false
+    x11_plat.x11_keys_clear(&mut mask);
+    if x11_plat.x11_key_mark_down(&mut mask, 38_u32) { return false; }
+    if x11_plat.x11_key_mark_down(&mut mask, 255_u32) { return false; }
+
+    // 3) X11 keysym -> UTF-32 (ASCII, Latin-1, direct Unicode, Cyrillic RU/UA/BY/SR/MK)
+    if x11_plat.x11_keysym_to_utf32(0x0041_u32) != 0x0041_u32 { return false; } // 'A'
+    if x11_plat.x11_keysym_to_utf32(0x00E9_u32) != 0x00E9_u32 { return false; } // 'é'
+    if x11_plat.x11_keysym_to_utf32(0x01000490_u32) != 0x0490_u32 { return false; } // 'Ґ' direct
+    if x11_plat.x11_keysym_to_utf32(0x0101F600_u32) != 0x1F600_u32 { return false; } // emoji direct
+    if x11_plat.x11_keysym_to_utf32(0x0100D800_u32) != 0_u32 { return false; } // reject surrogate
+    if x11_plat.x11_keysym_to_utf32(0x20AC_u32) != 0x20AC_u32 { return false; } // '€'
+    if x11_plat.x11_keysym_to_utf32(0x06C1_u32) != 0x0430_u32 { return false; } // 'а'
+    if x11_plat.x11_keysym_to_utf32(0x06E1_u32) != 0x0410_u32 { return false; } // 'А'
+    if x11_plat.x11_keysym_to_utf32(0x06A3_u32) != 0x0451_u32 { return false; } // 'ё'
+    if x11_plat.x11_keysym_to_utf32(0x06B3_u32) != 0x0401_u32 { return false; } // 'Ё'
+    if x11_plat.x11_keysym_to_utf32(0x06A4_u32) != 0x0454_u32 { return false; } // 'є'
+    if x11_plat.x11_keysym_to_utf32(0x06A6_u32) != 0x0456_u32 { return false; } // 'і'
+    if x11_plat.x11_keysym_to_utf32(0x06A7_u32) != 0x0457_u32 { return false; } // 'ї'
+    if x11_plat.x11_keysym_to_utf32(0x06AD_u32) != 0x0491_u32 { return false; } // 'ґ'
+    if x11_plat.x11_keysym_to_utf32(0x06B0_u32) != 0x2116_u32 { return false; } // '№'
+    if x11_plat.x11_keysym_to_utf32(0x06D1_u32) != 0x044F_u32 { return false; } // 'я'
+    if x11_plat.x11_keysym_to_utf32(0x06F1_u32) != 0x042F_u32 { return false; } // 'Я'
+    if x11_plat.x11_keysym_to_utf32(0x06DF_u32) != 0x044A_u32 { return false; } // 'ъ'
+    if x11_plat.x11_keysym_to_utf32(0x06FF_u32) != 0x042A_u32 { return false; } // 'Ъ'
+    if x11_plat.x11_keysym_to_utf32(0xFF08_u32) != 0_u32 { return false; } // Backspace non-text
+    return true;
+}
+
 pub fn main(env: *mut Env) -> i32 {
     if !test_key_menu_and_mappings() { return fail("key_menu_and_mappings"); }
     if !test_popup_spec_constructors() { return fail("popup_spec_constructors"); }
@@ -872,7 +1023,8 @@ pub fn main(env: *mut Env) -> i32 {
     if !test_wayland_real_epoll_external_fds() { return fail("wayland_real_epoll_external_fds"); }
     if !test_window_options_app_id() { return fail("window_options_app_id"); }
     if !test_frame_pacing_and_scroll_coalescing() { return fail("frame_pacing_and_scroll_coalescing"); }
+    if !test_wayland_key_repeat_and_x11_keyboard() { return fail("wayland_key_repeat_and_x11_keyboard"); }
     if env.alloc.live_allocs() != 0_usize { return fail("memory leak detected"); }
-    rt.print_str("PASS: eon_win unit tests (14/14 groups, 0 leaks)\n");
+    rt.print_str("PASS: eon_win unit tests (15/15 groups, 0 leaks)\n");
     return 0_i32;
 }

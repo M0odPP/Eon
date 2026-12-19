@@ -241,6 +241,18 @@ pub fn call4(_fp: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64) -> u64 {
     return 0_u64;
 }
 
+@naked
+pub fn call5(_fp: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u64 {
+    comptime if @target_arch() == .AArch64 {
+        raw { asm("mov x9, x0; mov x0, x1; mov x1, x2; mov x2, x3; mov x3, x4; mov x4, x5; br x9", options(noreturn)); }
+    } else comptime if @target_arch() == .RiscV64 {
+        raw { asm("mv t1, a0; mv a0, a1; mv a1, a2; mv a2, a3; mv a3, a4; mv a4, a5; jr t1", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; mov rdi, rsi; mov rsi, rdx; mov rdx, rcx; mov rcx, r8; mov r8, r9; jmp rax", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
 pub fn call9(fp: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64, a8: u64) -> u64 {
     comptime if @target_os() == .Linux && @target_arch() == .X86_64 {
         return call9_x64_inner(a0, a1, a2, a3, a4, a5, fp, 0_u64, a6, a7, a8);
@@ -404,6 +416,7 @@ pub struct X11Window {
     pub fn_next_event: u64;
     pub fn_store_name: u64;
     pub fn_lookup_keysym: u64;
+    pub fn_lookup_string: u64;
     pub fn_flush: u64;
     pub fn_destroy_window: u64;
     pub fn_close_display: u64;
@@ -431,6 +444,7 @@ pub struct X11Window {
     pub last_click_ns: u64;
     pub last_click_x: f32;
     pub last_click_y: f32;
+    pub pressed_keys: [32]u8;
     pub clipboard: events.ClipboardBuf;
 }
 
@@ -470,6 +484,7 @@ impl X11Window {
             fn_next_event: 0_u64,
             fn_store_name: 0_u64,
             fn_lookup_keysym: 0_u64,
+            fn_lookup_string: 0_u64,
             fn_flush: 0_u64,
             fn_destroy_window: 0_u64,
             fn_close_display: 0_u64,
@@ -497,6 +512,7 @@ impl X11Window {
             last_click_ns: 0_u64,
             last_click_x: 0.0_f32,
             last_click_y: 0.0_f32,
+            pressed_keys: [0_u8; 32],
             clipboard: events.ClipboardBuf.new(),
         };
     }
@@ -513,6 +529,7 @@ impl X11Window {
         self.last_click_ns = 0_u64;
         self.last_click_x = 0.0_f32;
         self.last_click_y = 0.0_f32;
+        x11_keys_clear(&mut self.pressed_keys);
         comptime if @target_os() == .Linux {
             let lib = dl_open("libX11.so.6\0".as_bytes());
             if lib == 0_u64 { return false; }
@@ -528,6 +545,7 @@ impl X11Window {
             self.fn_next_event = dl_sym(lib, "XNextEvent\0".as_bytes());
             self.fn_store_name = dl_sym(lib, "XStoreName\0".as_bytes());
             self.fn_lookup_keysym = dl_sym(lib, "XLookupKeysym\0".as_bytes());
+            self.fn_lookup_string = dl_sym(lib, "XLookupString\0".as_bytes());
             self.fn_flush = dl_sym(lib, "XFlush\0".as_bytes());
             self.fn_destroy_window = dl_sym(lib, "XDestroyWindow\0".as_bytes());
             self.fn_close_display = dl_sym(lib, "XCloseDisplay\0".as_bytes());
@@ -549,6 +567,11 @@ impl X11Window {
             if dpy == 0_u64 {
                 raw { _ = dlclose(lib); }
                 return false;
+            }
+            let f_xkb_dar = dl_sym(lib, "XkbSetDetectableAutoRepeat\0".as_bytes());
+            if f_xkb_dar != 0_u64 {
+                var dar_supported: [8]u8 = [0_u8; 8];
+                _ = call3(f_xkb_dar, dpy, 1_u64, slice_mut_ptr(&mut dar_supported));
             }
             let scr = call1(f_def_scr, dpy);
             let root = call2(f_root, dpy, scr);
@@ -830,25 +853,43 @@ impl X11Window {
                     let kc = read_i32_le(&ev_buf, 84_usize).bitcast.[u32]();
                     let mods = x11_mods(st);
                     let caps = (st & 2_u32) != 0_u32;
-                    let idx: u64 = if mods.has_shift() { 1_u64 } else { 0_u64 };
                     var sym: u32 = 0_u32;
-                    if self.fn_lookup_keysym != 0_u64 {
+                    if self.fn_lookup_string != 0_u64 {
+                        var str_buf: [16]u8 = [0_u8; 16];
+                        var ks_buf: [8]u8 = [0_u8; 8];
+                        _ = call5(
+                            self.fn_lookup_string,
+                            slice_ptr(&ev_buf),
+                            slice_mut_ptr(&mut str_buf),
+                            16_u64,
+                            slice_mut_ptr(&mut ks_buf),
+                            0_u64,
+                        );
+                        sym = read_le_u64(&ks_buf, 0_usize).trunc.[u32]();
+                    }
+                    if sym == 0_u32 && self.fn_lookup_keysym != 0_u64 {
+                        let idx: u64 = if mods.has_shift() { 1_u64 } else { 0_u64 };
                         sym = call2(self.fn_lookup_keysym, slice_ptr(&ev_buf), idx).trunc.[u32]();
                     }
                     let phys = if kc >= 8_u32 { events.key_from_evdev(kc - 8_u32) } else { .Unknown };
-                    let key = if sym != 0_u32 { events.key_from_xkb_sym(sym) } else { phys };
+                    let xk = if sym != 0_u32 { events.key_from_xkb_sym(sym) } else { .Unknown };
+                    let key = if xk != .Unknown { xk } else { phys };
                     let eff_phys = if phys != .Unknown { phys } else { key };
                     if ety == EV_KEY_PRESS {
-                        q.push(.KeyDown(events.KeyEvent.make(key, eff_phys, kc, false, mods, 0_u32, caps)));
-                        if sym >= 0x20_u32 && sym <= 0x7E_u32 && !mods.has_ctrl() && !mods.has_alt() {
-                            q.push(.TextInput(sym));
+                        let is_rep = x11_key_mark_down(&mut self.pressed_keys, kc);
+                        q.push(.KeyDown(events.KeyEvent.make(key, eff_phys, kc, is_rep, mods, 0_u32, caps)));
+                        let cp = x11_keysym_to_utf32(sym);
+                        if cp != 0_u32 && !mods.has_ctrl() && !mods.has_alt() {
+                            q.push(.TextInput(cp));
                         }
                     } else {
+                        x11_key_mark_up(&mut self.pressed_keys, kc);
                         q.push(.KeyUp(events.KeyEvent.make(key, eff_phys, kc, false, mods, 0_u32, caps)));
                     }
                 } else if ety == EV_FOCUS_IN {
                     q.push(.FocusChanged(true));
                 } else if ety == EV_FOCUS_OUT {
+                    x11_keys_clear(&mut self.pressed_keys);
                     self.has_last_click = false;
                     self.click_streak = 0_u8;
                     q.push(.FocusChanged(false));
@@ -1098,6 +1139,156 @@ impl X11Window {
             if self.lib_x11 != 0_u64 { raw { _ = dlclose(self.lib_x11); } self.lib_x11 = 0_u64; }
         }
         self.opened = false;
+        x11_keys_clear(&mut self.pressed_keys);
+    }
+}
+
+pub fn x11_key_mark_down(mask: *mut [32]u8, kc: u32) -> bool @noalloc {
+    if kc >= 256_u32 { return false; }
+    let bi = (kc >> 3_u32).widen.[usize]();
+    let shift_u = (kc & 7_u32).trunc.[u8]();
+    let bit: u8 = 1_u8 << shift_u;
+    let was = (mask.*[bi] & bit) != 0_u8;
+    mask.*[bi] = mask.*[bi] | bit;
+    return was;
+}
+
+pub fn x11_key_mark_up(mask: *mut [32]u8, kc: u32) @noalloc {
+    if kc >= 256_u32 { return; }
+    let bi = (kc >> 3_u32).widen.[usize]();
+    let shift_u = (kc & 7_u32).trunc.[u8]();
+    let bit: u8 = 1_u8 << shift_u;
+    mask.*[bi] = mask.*[bi] & (~bit);
+}
+
+pub fn x11_keys_clear(mask: *mut [32]u8) @noalloc {
+    var i: usize = 0_usize;
+    while i < 32_usize {
+        mask.*[i] = 0_u8;
+        i = i +% 1_usize;
+    }
+}
+
+/// Convert an X11 `KeySym` into a printable Unicode UTF-32 codepoint (`0` if non-printable / unmapped).
+/// Supports Latin-1 (`0x0020..0x007E`, `0x00A0..0x00FF`), direct X11 Unicode keysyms (`0x01000000..0x0110FFFF`),
+/// Euro sign (`0x20AC`), and full X11 Cyrillic (`0x06A1..0x06FF`: Russian, Ukrainian, Belarusian, Serbian, Macedonian).
+pub fn x11_keysym_to_utf32(sym: u32) -> u32 @noalloc {
+    if sym >= 0x0020_u32 && sym <= 0x007E_u32 {
+        return sym;
+    }
+    if sym >= 0x00A0_u32 && sym <= 0x00FF_u32 {
+        return sym;
+    }
+    if sym >= 0x01000000_u32 && sym <= 0x0110FFFF_u32 {
+        let cp = sym & 0x00FFFFFF_u32;
+        if cp >= 0x20_u32 && cp != 0x7F_u32 && (cp < 0xD800_u32 || cp > 0xDFFF_u32) {
+            return cp;
+        }
+        return 0_u32;
+    }
+    if sym == 0x20AC_u32 {
+        return 0x20AC_u32;
+    }
+    if sym < 0x06A1_u32 || sym > 0x06FF_u32 {
+        return 0_u32;
+    }
+    match sym {
+        0x06A1_u32 => { return 0x0452_u32; }
+        0x06A2_u32 => { return 0x0453_u32; }
+        0x06A3_u32 => { return 0x0451_u32; }
+        0x06A4_u32 => { return 0x0454_u32; }
+        0x06A5_u32 => { return 0x0455_u32; }
+        0x06A6_u32 => { return 0x0456_u32; }
+        0x06A7_u32 => { return 0x0457_u32; }
+        0x06A8_u32 => { return 0x0458_u32; }
+        0x06A9_u32 => { return 0x0459_u32; }
+        0x06AA_u32 => { return 0x045A_u32; }
+        0x06AB_u32 => { return 0x045B_u32; }
+        0x06AC_u32 => { return 0x045C_u32; }
+        0x06AD_u32 => { return 0x0491_u32; }
+        0x06AE_u32 => { return 0x045E_u32; }
+        0x06AF_u32 => { return 0x045F_u32; }
+        0x06B0_u32 => { return 0x2116_u32; }
+        0x06B1_u32 => { return 0x0402_u32; }
+        0x06B2_u32 => { return 0x0403_u32; }
+        0x06B3_u32 => { return 0x0401_u32; }
+        0x06B4_u32 => { return 0x0404_u32; }
+        0x06B5_u32 => { return 0x0405_u32; }
+        0x06B6_u32 => { return 0x0406_u32; }
+        0x06B7_u32 => { return 0x0407_u32; }
+        0x06B8_u32 => { return 0x0408_u32; }
+        0x06B9_u32 => { return 0x0409_u32; }
+        0x06BA_u32 => { return 0x040A_u32; }
+        0x06BB_u32 => { return 0x040B_u32; }
+        0x06BC_u32 => { return 0x040C_u32; }
+        0x06BD_u32 => { return 0x0490_u32; }
+        0x06BE_u32 => { return 0x040E_u32; }
+        0x06BF_u32 => { return 0x040F_u32; }
+        0x06C0_u32 => { return 0x044E_u32; }
+        0x06C1_u32 => { return 0x0430_u32; }
+        0x06C2_u32 => { return 0x0431_u32; }
+        0x06C3_u32 => { return 0x0446_u32; }
+        0x06C4_u32 => { return 0x0434_u32; }
+        0x06C5_u32 => { return 0x0435_u32; }
+        0x06C6_u32 => { return 0x0444_u32; }
+        0x06C7_u32 => { return 0x0433_u32; }
+        0x06C8_u32 => { return 0x0445_u32; }
+        0x06C9_u32 => { return 0x0438_u32; }
+        0x06CA_u32 => { return 0x0439_u32; }
+        0x06CB_u32 => { return 0x043A_u32; }
+        0x06CC_u32 => { return 0x043B_u32; }
+        0x06CD_u32 => { return 0x043C_u32; }
+        0x06CE_u32 => { return 0x043D_u32; }
+        0x06CF_u32 => { return 0x043E_u32; }
+        0x06D0_u32 => { return 0x043F_u32; }
+        0x06D1_u32 => { return 0x044F_u32; }
+        0x06D2_u32 => { return 0x0440_u32; }
+        0x06D3_u32 => { return 0x0441_u32; }
+        0x06D4_u32 => { return 0x0442_u32; }
+        0x06D5_u32 => { return 0x0443_u32; }
+        0x06D6_u32 => { return 0x0436_u32; }
+        0x06D7_u32 => { return 0x0432_u32; }
+        0x06D8_u32 => { return 0x044C_u32; }
+        0x06D9_u32 => { return 0x044B_u32; }
+        0x06DA_u32 => { return 0x0437_u32; }
+        0x06DB_u32 => { return 0x0448_u32; }
+        0x06DC_u32 => { return 0x044D_u32; }
+        0x06DD_u32 => { return 0x0449_u32; }
+        0x06DE_u32 => { return 0x0447_u32; }
+        0x06DF_u32 => { return 0x044A_u32; }
+        0x06E0_u32 => { return 0x042E_u32; }
+        0x06E1_u32 => { return 0x0410_u32; }
+        0x06E2_u32 => { return 0x0411_u32; }
+        0x06E3_u32 => { return 0x0426_u32; }
+        0x06E4_u32 => { return 0x0414_u32; }
+        0x06E5_u32 => { return 0x0415_u32; }
+        0x06E6_u32 => { return 0x0424_u32; }
+        0x06E7_u32 => { return 0x0413_u32; }
+        0x06E8_u32 => { return 0x0425_u32; }
+        0x06E9_u32 => { return 0x0418_u32; }
+        0x06EA_u32 => { return 0x0419_u32; }
+        0x06EB_u32 => { return 0x041A_u32; }
+        0x06EC_u32 => { return 0x041B_u32; }
+        0x06ED_u32 => { return 0x041C_u32; }
+        0x06EE_u32 => { return 0x041D_u32; }
+        0x06EF_u32 => { return 0x041E_u32; }
+        0x06F0_u32 => { return 0x041F_u32; }
+        0x06F1_u32 => { return 0x042F_u32; }
+        0x06F2_u32 => { return 0x0420_u32; }
+        0x06F3_u32 => { return 0x0421_u32; }
+        0x06F4_u32 => { return 0x0422_u32; }
+        0x06F5_u32 => { return 0x0423_u32; }
+        0x06F6_u32 => { return 0x0416_u32; }
+        0x06F7_u32 => { return 0x0412_u32; }
+        0x06F8_u32 => { return 0x042C_u32; }
+        0x06F9_u32 => { return 0x042B_u32; }
+        0x06FA_u32 => { return 0x0417_u32; }
+        0x06FB_u32 => { return 0x0428_u32; }
+        0x06FC_u32 => { return 0x042D_u32; }
+        0x06FD_u32 => { return 0x0429_u32; }
+        0x06FE_u32 => { return 0x0427_u32; }
+        0x06FF_u32 => { return 0x042A_u32; }
+        _ => { return 0_u32; }
     }
 }
 

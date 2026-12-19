@@ -49,10 +49,10 @@ const MAX_ACTIVE_PIPES: usize = 8_usize;
 const MAX_DATA_OFFERS: usize = 8_usize;
 const MAX_PRIMARY_OFFERS: usize = 4_usize;
 pub const MAX_CLIPBOARD_BYTES: usize = 33554432_usize; // 32 MiB hard cap
-const PIPE_CHUNK_BYTES: usize = 65536_usize;           // 64 KiB per epoll wakeup
+const PIPE_CHUNK_BYTES: usize = 65536_usize; // 64 KiB per epoll wakeup
 const CLIPBOARD_READ_TIMEOUT_NS: u64 = 3000000000_u64; // 3,000 ms
-const DND_READ_TIMEOUT_NS: u64 = 5000000000_u64;       // 5,000 ms
-const WRITE_PIPE_TIMEOUT_NS: u64 = 3000000000_u64;     // 3,000 ms
+const DND_READ_TIMEOUT_NS: u64 = 5000000000_u64; // 5,000 ms
+const WRITE_PIPE_TIMEOUT_NS: u64 = 3000000000_u64; // 3,000 ms
 const MAX_BLUR_RECTS: usize = 16_usize;
 pub const MAX_POPUPS: usize = 4_usize;
 const MAX_WL_OUTPUTS: usize = 8_usize;
@@ -698,6 +698,9 @@ pub fn copy_cstr_to_128(ptr: u64, dst: *mut [128]u8) -> u16 {
 
 /// Page-backed dynamically growable byte buffer (`mmap`/`munmap` on Linux, up to 32 MiB).
 /// Non-linear so `PlatformWindow` stays 100% backwards-compatible; always freed in `close()`.
+extern "C" fn VirtualAlloc(addr: u64, size: usize, alloc_type: u32, protect: u32) -> u64;
+extern "C" fn VirtualFree(addr: u64, size: usize, free_type: u32) -> i32;
+
 pub struct OwnedByteBuf {
     pub ptr: u64;
     pub len: usize;
@@ -715,6 +718,10 @@ impl OwnedByteBuf {
             if self.ptr != 0_u64 && self.cap > 0_usize {
                 _ = sys2(sys_nr_munmap(), self.ptr, self.cap.widen.[u64]());
             }
+        } else comptime if @target_os() == .Windows {
+            if self.ptr != 0_u64 && self.cap > 0_usize {
+                raw { _ = VirtualFree(self.ptr, 0_usize, 0x00008000_u32); }
+            }
         }
         self.ptr = 0_u64;
         self.len = 0_usize;
@@ -730,7 +737,7 @@ impl OwnedByteBuf {
     }
 
     pub fn reserve(self: *mut Self, need: usize, max_bytes: usize) -> bool {
-        comptime if @target_os() == .Linux {
+        comptime if @target_os() == .Linux || @target_os() == .Windows {
             if need > max_bytes { return false; }
             if need == 0_usize || need <= self.cap { return true; }
             let max_aligned = (max_bytes +% 4095_usize) & (~4095_usize);
@@ -749,18 +756,28 @@ impl OwnedByteBuf {
             }
             new_cap = (new_cap +% 4095_usize) & (~4095_usize);
             if new_cap == 0_usize || new_cap > max_aligned { new_cap = max_aligned; }
-            let rc = sys6(
-                sys_nr_mmap(),
-                0_u64,
-                new_cap.widen.[u64](),
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE_ANON,
-                0xFFFFFFFFFFFFFFFF_u64,
-                0_u64,
-            );
-            let addr = rc.bitcast.[u64]();
-            if addr == 0_u64 || addr >= 0xFFFFFFFFFFFFF000_u64 {
-                return false;
+            var addr: u64 = 0_u64;
+            comptime if @target_os() == .Linux {
+                let rc = sys6(
+                    sys_nr_mmap(),
+                    0_u64,
+                    new_cap.widen.[u64](),
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE_ANON,
+                    0xFFFFFFFFFFFFFFFF_u64,
+                    0_u64,
+                );
+                addr = rc.bitcast.[u64]();
+                if addr == 0_u64 || addr >= 0xFFFFFFFFFFFFF000_u64 {
+                    return false;
+                }
+            } else {
+                raw {
+                    addr = VirtualAlloc(0_u64, new_cap, 0x00003000_u32, 0x04_u32);
+                }
+                if addr == 0_u64 {
+                    return false;
+                }
             }
             if self.ptr != 0_u64 && self.len > 0_usize {
                 var i: usize = 0_usize;
@@ -780,7 +797,11 @@ impl OwnedByteBuf {
                 }
             }
             if self.ptr != 0_u64 && self.cap > 0_usize {
-                _ = sys2(sys_nr_munmap(), self.ptr, self.cap.widen.[u64]());
+                comptime if @target_os() == .Linux {
+                    _ = sys2(sys_nr_munmap(), self.ptr, self.cap.widen.[u64]());
+                } else {
+                    raw { _ = VirtualFree(self.ptr, 0_usize, 0x00008000_u32); }
+                }
             }
             self.ptr = addr;
             self.cap = new_cap;
@@ -797,7 +818,7 @@ impl OwnedByteBuf {
             self.free();
             return true;
         }
-        comptime if @target_os() == .Linux {
+        comptime if @target_os() == .Linux || @target_os() == .Windows {
             if !self.reserve(src.len, max_bytes) { return false; }
             let src_addr = slice_ptr(src);
             var i: usize = 0_usize;
@@ -828,7 +849,7 @@ impl OwnedByteBuf {
     pub fn append_bytes(self: *mut Self, src: *[u8], max_bytes: usize) -> bool {
         if src.len == 0_usize { return true; }
         if self.len > max_bytes || src.len > max_bytes - self.len { return false; }
-        comptime if @target_os() == .Linux {
+        comptime if @target_os() == .Linux || @target_os() == .Windows {
             let need = self.len +% src.len;
             if !self.reserve(need, max_bytes) { return false; }
             let dst_base = self.ptr +% self.len.widen.[u64]();
@@ -859,7 +880,7 @@ impl OwnedByteBuf {
     }
 
     pub view fn as_slice(self: *Self) -> *[u8] {
-        comptime if @target_os() == .Linux {
+        comptime if @target_os() == .Linux || @target_os() == .Windows {
             if self.ptr == 0_u64 || self.len == 0_usize {
                 return self.anchor[0_usize..0_usize];
             }
@@ -1114,6 +1135,13 @@ pub struct WaylandState {
     pub caps_lock: bool;
     pub repeat_rate_hz: i32;
     pub repeat_delay_ms: i32;
+    pub repeat_active: bool;
+    pub repeat_sc: u32;
+    pub repeat_key: events.Key;
+    pub repeat_phys: events.Key;
+    pub repeat_ch: u32;
+    pub repeat_serial: u32;
+    pub repeat_next_ns: u64;
 
     // Function pointers resolved from libwayland-client.so.0
     pub fn_disconnect: u64;
@@ -1425,6 +1453,89 @@ pub struct WaylandState {
     pub last_click_x: f32;
     pub last_click_y: f32;
     pub queue_ptr: u64;
+}
+
+@inline
+fn is_modifier_key(k: events.Key) -> bool @noalloc {
+    return k == .Shift || k == .Control || k == .Alt || k == .Meta;
+}
+
+pub fn clear_key_repeat(st: *mut WaylandState) @noalloc {
+    st.repeat_active = false;
+    st.repeat_sc = 0_u32;
+    st.repeat_key = .Unknown;
+    st.repeat_phys = .Unknown;
+    st.repeat_ch = 0_u32;
+    st.repeat_serial = 0_u32;
+    st.repeat_next_ns = 0_u64;
+}
+
+pub fn arm_key_repeat(
+    st: *mut WaylandState,
+    sc: u32,
+    key: events.Key,
+    eff_phys: events.Key,
+    ch: u32,
+    serial: u32,
+    now_ns: u64,
+) @noalloc {
+    clear_key_repeat(st);
+    if is_modifier_key(key) || is_modifier_key(eff_phys) || st.repeat_rate_hz <= 0_i32 {
+        return;
+    }
+    let rate_u = st.repeat_rate_hz.bitcast.[u32]().widen.[u64]();
+    let delay_ms: u64 = if st.repeat_delay_ms > 0_i32 {
+        st.repeat_delay_ms.bitcast.[u32]().widen.[u64]()
+    } else {
+        1000_u64 / rate_u
+    };
+    let delay_ns: u64 = if delay_ms > 0_u64 { delay_ms *% 1000000_u64 } else { 1000000_u64 };
+    st.repeat_active = true;
+    st.repeat_sc = sc;
+    st.repeat_key = key;
+    st.repeat_phys = eff_phys;
+    st.repeat_ch = ch;
+    st.repeat_serial = serial;
+    st.repeat_next_ns = now_ns +% delay_ns;
+}
+
+pub fn handle_wl_keyboard_leave(st: *mut WaylandState) @noalloc {
+    st.mods = 0_u8;
+    clear_key_repeat(st);
+    st.has_last_click = false;
+    st.click_streak = 0_u8;
+}
+
+pub fn pump_key_repeat_at(st: *mut WaylandState, q: *mut events.EventQueue, now_ns: u64) -> u32 @noalloc {
+    if !st.repeat_active || st.repeat_rate_hz <= 0_i32 {
+        return 0_u32;
+    }
+    let rate_u = st.repeat_rate_hz.bitcast.[u32]().widen.[u64]();
+    let interval_ns: u64 = 1000000000_u64 / rate_u;
+    let step_ns: u64 = if interval_ns > 0_u64 { interval_ns } else { 1000000_u64 };
+    let mods = events.Modifiers.from_bits(st.mods);
+    let allow_text = (st.mods & (events.MOD_CTRL | events.MOD_ALT)) == 0_u8;
+    var emitted: u32 = 0_u32;
+    while emitted < 8_u32 && now_ns >= st.repeat_next_ns {
+        q.push(.KeyDown(events.KeyEvent.make(
+            st.repeat_key,
+            st.repeat_phys,
+            st.repeat_sc,
+            true,
+            mods,
+            st.repeat_serial,
+            st.caps_lock,
+        )));
+        if st.repeat_ch >= 0x20_u32 && st.repeat_ch != 0x7F_u32 && allow_text {
+            q.push(.TextInput(st.repeat_ch));
+        }
+        st.repeat_next_ns = st.repeat_next_ns +% step_ns;
+        emitted = emitted +% 1_u32;
+    }
+    if now_ns >= st.repeat_next_ns {
+        st.repeat_next_ns = now_ns +% step_ns;
+    }
+    return emitted;
 }
 
 pub fn recompute_refresh_rate_mhz(st: *mut WaylandState) {
@@ -2281,10 +2392,16 @@ pub fn eon_wl_dispatch(user_data: u64, target: u64, opcode: u32, _msg: u64, args
                         let arr_size = rawptr.[u64].from_usize(arr_ptr.trunc.[usize]()).*;
                         let arr_data = rawptr.[u64].from_usize((arr_ptr +% 16_u64).trunc.[usize]()).*;
                         if arr_data != 0_u64 {
-                            if arr_size == 8_u64 {
-                                st.*.drm_device_id = rawptr.[u64].from_usize(arr_data.trunc.[usize]()).*;
-                            } else if arr_size == 4_u64 {
-                                st.*.drm_device_id = rawptr.[u32].from_usize(arr_data.trunc.[usize]()).*.widen.[u64]();
+                            if arr_size == 8_u64 || arr_size == 4_u64 {
+                                var dev_id: u64 = 0_u64;
+                                var bi: u64 = 0_u64;
+                                while bi < arr_size {
+                                    let b = rawptr.[u8].from_usize((arr_data +% bi).trunc.[usize]()).*.widen.[u64]();
+                                    let shift = (bi *% 8_u64) & 63_u64;
+                                    dev_id = dev_id | (b << shift);
+                                    bi = bi +% 1_u64;
+                                }
+                                st.*.drm_device_id = dev_id;
                             }
                         }
                     }
@@ -2360,7 +2477,7 @@ pub fn eon_wl_dispatch(user_data: u64, target: u64, opcode: u32, _msg: u64, args
                             while si < n_states {
                                 let sv = rawptr.[u32].from_usize((arr_data +% (si *% 4_u64)).trunc.[usize]()).*;
                                 if sv == 1_u32 { is_max = true; } // XDG_TOPLEVEL_STATE_MAXIMIZED
-                                if sv == 2_u32 { is_fs = true; }  // XDG_TOPLEVEL_STATE_FULLSCREEN
+                                if sv == 2_u32 { is_fs = true; } // XDG_TOPLEVEL_STATE_FULLSCREEN
                                 si = si +% 1_u64;
                             }
                         }
@@ -2587,8 +2704,7 @@ pub fn eon_wl_dispatch(user_data: u64, target: u64, opcode: u32, _msg: u64, args
                 } else if opcode == 1_u32 {
                     push_ev(st.*.queue_ptr, .FocusChanged(true));
                 } else if opcode == 2_u32 {
-                    st.*.has_last_click = false;
-                    st.*.click_streak = 0_u8;
+                    handle_wl_keyboard_leave(&mut st.*);
                     push_ev(st.*.queue_ptr, .FocusChanged(false));
                 } else if opcode == 3_u32 {
                     let key_serial = wl_arg_u32(args, 0_usize);
@@ -2631,7 +2747,11 @@ pub fn eon_wl_dispatch(user_data: u64, target: u64, opcode: u32, _msg: u64, args
                         if ch >= 0x20_u32 && ch != 0x7F_u32 && !mods.has_ctrl() && !mods.has_alt() {
                             push_ev(st.*.queue_ptr, .TextInput(ch));
                         }
+                        arm_key_repeat(&mut st.*, sc, key, eff_phys, ch, key_serial, monotonic_now_ns());
                     } else {
+                        if st.*.repeat_active && st.*.repeat_sc == sc {
+                            clear_key_repeat(&mut st.*);
+                        }
                         push_ev(st.*.queue_ptr, .KeyUp(events.KeyEvent.make(key, eff_phys, sc, false, mods, key_serial, st.*.caps_lock)));
                     }
                 } else if opcode == 4_u32 {
@@ -2654,6 +2774,9 @@ pub fn eon_wl_dispatch(user_data: u64, target: u64, opcode: u32, _msg: u64, args
                     let delay = wl_arg_i32(args, 1_usize);
                     st.*.repeat_rate_hz = if rate >= 0_i32 { rate } else { 0_i32 };
                     st.*.repeat_delay_ms = if delay >= 0_i32 { delay } else { 0_i32 };
+                    if st.*.repeat_rate_hz <= 0_i32 {
+                        clear_key_repeat(&mut st.*);
+                    }
                 }
                 return 0_i32;
             }
@@ -3455,6 +3578,13 @@ impl WaylandWindow {
                 caps_lock: false,
                 repeat_rate_hz: 25_i32,
                 repeat_delay_ms: 400_i32,
+                repeat_active: false,
+                repeat_sc: 0_u32,
+                repeat_key: .Unknown,
+                repeat_phys: .Unknown,
+                repeat_ch: 0_u32,
+                repeat_serial: 0_u32,
+                repeat_next_ns: 0_u64,
                 fn_disconnect: 0_u64,
                 fn_roundtrip: 0_u64,
                 fn_dispatch_pending: 0_u64,
@@ -3745,6 +3875,7 @@ impl WaylandWindow {
         self.st.caps_lock = false;
         self.st.repeat_rate_hz = 25_i32;
         self.st.repeat_delay_ms = 400_i32;
+        clear_key_repeat(&mut self.st);
         self.st.next_popup_id = 1_u32;
         var pi: usize = 0_usize;
         while pi < MAX_POPUPS {
@@ -4298,6 +4429,23 @@ impl WaylandWindow {
         }
     }
 
+    fn earliest_repeat_timeout_ms(self: *Self) -> i32 {
+        comptime if @target_os() == .Linux {
+            if !self.st.repeat_active || self.st.repeat_rate_hz <= 0_i32 { return -1_i32; }
+            let target = self.st.repeat_next_ns;
+            let now = monotonic_now_ns();
+            if now >= target { return 0_i32; }
+            let rem_ns = target - now;
+            let rem_ms = (rem_ns +% 999999_u64) / 1000000_u64;
+            if rem_ms == 0_u64 { return 1_i32; }
+            if rem_ms > 0x7FFFFFFF_u64 { return 0x7FFFFFFF_i32; }
+            return rem_ms.trunc.[i32]();
+        } else {
+            _ = self;
+            return -1_i32;
+        }
+    }
+
     fn step_pipe(self: *mut Self, slot: usize, ev_m: u32) {
         comptime if @target_os() == .Linux {
             if slot >= MAX_ACTIVE_PIPES || !self.st.pipes[slot].active { return; }
@@ -4541,6 +4689,7 @@ impl WaylandWindow {
                 return;
             }
             if timeout_ms != 0_i32 && n_disp0 > 0_i32 {
+                _ = pump_key_repeat_at(&mut self.st, out_q, monotonic_now_ns());
                 self.sweep_dismissed_popups();
                 self.sweep_completed_proxies();
                 self.sweep_expired_pipes();
@@ -4552,6 +4701,7 @@ impl WaylandWindow {
             if self.st.fn_prepare_read == 0_u64 || self.st.fn_get_fd == 0_u64
                 || self.st.fn_read_events == 0_u64 || self.st.fn_cancel_read == 0_u64
             {
+                _ = pump_key_repeat_at(&mut self.st, out_q, monotonic_now_ns());
                 self.sweep_dismissed_popups();
                 self.sweep_completed_proxies();
                 self.sweep_expired_pipes();
@@ -4587,6 +4737,7 @@ impl WaylandWindow {
                     self.st.should_close = true;
                     push_ev(self.st.queue_ptr, .CloseRequested);
                 }
+                _ = pump_key_repeat_at(&mut self.st, out_q, monotonic_now_ns());
                 self.sweep_dismissed_popups();
                 self.sweep_completed_proxies();
                 self.sweep_expired_pipes();
@@ -4597,6 +4748,7 @@ impl WaylandWindow {
 
             if timeout_ms != 0_i32 && disp_prep > 0_i32 {
                 _ = call1(self.st.fn_cancel_read, dpy);
+                _ = pump_key_repeat_at(&mut self.st, out_q, monotonic_now_ns());
                 self.sweep_dismissed_popups();
                 self.sweep_completed_proxies();
                 self.sweep_expired_pipes();
@@ -4634,10 +4786,16 @@ impl WaylandWindow {
 
             if self.st.epoll_fd >= 0_i32 {
                 let pipe_wait_ms = self.earliest_pipe_timeout_ms();
+                let rep_wait_ms = self.earliest_repeat_timeout_ms();
                 var eff_timeout: i32 = if timeout_ms < -1_i32 { -1_i32 } else { timeout_ms };
                 if pipe_wait_ms >= 0_i32 {
                     if eff_timeout < 0_i32 || pipe_wait_ms < eff_timeout {
                         eff_timeout = pipe_wait_ms;
+                    }
+                }
+                if rep_wait_ms >= 0_i32 {
+                    if eff_timeout < 0_i32 || rep_wait_ms < eff_timeout {
+                        eff_timeout = rep_wait_ms;
                     }
                 }
                 var raw_evs: [512]u8 = [0_u8; 512];
@@ -4737,11 +4895,18 @@ impl WaylandWindow {
                 self.sweep_expired_pipes();
             } else {
                 // Fallback ppoll path when epoll_create1 is unavailable.
+                let rep_wait_ms = self.earliest_repeat_timeout_ms();
+                var eff_timeout: i32 = if timeout_ms < -1_i32 { -1_i32 } else { timeout_ms };
+                if rep_wait_ms >= 0_i32 {
+                    if eff_timeout < 0_i32 || rep_wait_ms < eff_timeout {
+                        eff_timeout = rep_wait_ms;
+                    }
+                }
                 var pfd = PollFd.{ fd: wl_fd, events: POLLIN, revents: 0_i16 };
                 var ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 0_i64 };
                 var ts_ptr: u64 = 0_u64;
-                if timeout_ms >= 0_i32 {
-                    let ms64 = timeout_ms.widen.[i64]();
+                if eff_timeout >= 0_i32 {
+                    let ms64 = eff_timeout.widen.[i64]();
                     ts.tv_sec = ms64 / 1000_i64;
                     ts.tv_nsec = (ms64 % 1000_i64) *% 1000000_i64;
                     ts_ptr = timespec_ptr(&ts);
@@ -4772,6 +4937,7 @@ impl WaylandWindow {
                     }
                 }
             }
+            _ = pump_key_repeat_at(&mut self.st, out_q, monotonic_now_ns());
             self.sweep_dismissed_popups();
             self.sweep_completed_proxies();
             self.st.queue_ptr = 0_u64;
@@ -5579,6 +5745,107 @@ impl WaylandWindow {
 
     pub view fn received_bytes(self: *Self) -> *[u8] {
         return self.st.last_read_buf.as_slice();
+    }
+
+    pub fn clipboard_get_into(self: *mut Self, out: *mut [u8]) -> usize {
+        if out.len == 0_usize { return 0_usize; }
+        let cap: usize = if out.len <= events.CLIPBOARD_TEXT_MAX { out.len } else { events.CLIPBOARD_TEXT_MAX };
+        comptime if @target_os() == .Linux {
+            if self.st.clip_source != 0_u64 && self.st.clip_payloads[3_usize].len > 0_usize {
+                let src = self.st.clip_payloads[3_usize].as_slice();
+                let n: usize = if src.len <= cap { src.len } else { cap };
+                var i: usize = 0_usize;
+                while i < n {
+                    out[i] = src[i];
+                    i = i +% 1_usize;
+                }
+                return n;
+            }
+            if self.opened && (self.st.selection_offer_mime_mask & events.MIME_TEXT_PLAIN) != 0_u16 {
+                var offer_proxy: u64 = 0_u64;
+                var mptr: u64 = 0_u64;
+                var oi: usize = 0_usize;
+                while oi < MAX_DATA_OFFERS {
+                    if self.st.data_offers[oi].proxy != 0_u64
+                        && self.st.data_offers[oi].role == 1_u8
+                        && (self.st.data_offers[oi].mime_mask & events.MIME_TEXT_PLAIN) != 0_u16
+                    {
+                        offer_proxy = self.st.data_offers[oi].proxy;
+                        mptr = mime_bit_to_cstr_ptr(
+                            events.MIME_TEXT_PLAIN,
+                            self.st.data_offers[oi].has_utf8_plain,
+                            self.st.data_offers[oi].has_utf8_string,
+                            self.st.data_offers[oi].has_plain,
+                        );
+                        break;
+                    }
+                    oi = oi +% 1_usize;
+                }
+                if offer_proxy != 0_u64 && mptr != 0_u64 {
+                    var pipe_raw: [8]u8 = [0_u8; 8];
+                    if sys2(sys_nr_pipe2(), slice_mut_ptr(&mut pipe_raw), O_NONBLOCK | O_CLOEXEC) >= 0_i64 {
+                        let rd_fd = read_le_u32(&pipe_raw, 0_usize).bitcast.[i32]();
+                        let wr_fd = read_le_u32(&pipe_raw, 4_usize).bitcast.[i32]();
+                        if rd_fd >= 0_i32 && wr_fd >= 0_i32 {
+                            let r_args: [2]u64 = [mptr, wr_fd.bitcast.[u32]().widen.[u64]()];
+                            _ = wl_marshal(&self.st, offer_proxy, 1_u32, 0_u64, self.st.data_dev_mgr_ver, 0_u32, &r_args);
+                            _ = sys1(sys_nr_close(), wr_fd.bitcast.[u32]().widen.[u64]());
+                            if self.st.display != 0_u64 && self.st.fn_flush != 0_u64 {
+                                _ = call1(self.st.fn_flush, self.st.display);
+                            }
+                            let deadline = monotonic_now_ns() +% 120000000_u64;
+                            var got: usize = 0_usize;
+                            var iters: usize = 0_usize;
+                            while got < cap && iters < 64_usize && monotonic_now_ns() < deadline {
+                                iters = iters +% 1_usize;
+                                var pfd = PollFd.{ fd: rd_fd, events: POLLIN, revents: 0_i16 };
+                                let ts = Timespec.{ tv_sec: 0_i64, tv_nsec: 15000000_i64 };
+                                let prc = sys5(sys_nr_ppoll(), pollfd_ptr(&mut pfd), 1_u64, timespec_ptr(&ts), 0_u64, 0_u64);
+                                if prc < 0_i64 {
+                                    if prc == EINTR { continue; }
+                                    break;
+                                }
+                                if prc == 0_i64 { continue; }
+                                if (pfd.revents & POLLIN) != 0_i16 {
+                                    let rem = cap -% got;
+                                    let dst_ptr = slice_mut_ptr(out) +% got.widen.[u64]();
+                                    let n = sys3(sys_nr_read(), rd_fd.bitcast.[u32]().widen.[u64](), dst_ptr, rem.widen.[u64]());
+                                    if n > 0_i64 {
+                                        let nu = n.bitcast.[u64]().trunc.[usize]();
+                                        got = got +% (if nu <= rem { nu } else { rem });
+                                    } else if n == 0_i64 {
+                                        break;
+                                    } else if n != EINTR && n != EAGAIN {
+                                        break;
+                                    }
+                                } else if (pfd.revents & (POLLHUP | POLLERR)) != 0_i16 {
+                                    break;
+                                }
+                            }
+                            _ = sys1(sys_nr_close(), rd_fd.bitcast.[u32]().widen.[u64]());
+                            if got > 0_usize { return got; }
+                        } else {
+                            if rd_fd >= 0_i32 { _ = sys1(sys_nr_close(), rd_fd.bitcast.[u32]().widen.[u64]()); }
+                            if wr_fd >= 0_i32 { _ = sys1(sys_nr_close(), wr_fd.bitcast.[u32]().widen.[u64]()); }
+                        }
+                    }
+                }
+            }
+            if self.st.last_read_buf.len > 0_usize {
+                let src = self.st.last_read_buf.as_slice();
+                let n: usize = if src.len <= cap { src.len } else { cap };
+                var i: usize = 0_usize;
+                while i < n {
+                    out[i] = src[i];
+                    i = i +% 1_usize;
+                }
+                return n;
+            }
+            return 0_usize;
+        } else {
+            _ = self; _ = out; _ = cap;
+            return 0_usize;
+        }
     }
 
     pub fn clear_received_bytes(self: *mut Self) {
