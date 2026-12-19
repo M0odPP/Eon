@@ -333,11 +333,10 @@ fn slice_starts_with_range(buf: *[u8], start: usize, end: usize, prefix: *[u8]) 
 }
 
 fn should_preserve_pty_env_key(buf: *[u8], kstart: usize, kend: usize) -> bool @noalloc {
-    // Do not inherit `TERM`, `COLORTERM` and `RIX_FILES_PTY`, which `build_pty_env` sets itself, or
-    // `LD_PRELOAD` (for example one injected by a test sanitizer).
+    // Do not inherit `TERM` and `COLORTERM`, which `build_pty_env` sets itself, or `LD_PRELOAD` (for
+    // example one injected by a test sanitizer).
     if slice_eq_range(buf, kstart, kend, "TERM".as_bytes())
         || slice_eq_range(buf, kstart, kend, "COLORTERM".as_bytes())
-        || slice_eq_range(buf, kstart, kend, "RIX_FILES_PTY".as_bytes())
         || slice_eq_range(buf, kstart, kend, "LD_PRELOAD".as_bytes()) {
         return false;
     }
@@ -387,14 +386,56 @@ fn append_env_entry(
     dst_pos.* = nul_idx +% 1_usize;
 }
 
-/// Builds the child's environment from `/proc/self/environ` (at most 16383 bytes are read)
-/// without allocating, so it can run before `fork`. Only the variables accepted by
-/// `should_preserve_pty_env_key` are copied. A default `PATH` is added if there is none, and
-/// `TERM=xterm-256color`, `COLORTERM=truecolor` and `RIX_FILES_PTY=1` are always set. The
-/// entries are written to `env_buf` as NUL-terminated strings, and `env_ptrs` receives their
-/// addresses followed by a null entry. If `HOME` is set and fits, it is also copied into `home_c`
-/// (NUL-terminated) and `has_home` is set to `true`.
+/// Returns the end of the NUL-terminated string that starts at `start` in `list`.
+fn env_entry_end(list: *[u8], start: usize) -> usize @noalloc {
+    var end = start;
+    while end < list.len && list[end] != 0_u8 {
+        end = end +% 1_usize;
+    }
+    return end;
+}
+
+/// Tells whether every string in `env_nul_buf` has the form `NAME=value` with a name.
+fn env_entries_are_valid(env_nul_buf: *[u8]) -> bool @noalloc {
+    var pos: usize = 0_usize;
+    while pos < env_nul_buf.len {
+        let end = env_entry_end(env_nul_buf, pos);
+        var eq = pos;
+        while eq < end && eq < env_nul_buf.len && env_nul_buf[eq] != b'=' {
+            eq = eq +% 1_usize;
+        }
+        if eq == pos || eq >= end {
+            return false;
+        }
+        pos = end +% 1_usize;
+    }
+    return true;
+}
+
+/// Tells whether `env_nul_buf` sets the variable named `name`.
+fn env_entries_set(env_nul_buf: *[u8], name: *[u8]) -> bool @noalloc {
+    var pos: usize = 0_usize;
+    while pos < env_nul_buf.len {
+        let end = env_entry_end(env_nul_buf, pos);
+        let eq = pos +% name.len;
+        if slice_starts_with_range(env_nul_buf, pos, end, name)
+            && eq < end && eq < env_nul_buf.len && env_nul_buf[eq] == b'=' {
+            return true;
+        }
+        pos = end +% 1_usize;
+    }
+    return false;
+}
+
+/// Builds the child's environment without allocating, so it can run before `fork`. It consists of
+/// the entries of `env_nul_buf` and, where those do not set a variable of the same name, the
+/// variables of `/proc/self/environ` accepted by `should_preserve_pty_env_key` (at most 16383 bytes
+/// are read), a default `PATH` if there is none, `TERM=xterm-256color` and `COLORTERM=truecolor`.
+/// The entries are written to `env_buf` as NUL-terminated strings, and `env_ptrs` receives their
+/// addresses followed by a null entry. If `HOME` is inherited and fits, it is also copied into
+/// `home_c` (NUL-terminated) and `has_home` is set to `true`.
 fn build_pty_env(
+    env_nul_buf: *[u8],
     env_buf: *mut [u8],
     env_ptrs: *mut [u64],
     home_c: *mut [u8],
@@ -454,7 +495,15 @@ fn build_pty_env(
     let dst_base = slice_mut_ptr(env_buf);
     var dst_pos: usize = 0_usize;
     var ptr_cnt: usize = 0_usize;
-    var has_path = false;
+    var has_path = env_entries_set(env_nul_buf, "PATH".as_bytes());
+
+    var own: usize = 0_usize;
+    while own < env_nul_buf.len {
+        let end = env_entry_end(env_nul_buf, own);
+        let entry = env_nul_buf.sub(own, end) catch { break; };
+        append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, entry);
+        own = end +% 1_usize;
+    }
 
     var pos: usize = 0_usize;
     while pos < src_len {
@@ -485,7 +534,8 @@ fn build_pty_env(
                     }
                 }
             }
-            if should_preserve_pty_env_key(&src_env, pos, eq) {
+            let name = src_env.sub(pos, eq) catch { break; };
+            if !env_entries_set(env_nul_buf, name) && should_preserve_pty_env_key(&src_env, pos, eq) {
                 if slice_eq_range(&src_env, pos, eq, "PATH".as_bytes()) {
                     has_path = true;
                 }
@@ -519,9 +569,12 @@ fn build_pty_env(
     if !has_path {
         append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "PATH=/usr/local/bin:/usr/bin:/bin".as_bytes());
     }
-    append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "TERM=xterm-256color".as_bytes());
-    append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "COLORTERM=truecolor".as_bytes());
-    append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "RIX_FILES_PTY=1".as_bytes());
+    if !env_entries_set(env_nul_buf, "TERM".as_bytes()) {
+        append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "TERM=xterm-256color".as_bytes());
+    }
+    if !env_entries_set(env_nul_buf, "COLORTERM".as_bytes()) {
+        append_env_entry(env_buf, &mut dst_pos, env_ptrs, &mut ptr_cnt, dst_base, "COLORTERM=truecolor".as_bytes());
+    }
 
     if ptr_cnt < env_ptrs.len {
         env_ptrs[ptr_cnt] = 0_u64;
@@ -701,7 +754,23 @@ impl PtyMaster {
         width_px: u16,
         height_px: u16,
     ) -> PtyMaster ! IoError {
-        if shell_path.len == 0_usize || shell_path.len >= 4096_usize || cwd.len >= 4096_usize {
+        return PtyMaster.spawn_with_env(shell_path, cwd, rows, cols, width_px, height_px, "".as_bytes());
+    }
+
+    /// Like `spawn`, but also sets the variables in `env_nul_buf`, which packs `NAME=value` strings
+    /// separated by NUL bytes (e.g. `"TERM=linux\0LANG=C\0"`). They take precedence over inherited
+    /// variables. Fails with `.InvalidInput` if a string has no name or no `=`.
+    pub fn spawn_with_env(
+        shell_path: *[u8],
+        cwd: *[u8],
+        rows: u16,
+        cols: u16,
+        width_px: u16,
+        height_px: u16,
+        env_nul_buf: *[u8],
+    ) -> PtyMaster ! IoError {
+        if shell_path.len == 0_usize || shell_path.len >= 4096_usize || cwd.len >= 4096_usize
+            || !env_entries_are_valid(env_nul_buf) {
             return .InvalidInput;
         }
         var shell_c: [4096]u8 = [0_u8; 4096];
@@ -790,7 +859,7 @@ impl PtyMaster {
         var env_ptrs: [256]u64 = [0_u64; 256];
         var home_c: [4096]u8 = [0_u8; 4096];
         var has_home = false;
-        build_pty_env(&mut env_buf, &mut env_ptrs, &mut home_c, &mut has_home);
+        build_pty_env(env_nul_buf, &mut env_buf, &mut env_ptrs, &mut home_c, &mut has_home);
 
         // Error pipe. Both ends are close-on-exec, so a successful `execve` closes the write end
         // and the parent reads end-of-file. If the child fails earlier, it writes its errno as
