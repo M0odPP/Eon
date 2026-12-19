@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Selfhost compiler soundness regression suite (Section 4 guarantees):
-  1. Contract verification (where / ensures / loop invariants: Proven vs Disproven vs Unknown)
-  2. u128 upper-bound soundness (no i128::MAX clamping, match exhaustiveness, overflow)
-  3. .emi incremental cache invalidation (transitive stdlib/user body edit, corrupted cache, opts change)
-  4. Real native @stack(N) machine frame verification (tight budget + callee contribution + @interrupt)
-  5. Freestanding W^X ELF + EonOS QEMU boot check
+"""Regression tests of the self-hosted compiler.
+
+Each test writes small programs to a temporary directory, builds them with the given compiler, and
+checks the diagnostics, the output of the programs and the produced files.
 """
 import argparse
 import os
@@ -16,10 +14,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
+REQUIRED_TOOLS = ("nm", "objdump", "qemu-aarch64", "qemu-riscv64", "readelf", "spirv-val")
 # Checks that need one of these tools are skipped when it is missing.
 OPTIONAL_TOOLS = (
-    "cc", "gdb", "openssl", "qemu-aarch64", "qemu-riscv64", "qemu-x86_64",
-    "qemu-system-aarch64", "qemu-system-riscv64", "qemu-system-x86_64", "spirv-val", "wine",
+    "cc", "gdb", "openssl", "qemu-system-aarch64", "qemu-system-riscv64", "qemu-system-x86_64",
+    "qemu-x86_64", "wine",
 )
 
 
@@ -32,12 +31,11 @@ def test_ui_suites(eonc: str):
     assert r1.returncode == 0, f"tests/ui failed:\n{r1.stdout}\n{r1.stderr}"
     r2 = run_cmd([eonc, "test", "tests/selfhost"])
     assert r2.returncode == 0, f"tests/selfhost failed:\n{r2.stdout}\n{r2.stderr}"
-    print(f"[PASS] UI suites: {r1.stdout.strip()} | {r2.stdout.strip()}")
+    print(f"[PASS] Diagnostics: {r1.stdout.strip()} | {r2.stdout.strip()}")
 
 
 def test_emi_invalidation(eonc: str):
-    """Verify .emi cache invalidates on transitive dependency body edit (including core/std),
-    corrupted cache file, deleted file, and compile option change."""
+    """Changed sources, damaged or missing cache files and changed options must cause a rebuild."""
     with tempfile.TemporaryDirectory(prefix="eon_emi_reg_") as td:
         td_p = Path(td)
         # Create isolated project with local core/ + std/ copy so we can mutate a transitive core module!
@@ -186,12 +184,11 @@ def test_emi_invalidation(eonc: str):
         assert r.returncode == 0, f"dev rebuild with shared .emi cache failed:\n{r.stderr}"
         assert subprocess.run([str(out_bin)]).returncode == 33
 
-    print("[PASS] .emi invalidation (cold, unchanged, transitive core/ body edit, user dep edit, truncated/bit-flipped cache, flag change)")
+    print("[PASS] Rebuilds after changed sources, damaged cache files and changed options")
 
 
 def test_emi_user_error_tags_stable(eonc: str):
-    """Verify that tags of user error variants stay the same across incremental .emi rebuilds,
-    even when new definitions or files earlier in the compilation shift the definition ids."""
+    """Error tags must not change when new definitions or files shift the definition ids."""
     with tempfile.TemporaryDirectory(prefix="eon_emi_errtag_") as td:
         td_p = Path(td)
         a_pad = td_p / "a_pad.eon"
@@ -313,11 +310,11 @@ def test_emi_user_error_tags_stable(eonc: str):
             rc3 = subprocess.run([str(out_bin)]).returncode
             assert rc3 == 63, f"extra-file {mode_name}: expected rc=63, got {rc3}"
 
-    print("[PASS] Error variant tags stay the same across incremental .emi rebuilds (release + dev)")
+    print("[PASS] Error tags stay the same across incremental builds")
 
 
 def test_real_native_stack_budget(eonc: str):
-    """Verify post-codegen native @stack(N) catches real machine frame + callee chain + @interrupt saves."""
+    """@stack(N) must count the machine frame, the callees and the registers saved by @interrupt."""
     with tempfile.TemporaryDirectory(prefix="eon_stk_reg_") as td:
         td_p = Path(td)
         # Case A: @interrupt with @stack(128) — frontend saw ~16 B own frame,
@@ -387,7 +384,7 @@ def test_real_native_stack_budget(eonc: str):
         assert r_ok.returncode == 0, f"Expected ok_callee_stack to build:\n{r_ok.stdout}\n{r_ok.stderr}"
         assert subprocess.run([str(td_p / "ok_callee")]).returncode == 0
 
-    print("[PASS] Real native @stack(N) machine frame verification (@interrupt, callee chain, valid budget)")
+    print("[PASS] @stack(N) counts the real machine frames")
 
 
 def test_inline_stack_limit(eonc: str):
@@ -430,8 +427,8 @@ def test_inline_stack_limit(eonc: str):
     print("[PASS] Functions with large stack frames are not inlined into recursive callers")
 
 
-def test_dwarf5_debug_info(eonc: str):
-    """Verify DWARF5 .debug_info emits DW_TAG_subprogram, DW_TAG_base_type, formal params & locals for gdb."""
+def test_debug_info(eonc: str):
+    """The debug information must describe functions, types, parameters and local variables."""
     with tempfile.TemporaryDirectory(prefix="eon_dwarf_reg_") as td:
         td_p = Path(td)
         src = td_p / "dbg_app.eon"
@@ -477,18 +474,19 @@ def test_dwarf5_debug_info(eonc: str):
             assert "compute (a=7, b=35)" in g.stdout, f"gdb missed compute args:\n{g.stdout}"
             assert "$1 = 7" in g.stdout, f"gdb missed local base=7:\n{g.stdout}"
 
-    print("[PASS] DWARF5 .debug_info (DW_TAG_subprogram, params, locals, gdb breakpoint + backtrace)")
+    print("[PASS] Debug information for functions, parameters and local variables")
 
 
-def test_m11_opt_and_dbm(eonc: str):
-    """Verify M1.1: auto-vectorization (loop + FMA + 4-lane SLP), SCEV-lite, -Oz, GC+ICF, and DBM ergonomics."""
-    with tempfile.TemporaryDirectory(prefix="eon_m11_reg_") as td:
+def test_optimizer_and_bounds(eonc: str):
+    """Optimized programs must keep their results, -Oz must fold duplicate functions, and the bounds
+    prover must accept the usual loop forms."""
+    with tempfile.TemporaryDirectory(prefix="eon_opt_") as td:
         td_p = Path(td)
 
         # 1. Auto-vec (scalar slice loop + @fma + 4-lane SLP) + SCEV-lite + GC + Safe ICF parity vs --interp
-        src_opt = td_p / "m11_opt.eon"
+        src_opt = td_p / "optimizer.eon"
         src_opt.write_text(
-            "module test.m11_opt;\n"
+            "module test.optimizer;\n"
             "pub fn dead_giant_fn(x: u64) -> u64 {\n"
             "    return (x *% 17_u64) ^ (x >> 3_u64) ^ 0x123456789ABCDEF_u64;\n"
             "}\n"
@@ -561,15 +559,15 @@ def test_m11_opt_and_dbm(eonc: str):
             "    return 1_i32;\n"
             "}\n"
         )
-        b_rel = td_p / "m11_rel"
-        b_oz = td_p / "m11_oz"
+        b_rel = td_p / "optimizer_rel"
+        b_oz = td_p / "optimizer_oz"
         r_int = run_cmd([eonc, "run", "--interp", str(src_opt)])
-        assert r_int.returncode == 0, f"m11_opt interp failed:\n{r_int.stderr}"
+        assert r_int.returncode == 0, f"optimizer interp failed:\n{r_int.stderr}"
         r_rel = run_cmd([eonc, "build", "--release", "--verify-opt", str(src_opt), "-o", str(b_rel)])
-        assert r_rel.returncode == 0, f"m11_opt --release failed:\n{r_rel.stderr}"
+        assert r_rel.returncode == 0, f"optimizer --release failed:\n{r_rel.stderr}"
         assert subprocess.run([str(b_rel)]).returncode == 0
         r_oz = run_cmd([eonc, "build", "-Oz", "--verify-opt", str(src_opt), "-o", str(b_oz)])
-        assert r_oz.returncode == 0, f"m11_opt -Oz failed:\n{r_oz.stderr}"
+        assert r_oz.returncode == 0, f"optimizer -Oz failed:\n{r_oz.stderr}"
         assert subprocess.run([str(b_oz)]).returncode == 0
         # Dead-strip check: `dead_giant_fn` must be absent from symbol table
         rd_sym = run_cmd(["objdump", "-t", str(b_rel)])
@@ -597,9 +595,9 @@ def test_m11_opt_and_dbm(eonc: str):
         )
 
         # 2. DBM Ergonomics: min(a.len, b.len), min(a.len, 16), base+k<len, base+%k<len, SliceSub, StrAsBytes, UnwrapOptional
-        src_dbm = td_p / "m11_dbm.eon"
+        src_dbm = td_p / "bounds.eon"
         src_dbm.write_text(
-            "module test.m11_dbm;\n"
+            "module test.bounds;\n"
             "fn test_ergonomics(a: *[i32], b: *[i32], s: *str, base: usize, k: usize) -> i32 ! BoundsError {\n"
             "    var total: i32 = 0_i32;\n"
             "    let n = if a.len < b.len { a.len } else { b.len };\n"
@@ -641,15 +639,15 @@ def test_m11_opt_and_dbm(eonc: str):
             "    return if r == 213_i32 { 0_i32 } else { 1_i32 };\n"
             "}\n"
         )
-        b_dbm = td_p / "m11_dbm"
+        b_dbm = td_p / "bounds"
         r_dbm = run_cmd([eonc, "build", "--release", str(src_dbm), "-o", str(b_dbm)])
-        assert r_dbm.returncode == 0, f"m11_dbm ergonomics failed:\n{r_dbm.stderr}"
+        assert r_dbm.returncode == 0, f"bounds ergonomics failed:\n{r_dbm.stderr}"
         assert subprocess.run([str(b_dbm)]).returncode == 0
 
         # 3. Contextual ZM-07 off-by-one diagnostic check
-        src_obo = td_p / "m11_obo.eon"
+        src_obo = td_p / "off_by_one.eon"
         src_obo.write_text(
-            "module test.m11_obo;\n"
+            "module test.off_by_one;\n"
             "pub fn bad(a: *[i32], i: usize) -> i32 {\n"
             "    if i <= a.len {\n"
             "        return a[i];\n"
@@ -680,7 +678,7 @@ def test_m11_opt_and_dbm(eonc: str):
             else:
                 assert result.returncode != 0 and "E0107" in result.stderr, result
 
-    print("[PASS] M1.1 optimizer, -Oz, linker GC+ICF, and DBM ergonomics")
+    print("[PASS] Optimizer, -Oz, removal of unused and duplicate functions, bounds proofs")
 
 
 def test_cli_install(eonc: str):
@@ -701,7 +699,7 @@ def test_cli_install(eonc: str):
         launcher.unlink()
         launcher.symlink_to(folder / "missing")
         assert run_cmd(install).returncode != 0 and launcher.is_symlink()
-    print("[PASS] Local eon installation and command preservation")
+    print("[PASS] Installation of the eon command")
 
 
 def test_project_cli(eonc: str):
@@ -821,13 +819,12 @@ def test_project_cli(eonc: str):
         result = run_cmd([eonc, "run", "--bin=local"], cwd=root)
         assert result.returncode == 12, result
 
-    print("[PASS] Project discovery, --bin selection, native argv and exit status")
+    print("[PASS] Project discovery, --bin, program arguments and exit status")
 
 
-def test_m12_deps_lock_and_impl_cutoff(eonc: str):
-    """Verify M1.2: multi-package build.eon deps, deterministic eon.lock, .emi libs,
-    per-package allow_hal enforcement, cycle detection, and item-level impl method .emi diff."""
-    with tempfile.TemporaryDirectory(prefix="eon_m12_reg_") as td:
+def test_packages(eonc: str):
+    """Dependencies, eon.lock, library archives, allow_hal, cycles and changes of single methods."""
+    with tempfile.TemporaryDirectory(prefix="eon_packages_") as td:
         td_p = Path(td)
 
         # 1. Multi-package transitive graph: app -> mathlib -> coreutil + .emi library build
@@ -1026,19 +1023,18 @@ def test_m12_deps_lock_and_impl_cutoff(eonc: str):
         r_i3 = run_cmd([eonc, "build", "--release", "--emi-cache", str(cache_dir), str(ctr_path), str(main_path), "-o", str(out_bin)], cwd=impl_dir)
         assert r_i3.returncode != 0, "Expected breaking impl method signature edit to fail build!"
 
-    print("[PASS] M1.2 multi-package deps, eon.lock, .emi libs, allow_hal, cycle detection, and impl method diff")
+    print("[PASS] Packages: dependencies, eon.lock, library archives, allow_hal, cycles, changed methods")
 
 
-def test_m13_core_and_std(eonc: str):
-    """Verify M1.3: freestanding core/{math_vec,color,fmt} (0 HAL/raw) and OS std/{time,fs,sync,net,dl}
-    under both --release and --sanitize (zero leaks)."""
-    with tempfile.TemporaryDirectory(prefix="eon_m13_reg_") as td:
+def test_core_and_std(eonc: str):
+    """Parts of core and std, in release and sanitizer builds."""
+    with tempfile.TemporaryDirectory(prefix="eon_std_") as td:
         td_p = Path(td)
 
         # 1. Pure freestanding core/ test (0 @hal, 0 raw, 0 heap)
-        core_src = td_p / "m13_core.eon"
+        core_src = td_p / "core_test.eon"
         core_src.write_text(
-            "module test.m13_core;\n"
+            "module test.core_test;\n"
             "import core.math;\n"
             "import core.math_vec;\n"
             "import core.color;\n"
@@ -1099,19 +1095,19 @@ def test_m13_core_and_std(eonc: str):
             "    return 0_i32;\n"
             "}\n"
         )
-        core_bin = td_p / "m13_core"
+        core_bin = td_p / "core_test"
         r_c = run_cmd([eonc, "build", "--release", "--audit-tcb", str(core_src), "-o", str(core_bin)])
-        assert r_c.returncode == 0, f"m13_core build failed:\n{r_c.stdout}\n{r_c.stderr}"
+        assert r_c.returncode == 0, f"core_test build failed:\n{r_c.stdout}\n{r_c.stderr}"
         assert "files: 0" in r_c.stdout and "raw_lines: 0" in r_c.stdout, f"core/ leaked HAL/raw:\n{r_c.stdout}"
         rc_c = subprocess.run([str(core_bin)]).returncode
-        assert rc_c == 0, f"m13_core exited {rc_c}"
+        assert rc_c == 0, f"core_test exited {rc_c}"
 
         # 2. OS std/{time,fs,sync,net,dl} test under BOTH --release and --sanitize
-        std_src = td_p / "m13_std.eon"
+        std_src = td_p / "std_test.eon"
         tmp_f1 = str(td_p / "io_a.txt")
         tmp_f2 = str(td_p / "io_b.txt")
         std_src.write_text(
-            "module test.m13_std;\n"
+            "module test.std_test;\n"
             "import core.str;\n"
             "import std.time;\n"
             "import std.fs;\n"
@@ -1250,13 +1246,13 @@ def test_m13_core_and_std(eonc: str):
             "}\n"
         )
         for mode_flag, suffix in [("--release", "rel"), ("--sanitize", "san")]:
-            out_b = td_p / f"m13_std_{suffix}"
+            out_b = td_p / f"std_test_{suffix}"
             r_s = run_cmd([eonc, "build", mode_flag, "-l", "c", str(std_src), "-o", str(out_b)])
-            assert r_s.returncode == 0, f"m13_std {mode_flag} build failed:\n{r_s.stdout}\n{r_s.stderr}"
+            assert r_s.returncode == 0, f"std_test {mode_flag} build failed:\n{r_s.stdout}\n{r_s.stderr}"
             res_run = subprocess.run([str(out_b)], capture_output=True, text=True)
-            assert res_run.returncode == 0, f"m13_std {mode_flag} exited {res_run.returncode}:\n{res_run.stdout}\n{res_run.stderr}"
+            assert res_run.returncode == 0, f"std_test {mode_flag} exited {res_run.returncode}:\n{res_run.stdout}\n{res_run.stderr}"
 
-    print("[PASS] M1.3 freestanding core/{math_vec,color,fmt} and OS std/{time,fs,sync,net,dl} (--release + --sanitize)")
+    print("[PASS] core (math_vec, color, fmt) and std (time, fs, sync, net, dl)")
 
 
 def _lsp_send(proc: subprocess.Popen, obj: dict):
@@ -1285,10 +1281,9 @@ def _lsp_recv(proc: subprocess.Popen) -> dict:
     return json.loads(data.decode("utf-8"))
 
 
-def test_m14_fmt_and_lsp(eonc: str):
-    """Verify M1.4: canonical idempotent `eonc fmt [--check]` and full `eonc lsp` JSON-RPC lifecycle
-    (diagnostics, hover with DBM proven intervals & @stack(N), definition, completion, formatting, quick-fixes, 0 leaks)."""
-    with tempfile.TemporaryDirectory(prefix="eon_m14_reg_") as td:
+def test_fmt_and_lsp(eonc: str):
+    """`eon fmt` and a whole session with the language server."""
+    with tempfile.TemporaryDirectory(prefix="eon_fmt_") as td:
         td_p = Path(td)
 
         # 1. `eonc fmt` & `eonc fmt --check` idempotency + comment preservation + valid code
@@ -1610,12 +1605,11 @@ def test_m14_fmt_and_lsp(eonc: str):
             if proc.poll() is None:
                 proc.kill()
 
-    print("[PASS] M1.4 eonc fmt [--check] (idempotent, comment-safe) and eonc lsp (diagnostics, DBM+@stack hover, definition, completion, formatting, quick-fixes, 0 leaks)")
+    print("[PASS] eon fmt and eon lsp")
 
 
-def test_m21_target_spec_and_comptime(eonc: str) -> None:
-    print("[TEST] M2.1 TargetSpec (--target=<arch>-<os>), @target_arch/@target_os/@target_is_nostd, dead comptime branch pruning...")
-    with tempfile.TemporaryDirectory(prefix="eon_m21_") as td:
+def test_targets(eonc: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="eon_targets_") as td:
         p = Path(td)
         src = p / "target_matrix.eon"
         src.write_text(
@@ -1727,14 +1721,12 @@ def test_m21_target_spec_and_comptime(eonc: str) -> None:
             f"Expected clean unknown target triple error, got rc={cp_bad.returncode}:\n{cp_bad.stderr}"
         )
 
-    print("[PASS] M2.1 TargetSpec (--target=<arch>-<os> across all 10 triples, @target_arch/@target_os/@target_is_nostd, dead comptime pruning)")
+    print("[PASS] All 10 targets and the target functions of comptime")
 
 
-def test_m22_aarch64_backend(eonc: str) -> None:
-    print("[TEST] M2.2 Native AArch64 Backend (AAPCS64/NEON, ELF64 EM_AARCH64, std/core on qemu-aarch64, shared + nostd)...")
-    qemu = shutil.which("qemu-aarch64")
-    assert qemu is not None, "qemu-aarch64 not found in PATH"
-    with tempfile.TemporaryDirectory(prefix="eon_m22_") as td:
+def test_aarch64_backend(eonc: str) -> None:
+    qemu = "qemu-aarch64"
+    with tempfile.TemporaryDirectory(prefix="eon_a64_") as td:
         p = Path(td)
         f_tmp = str(p / "a64_io.txt")
         src = p / "a64_suite.eon"
@@ -1808,7 +1800,7 @@ def test_m22_aarch64_backend(eonc: str) -> None:
             "    cli.close();\n"
             "    srv.close();\n"
             "    if sent != 4_usize || rec.len != 4_usize || rbuf[0_usize] != b'p' { return 20_i32; }\n"
-            "    rt.print_str(\"M22_AARCH64_ALL_OK\\n\");\n"
+            "    rt.print_str(\"AARCH64_OK\\n\");\n"
             "    return 0_i32;\n"
             "}\n",
             encoding="utf-8",
@@ -1820,7 +1812,7 @@ def test_m22_aarch64_backend(eonc: str) -> None:
             cp_h = run_cmd(["readelf", "-h", str(out_bin)])
             assert "AArch64" in cp_h.stdout, f"Expected EM_AARCH64:\n{cp_h.stdout}"
             cp_r = run_cmd([qemu, str(out_bin)])
-            assert cp_r.returncode == 0 and "M22_AARCH64_ALL_OK" in cp_r.stdout, (
+            assert cp_r.returncode == 0 and "AARCH64_OK" in cp_r.stdout, (
                 f"qemu-aarch64 {mode} failed rc={cp_r.returncode} out={cp_r.stdout!r} err={cp_r.stderr!r}"
             )
 
@@ -1853,14 +1845,12 @@ def test_m22_aarch64_backend(eonc: str) -> None:
         cp_k_h = run_cmd(["readelf", "-h", str(kern_bin)])
         assert "AArch64" in cp_k_h.stdout and "EXEC" in cp_k_h.stdout, cp_k_h.stdout
 
-    print("[PASS] M2.2 Native AArch64 Backend (AAPCS64/NEON, ELF64 EM_AARCH64, std/core live on qemu-aarch64, --shared & nostd)")
+    print("[PASS] AArch64 back end")
 
 
-def test_m23_riscv64_backend(eonc: str) -> None:
-    print("[TEST] M2.3 Native RISC-V 64 Backend (RV64IMAFD/LP64D, ELF64 EM_RISCV, std/core on qemu-riscv64, shared + nostd)...")
-    qemu = shutil.which("qemu-riscv64")
-    assert qemu is not None, "qemu-riscv64 must be installed to verify M2.3"
-    with tempfile.TemporaryDirectory(prefix="eon_m23_") as td:
+def test_riscv64_backend(eonc: str) -> None:
+    qemu = "qemu-riscv64"
+    with tempfile.TemporaryDirectory(prefix="eon_rv64_") as td:
         p = Path(td)
         f_tmp = str(p / "rv_io.txt")
         src = p / "rv64_suite.eon"
@@ -1928,7 +1918,7 @@ def test_m23_riscv64_backend(eonc: str) -> None:
             "    cli.close();\n"
             "    srv.close();\n"
             "    if sent != 4_usize || rec.len != 4_usize || rbuf[0_usize] != b'p' { return 20_i32; }\n"
-            "    rt.print_str(\"M23_RISCV64_ALL_OK\\n\");\n"
+            "    rt.print_str(\"RISCV64_OK\\n\");\n"
             "    return 0_i32;\n"
             "}\n",
             encoding="utf-8",
@@ -1940,7 +1930,7 @@ def test_m23_riscv64_backend(eonc: str) -> None:
             cp_h = run_cmd(["readelf", "-h", str(out_bin)])
             assert "RISC-V" in cp_h.stdout, f"Expected EM_RISCV:\n{cp_h.stdout}"
             cp_r = run_cmd([qemu, str(out_bin)])
-            assert cp_r.returncode == 0 and "M23_RISCV64_ALL_OK" in cp_r.stdout, (
+            assert cp_r.returncode == 0 and "RISCV64_OK" in cp_r.stdout, (
                 f"qemu-riscv64 {mode} failed rc={cp_r.returncode} out={cp_r.stdout!r} err={cp_r.stderr!r}"
             )
 
@@ -1972,24 +1962,23 @@ def test_m23_riscv64_backend(eonc: str) -> None:
         cp_k_h = run_cmd(["readelf", "-h", str(kern_bin)])
         assert "RISC-V" in cp_k_h.stdout and "EXEC" in cp_k_h.stdout, cp_k_h.stdout
 
-    print("[PASS] M2.3 Native RISC-V 64 Backend (RV64IMAFD/LP64D, ELF64 EM_RISCV, std/core live on qemu-riscv64, --shared & nostd)")
+    print("[PASS] RISC-V 64 back end")
 
 
-def test_m24_linkers_and_nostd_fb(eonc: str):
-    """Verify M2.4: Zero-C PE32+ (.exe/--gui/.dll) live in Wine, Mach-O 64 + SHA-256 LC_CODE_SIGNATURE
-    + .app bundle, Android ET_DYN .so + zipalign + AXML + OpenSSL-verified ECDSA-P256 APK v2,
-    and all 3 bare-metal nostd framebuffers (x86_64, AArch64, RISC-V 64) live in QEMU."""
+def test_linkers_and_framebuffers(eonc: str):
+    """Windows, macOS and Android files and the three bare-metal framebuffers. Windows programs run
+    in Wine and the framebuffers in QEMU if these are installed."""
     import hashlib
     import struct
     import zipfile
 
-    with tempfile.TemporaryDirectory(prefix="eon_m24_reg_") as td:
+    with tempfile.TemporaryDirectory(prefix="eon_linkers_") as td:
         p = Path(td)
 
         # 1. Windows PE32+ (--dev + --release + --gui + --shared .dll) live under Wine
-        win_src = p / "win_m24.eon"
+        win_src = p / "windows_test.eon"
         win_src.write_text(
-            "module demo.win_m24;\n"
+            "module demo.windows_test;\n"
             "import core.col;\n"
             "import core.str;\n"
             "import std.rt;\n"
@@ -2011,7 +2000,7 @@ def test_m24_linkers_and_nostd_fb(eonc: str):
             "    return sum;\n"
             "}\n"
             "pub fn main(env: *mut Env) -> i32 ! OutOfMemory {\n"
-            "    rt.print_str(\"WIN_M24_OK\\n\");\n"
+            "    rt.print_str(\"WINDOWS_OK\\n\");\n"
             "    let sum = try sum_sq(&mut env.alloc);\n"
             "    let qpc_ok: u64 = if windows.qpc_freq() > 0_u64 && windows.qpc_now() > 0_u64 { 1_u64 } else { 0_u64 };\n"
             "    let cb = win_cb(1_i64, 2_i64, 3_i64, 4_i64, 5_i64);\n"
@@ -2041,7 +2030,7 @@ def test_m24_linkers_and_nostd_fb(eonc: str):
                 wenv = os.environ.copy()
                 wenv["WINEDEBUG"] = "-all"
                 w = subprocess.run([wine, str(exe)], env=wenv, capture_output=True, text=True, timeout=30)
-                assert w.returncode == 42 and "WIN_M24_OK" in w.stdout and "SUM=385 CB=12345 QPC=1" in w.stdout, (
+                assert w.returncode == 42 and "WINDOWS_OK" in w.stdout and "SUM=385 CB=12345 QPC=1" in w.stdout, (
                     f"Wine {mode} failed: rc={w.returncode} out={w.stdout!r} err={w.stderr[:300]!r}"
                 )
         gui_exe = p / "win_gui.exe"
@@ -2056,16 +2045,16 @@ def test_m24_linkers_and_nostd_fb(eonc: str):
         assert (struct.unpack_from("<H", db, d_pe + 22)[0] & 0x2000) != 0, "Expected IMAGE_FILE_DLL"
 
         # 2. Darwin Mach-O 64 + SHA-256 LC_CODE_SIGNATURE + .app bundle
-        dar_src = p / "dar_m24.eon"
+        dar_src = p / "darwin_test.eon"
         dar_src.write_text(
-            "module demo.dar_m24;\n"
+            "module demo.darwin_test;\n"
             "import std.rt;\n"
             "import std.os.darwin;\n"
             "pub fn main(env: *mut Env) -> i32 {\n"
             "    _ = env;\n"
             "    let ptr = darwin.page_alloc(4096_usize);\n"
             "    if ptr != 0_u64 { _ = darwin.page_free(ptr, 4096_usize); }\n"
-            "    rt.print_str(\"DARWIN_M24_OK\\n\");\n"
+            "    rt.print_str(\"DARWIN_OK\\n\");\n"
             "    return 0_i32;\n"
             "}\n",
             encoding="utf-8",
@@ -2116,9 +2105,9 @@ def test_m24_linkers_and_nostd_fb(eonc: str):
         check_macho(app_dir / "Contents/MacOS/CalcTest", 0x0100000C, 1)
 
         # 3. Android ET_DYN .so + Signed APK v2 (zipalign + AXML + OpenSSL ECDSA-P256 verify)
-        and_src = p / "and_m24.eon"
+        and_src = p / "android_test.eon"
         and_src.write_text(
-            "module demo.and_m24;\n"
+            "module demo.android_test;\n"
             "import std.rt;\n"
             "import std.os.android;\n"
             "@export\n"
@@ -2231,15 +2220,13 @@ def test_m24_linkers_and_nostd_fb(eonc: str):
                     f"{qname} failed rc={qr.returncode} out={qr.stdout!r} err={qr.stderr[:300]!r}"
                 )
 
-    print("[PASS] M2.4 Zero-C Linkers (PE32+ live in Wine, Mach-O SHA-256 + .app, Android APK OpenSSL ECDSA-P256) & 3x QEMU nostd Framebuffers")
+    print("[PASS] Windows, macOS and Android files, bare-metal framebuffers")
 
 
-def test_m25_gpu_spirv_and_msl(eonc: str) -> None:
-    print("[TEST] M2.5 Unified @gpu Compiler (E0820-E0822, SPIR-V 1.3 Vulkan 1.1 spirv-val, MSL 2.4, @embed_gpu_*)")
-    spirv_val = shutil.which("spirv-val")
-    assert spirv_val, "spirv-val is required for M2.5 SPIR-V validation"
+def test_gpu_shaders(eonc: str) -> None:
+    spirv_val = "spirv-val"
 
-    with tempfile.TemporaryDirectory(prefix="eon_m25_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="eon_gpu_") as tmp:
         p = Path(tmp)
 
         # 1. Negative validation tests: E0820, E0821, E0822
@@ -2462,47 +2449,42 @@ def test_m25_gpu_spirv_and_msl(eonc: str) -> None:
             wr = subprocess.run([wine, str(exe_win)], env={**os.environ, "WINEDEBUG": "-all"}, capture_output=True)
             assert wr.returncode == 42, f"wine embed_gpu rc={wr.returncode}"
 
-    print("[PASS] M2.5 Unified @gpu Compiler (E0820-E0822, SPIR-V 1.3 Vulkan 1.1 spirv-val, MSL 2.4, @embed_gpu_*)")
+    print("[PASS] @gpu shaders: diagnostics, SPIR-V and Metal output")
 
 
-def test_e2a_fnptr_keymap_and_prim_diag(eonc: str):
-    """Verify Phase 2 Track E2-A:
-    1. Bare 8-byte non-capturing `fn(T1, T2) -> R` exempt from E0310 in structs, [N]T, Buf[T], ?fn(...)
-    2. Generic TypedKeymap[A] & ActionSink[A] over multi-variant tagged union + exhaustive match
-    3. Comptime duplicate-keybinding validation over constant binding arrays
-    4. Clean frontend E0132 diagnostic on `str.bytes_eq(...)` without `import core.str;` (never EIR-Lint!)
-    5. E0310 still strictly enforced on capturing closures & second-class views
-    """
-    src_path = ROOT / "tests" / "selfhost" / "e2a_fnptr_keymap_comptime.eon"
-    with tempfile.TemporaryDirectory(prefix="eon_e2a_reg_") as td:
+def test_function_pointers(eonc: str):
+    """Function pointers without captures take 8 bytes and may be stored anywhere. Capturing closures
+    may not. A missing import of a type's methods is reported as E0132."""
+    src_path = ROOT / "tests" / "selfhost" / "function_pointers.eon"
+    with tempfile.TemporaryDirectory(prefix="eon_fnptr_") as td:
         p = Path(td)
 
-        # 1. Run E2-A integration suite across --interp, --dev, --release, --sanitize, aarch64, riscv64
+        # 1. Run the program in every mode and on every architecture
         ri = run_cmd([eonc, "run", "--interp", str(src_path)])
-        assert ri.returncode == 0, f"E2-A interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
+        assert ri.returncode == 0, f"function pointers: interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
 
         for mode, flags in (("dev", ["--dev"]), ("release", ["--release"]), ("sanitize", ["--sanitize"])):
-            exe = p / f"e2a_{mode}"
+            exe = p / f"function_pointers_{mode}"
             rb = run_cmd([eonc, "build", *flags, str(src_path), "-o", str(exe)])
-            assert rb.returncode == 0, f"E2-A {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
+            assert rb.returncode == 0, f"function pointers: {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
             rr = run_cmd([str(exe)])
-            assert rr.returncode == 0, f"E2-A {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
+            assert rr.returncode == 0, f"function pointers: {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
 
         qa64 = shutil.which("qemu-aarch64")
         if qa64:
-            exe_a64 = p / "e2a_a64"
+            exe_a64 = p / "function_pointers_a64"
             ra = run_cmd([eonc, "build", "--native", "--target=aarch64-linux", str(src_path), "-o", str(exe_a64)])
-            assert ra.returncode == 0, f"E2-A aarch64 build failed:\n{ra.stderr}"
+            assert ra.returncode == 0, f"function pointers: aarch64 build failed:\n{ra.stderr}"
             rr = run_cmd([qa64, str(exe_a64)])
-            assert rr.returncode == 0, f"E2-A aarch64 run failed rc={rr.returncode}"
+            assert rr.returncode == 0, f"function pointers: aarch64 run failed rc={rr.returncode}"
 
         qrv64 = shutil.which("qemu-riscv64")
         if qrv64:
-            exe_rv64 = p / "e2a_rv64"
+            exe_rv64 = p / "function_pointers_rv64"
             rr_b = run_cmd([eonc, "build", "--native", "--target=riscv64-linux", str(src_path), "-o", str(exe_rv64)])
-            assert rr_b.returncode == 0, f"E2-A riscv64 build failed:\n{rr_b.stderr}"
+            assert rr_b.returncode == 0, f"function pointers: riscv64 build failed:\n{rr_b.stderr}"
             rr = run_cmd([qrv64, str(exe_rv64)])
-            assert rr.returncode == 0, f"E2-A riscv64 run failed rc={rr.returncode}"
+            assert rr.returncode == 0, f"function pointers: riscv64 run failed rc={rr.returncode}"
 
         # 2. Verify missing `import core.str;` on `str.bytes_eq(...)` fails with clean E0132 (NOT EIR-Lint!)
         bad_str = p / "missing_str_import.eon"
@@ -2554,49 +2536,45 @@ def test_e2a_fnptr_keymap_and_prim_diag(eonc: str):
             f"Expected E0520 duplicate keybinding error, got rc={r_dup.returncode}:\n{out_dup}"
         )
 
-    print("[PASS] Phase 2 E2-A (8B bare fn ptrs, generic Keymap[A]/ActionSink[A], comptime dup check, E0132 prim assoc diag)")
+    print("[PASS] Function pointers")
 
 
-def test_r3_soundness_and_fnref_abi(eonc: str):
-    """Verify Reviewer R3 fixes across --interp, x86_64 (--dev/--release/--sanitize), aarch64, and riscv64:
-    1. @extern("C") fn & regular fn & non-capturing closure assigned to 16-byte closure (env_ptr shift)
-    2. extern "C" fn (`abs`) used BOTH as bare 8-byte fn ptr (no arg shift) AND 16-byte closure (arg shift + real symbol name)
-    3. Comptime `&.{ ... }` borrow expected-type stripping
-    4. Legitimate view struct[T] and phantom generic struct[View]
-    """
-    src_path = ROOT / "tests" / "selfhost" / "r3_fnref_closure_abi.eon"
-    with tempfile.TemporaryDirectory(prefix="eon_r3_abi_") as td:
+def test_closure_abi(eonc: str):
+    """Eon functions, @extern("C") functions and closures must be callable through a closure, and C
+    functions also through a plain function pointer."""
+    src_path = ROOT / "tests" / "selfhost" / "closure_abi.eon"
+    with tempfile.TemporaryDirectory(prefix="eon_closure_") as td:
         p = Path(td)
         ri = run_cmd([eonc, "run", "--interp", str(src_path)])
-        assert ri.returncode == 0, f"R3 --interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
+        assert ri.returncode == 0, f"closure ABI: --interp failed rc={ri.returncode}:\n{ri.stdout}\n{ri.stderr}"
 
         for mode, flags in (("dev", ["--dev"]), ("release", ["--release"]), ("sanitize", ["--sanitize"])):
-            exe = p / f"r3_{mode}"
+            exe = p / f"closure_abi_{mode}"
             rb = run_cmd([eonc, "build", *flags, str(src_path), "-o", str(exe)])
-            assert rb.returncode == 0, f"R3 {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
+            assert rb.returncode == 0, f"closure ABI: {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
             rr = run_cmd([str(exe)])
-            assert rr.returncode == 0, f"R3 {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
+            assert rr.returncode == 0, f"closure ABI: {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
 
         qa64 = shutil.which("qemu-aarch64")
         if qa64:
-            exe_a64 = p / "r3_a64"
+            exe_a64 = p / "closure_abi_a64"
             ra = run_cmd([eonc, "build", "--native", "--target=aarch64-linux", str(src_path), "-o", str(exe_a64)])
-            assert ra.returncode == 0, f"R3 aarch64 build failed:\n{ra.stderr}"
+            assert ra.returncode == 0, f"closure ABI: aarch64 build failed:\n{ra.stderr}"
             rr = run_cmd([qa64, str(exe_a64)])
-            assert rr.returncode == 0, f"R3 aarch64 run failed rc={rr.returncode}"
+            assert rr.returncode == 0, f"closure ABI: aarch64 run failed rc={rr.returncode}"
 
         qrv64 = shutil.which("qemu-riscv64")
         if qrv64:
-            exe_rv64 = p / "r3_rv64"
+            exe_rv64 = p / "closure_abi_rv64"
             rr_b = run_cmd([eonc, "build", "--native", "--target=riscv64-linux", str(src_path), "-o", str(exe_rv64)])
-            assert rr_b.returncode == 0, f"R3 riscv64 build failed:\n{rr_b.stderr}"
+            assert rr_b.returncode == 0, f"closure ABI: riscv64 build failed:\n{rr_b.stderr}"
             rr = run_cmd([qrv64, str(exe_rv64)])
-            assert rr.returncode == 0, f"R3 riscv64 run failed rc={rr.returncode}"
+            assert rr.returncode == 0, f"closure ABI: riscv64 run failed rc={rr.returncode}"
 
         # Test extern "C" fn (`abs`) as BOTH bare 8-byte fn ptr AND 16-byte closure!
-        ext_src = p / "r3_ext_fnref.hal.eon"
+        ext_src = p / "extern_function.hal.eon"
         ext_src.write_text(
-            "module test.r3_ext_fnref @hal;\n"
+            "module test.extern_function @hal;\n"
             "extern \"C\" fn abs(x: i32) -> i32;\n"
             "pub fn main() -> i32 {\n"
             "    let bare: fn(i32) -> i32 = abs;\n"
@@ -2611,18 +2589,17 @@ def test_r3_soundness_and_fnref_abi(eonc: str):
             encoding="utf-8",
         )
         for mode, flags in (("dev", ["--dev"]), ("release", ["--release"]), ("sanitize", ["--sanitize"])):
-            exe = p / f"r3_ext_{mode}"
+            exe = p / f"extern_function_{mode}"
             rb = run_cmd([eonc, "build", *flags, "-l", "libc.so.6", str(ext_src), "-o", str(exe)])
-            assert rb.returncode == 0, f"R3 extern FnRef {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
+            assert rb.returncode == 0, f"closure ABI: extern FnRef {mode} build failed:\n{rb.stdout}\n{rb.stderr}"
             rr = run_cmd([str(exe)])
-            assert rr.returncode == 0, f"R3 extern FnRef {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
+            assert rr.returncode == 0, f"closure ABI: extern FnRef {mode} run failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
 
-    print("[PASS] Reviewer R3 soundness & FnRef ABI (@extern(\"C\")/extern \"C\" fnref thunks, comptime borrow, generic view/phantom)")
+    print("[PASS] Calls through closures")
 
 
-def test_shared_dlopen_init_fini(eonc: str):
-    """Verify POSIX `--shared` `.so` libraries with `@init`/`@fini` (`DT_INIT_ARRAY`/`DT_FINI_ARRAY`),
-    per-DSO atomic slots, and dlopen-safe multi-threaded allocator (zero `%gs` / `ARCH_SET_GS`)."""
+def test_shared_library(eonc: str):
+    """A shared library runs @init and @fini, and its allocator works in threads it did not start."""
     with tempfile.TemporaryDirectory(prefix="eon_shared_dlopen_") as td:
         p = Path(td)
         plugin_src = p / "plugin.hal.eon"
@@ -2734,12 +2711,11 @@ def test_shared_dlopen_init_fini(eonc: str):
             rr = run_cmd([str(host_bin), str(so_path)])
             assert rr.returncode == 0, f"dlopen multi-threaded host failed rc={rr.returncode}:\n{rr.stdout}\n{rr.stderr}"
 
-    print("[PASS] Shared library dlopen/dlclose (@init/@fini DT_INIT_ARRAY/FINI_ARRAY, 8-pthread allocator, 0 %gs)")
+    print("[PASS] Shared libraries with @init and @fini")
 
 
 def test_binary_hardening(eonc: str) -> None:
-    """Verify --protect / --obf-seed binary hardening: @protect(light/cff/vm), @hot/@cold,
-    EonCall ABI permutation, string encryption, stripped .symtab, minimal .dynsym, and .text integrity."""
+    """--protect, --obf-seed, @protect, encrypted strings, stripped symbols and the integrity check."""
     with tempfile.TemporaryDirectory(prefix="eon_protect_") as td:
         p = Path(td)
         src = p / "hardened_app.eon"
@@ -2948,12 +2924,11 @@ def test_binary_hardening(eonc: str) -> None:
             rh = run_cmd([str(hb), str(so_p)])
             assert rh.returncode == 0, f"Protected .so dlopen check failed rc={rh.returncode}"
 
-    print("[PASS] Binary hardening (--protect/--obf-seed, @protect(light/cff/vm), string encryption, stripped .symtab, minimal .dynsym, .text integrity)")
+    print("[PASS] Binary hardening")
 
 
 def test_incremental_real_projects(eonc: str):
-    """Verify default project/run incremental .emi cache with generics, @noalloc/@pure,
-    closures, FnRef, dyn vtables, libc.so.6 extern C, @hal/TCB audit, profile isolation, and --lto."""
+    """Incremental builds of packages that use generics, closures, C functions and unsafe modules."""
     with tempfile.TemporaryDirectory(prefix="eon_inc_real_") as td:
         p = Path(td)
         (p / "pkg_lib" / "src").mkdir(parents=True)
@@ -3150,11 +3125,11 @@ def test_incremental_real_projects(eonc: str):
             f"incremental build MUST enforce allow_hal whitelist:\n{r_bad_hal.stdout}\n{r_bad_hal.stderr}"
         )
 
-    print("[PASS] Default incremental .emi cache (generics, @noalloc, dyn, FnRef, libc.so.6, TCB audit, profile isolation, --lto, standalone run)")
+    print("[PASS] Incremental builds of packages and single files")
 
 
 def test_baseline_ivy(eonc: str):
-    """Baseline SIMD and bit counts must work without AVX2, BMI1 or LZCNT."""
+    """SIMD and bit counts must work without AVX2, BMI1 and LZCNT when the target is the baseline CPU."""
     if os.uname().machine != "x86_64":
         return
     with tempfile.TemporaryDirectory(prefix="eon_ivy_") as td:
@@ -3172,7 +3147,7 @@ def test_baseline_ivy(eonc: str):
             parts = line.split()
             if len(parts) >= 2 and parts[0].endswith(":"):
                 assert not parts[1].startswith(("v", "lzcnt", "tzcnt")), line
-    print("[PASS] x86-64 baseline byte masks, broadcasts and bit counts")
+    print("[PASS] Code for x86-64 CPUs without AVX2, BMI1 and LZCNT")
 
 
 def main() -> int:
@@ -3180,6 +3155,10 @@ def main() -> int:
     ap.add_argument("--eonc", default=str(ROOT / "selfhost/out/eonc2_rel"))
     args = ap.parse_args()
     eonc = str(Path(args.eonc).resolve())
+    missing = [tool for tool in REQUIRED_TOOLS if shutil.which(tool) is None]
+    if missing:
+        print(f"error: install these tools first: {', '.join(missing)}", file=sys.stderr)
+        return 2
     missing = [tool for tool in OPTIONAL_TOOLS if shutil.which(tool) is None]
     if missing:
         print(f"[SKIP] Checks that need these tools: {', '.join(missing)}")
@@ -3190,23 +3169,23 @@ def main() -> int:
     test_incremental_real_projects(eonc)
     test_real_native_stack_budget(eonc)
     test_inline_stack_limit(eonc)
-    test_dwarf5_debug_info(eonc)
-    test_m11_opt_and_dbm(eonc)
+    test_debug_info(eonc)
+    test_optimizer_and_bounds(eonc)
     test_cli_install(eonc)
     test_project_cli(eonc)
-    test_m12_deps_lock_and_impl_cutoff(eonc)
-    test_m13_core_and_std(eonc)
-    test_m14_fmt_and_lsp(eonc)
-    test_m21_target_spec_and_comptime(eonc)
-    test_m22_aarch64_backend(eonc)
-    test_m23_riscv64_backend(eonc)
-    test_m24_linkers_and_nostd_fb(eonc)
-    test_m25_gpu_spirv_and_msl(eonc)
-    test_e2a_fnptr_keymap_and_prim_diag(eonc)
-    test_r3_soundness_and_fnref_abi(eonc)
-    test_shared_dlopen_init_fini(eonc)
+    test_packages(eonc)
+    test_core_and_std(eonc)
+    test_fmt_and_lsp(eonc)
+    test_targets(eonc)
+    test_aarch64_backend(eonc)
+    test_riscv64_backend(eonc)
+    test_linkers_and_framebuffers(eonc)
+    test_gpu_shaders(eonc)
+    test_function_pointers(eonc)
+    test_closure_abi(eonc)
+    test_shared_library(eonc)
     test_binary_hardening(eonc)
-    print("ALL SELFHOST SOUNDNESS REGRESSIONS PASSED!")
+    print("All regression tests passed.")
     return 0
 
 
