@@ -1,0 +1,245 @@
+module eon_audio.lib;
+
+import eon_audio.platform.linux as linux_audio;
+import eon_audio.platform.wasapi as wasapi_audio;
+
+// ============================================================================
+// PCM audio output. Linux uses PulseAudio or PipeWire and falls back to ALSA,
+// Windows uses WASAPI. The null device accepts samples and plays nothing.
+// ============================================================================
+
+pub const DEFAULT_SAMPLE_RATE: u32 = 48000_u32;
+pub const DEFAULT_CHANNELS: u8 = 2_u8;
+pub const DEFAULT_LATENCY_MS: u32 = 25_u32;
+
+pub enum BackendKind : u8 {
+    Null = 0,
+    Pulse = 1,
+    Alsa = 2,
+    Wasapi = 3,
+}
+
+pub error AudioError {
+    InvalidSpec,
+    NoDevice,
+    WriteFailed,
+}
+
+pub struct AudioSpec {
+    pub sample_rate: u32;
+    pub channels: u8;
+    pub latency_ms: u32;
+}
+
+impl AudioSpec {
+    pub fn stereo_48k() -> AudioSpec @noalloc {
+        return AudioSpec.{
+            sample_rate: DEFAULT_SAMPLE_RATE,
+            channels: DEFAULT_CHANNELS,
+            latency_ms: DEFAULT_LATENCY_MS,
+        };
+    }
+
+    pub fn is_valid(self: *Self) -> bool @noalloc {
+        if self.sample_rate < 8000_u32 || self.sample_rate > 192000_u32 {
+            return false;
+        }
+        if self.channels != 1_u8 && self.channels != 2_u8 {
+            return false;
+        }
+        if self.latency_ms < 5_u32 || self.latency_ms > 500_u32 {
+            return false;
+        }
+        return true;
+    }
+}
+
+pub linear struct AudioDevice {
+    pub spec: AudioSpec;
+    pub backend: BackendKind;
+    pub frames_written: u64;
+    linux: linux_audio.LinuxAudioStream;
+    wasapi: wasapi_audio.WasapiAudioStream;
+}
+
+impl AudioDevice {
+    /// Opens the null device, which accepts samples and plays nothing. Use it in tests and without audio hardware.
+    pub fn open_null(spec: AudioSpec) -> AudioDevice ! AudioError {
+        if !spec.is_valid() {
+            return .InvalidSpec;
+        }
+        return AudioDevice.{
+            spec: spec,
+            backend: .Null,
+            frames_written: 0_u64,
+            linux: linux_audio.LinuxAudioStream.empty(),
+            wasapi: wasapi_audio.WasapiAudioStream.empty(),
+        };
+    }
+
+    /// Opens a playback stream of the platform.
+    pub fn open(spec: AudioSpec, app_name: *str, stream_name: *str) -> AudioDevice ! AudioError {
+        if !spec.is_valid() {
+            return .InvalidSpec;
+        }
+        comptime if @target_os() == .Linux {
+            if let st = linux_audio.LinuxAudioStream.open_auto(
+                app_name,
+                stream_name,
+                spec.sample_rate,
+                spec.channels,
+                spec.latency_ms,
+            ) {
+                let kind: BackendKind = if st.backend == linux_audio.LINUX_BACKEND_PULSE {
+                    .Pulse
+                } else {
+                    .Alsa
+                };
+                return AudioDevice.{
+                    spec: spec,
+                    backend: kind,
+                    frames_written: 0_u64,
+                    linux: st,
+                    wasapi: wasapi_audio.WasapiAudioStream.empty(),
+                };
+            }
+            return .NoDevice;
+        } else comptime if @target_os() == .Windows {
+            _ = app_name;
+            _ = stream_name;
+            if let wst = wasapi_audio.WasapiAudioStream.open(
+                spec.sample_rate,
+                spec.channels,
+                spec.latency_ms,
+            ) {
+                return AudioDevice.{
+                    spec: spec,
+                    backend: .Wasapi,
+                    frames_written: 0_u64,
+                    linux: linux_audio.LinuxAudioStream.empty(),
+                    wasapi: wst,
+                };
+            }
+            return .NoDevice;
+        } else {
+            _ = app_name;
+            _ = stream_name;
+            return .NoDevice;
+        }
+    }
+
+    /// Opens a playback stream of the platform, or the null device if there is none.
+    pub fn open_or_null(spec: AudioSpec, app_name: *str, stream_name: *str) -> AudioDevice ! AudioError {
+        if !spec.is_valid() {
+            return .InvalidSpec;
+        }
+        return AudioDevice.open(spec, app_name, stream_name) catch {
+            return try AudioDevice.open_null(spec);
+        };
+    }
+
+    /// Writes interleaved samples in the range -1.0 to 1.0. Returns the number of frames written.
+    pub fn write_f32(self: *mut Self, samples: *[f32]) -> usize ! AudioError @noalloc {
+        let ch = self.spec.channels.widen.[usize]();
+        if ch == 0_usize {
+            return .InvalidSpec;
+        }
+        let frames = samples.len / ch;
+        if frames == 0_usize {
+            return 0_usize;
+        }
+        if self.backend == .Null {
+            self.frames_written = self.frames_written +% frames.widen.[u64]();
+            return frames;
+        }
+        let wrote = if self.backend == .Wasapi {
+            self.wasapi.write_f32(samples)
+        } else {
+            self.linux.write_f32(samples)
+        };
+        if wrote == 0_usize {
+            return .WriteFailed;
+        }
+        self.frames_written = self.frames_written +% wrote.widen.[u64]();
+        return wrote;
+    }
+
+    pub fn flush(self: *mut Self) @noalloc {
+        if self.backend == .Wasapi {
+            self.wasapi.flush();
+        } else if self.backend != .Null {
+            self.linux.flush();
+        }
+    }
+
+    pub fn drain(self: *mut Self) @noalloc {
+        if self.backend == .Wasapi {
+            self.wasapi.drain();
+        } else if self.backend != .Null {
+            self.linux.drain();
+        }
+    }
+
+    pub fn is_hardware(self: *Self) -> bool @noalloc {
+        return self.backend != .Null;
+    }
+
+    pub fn is_broken(self: *Self) -> bool @noalloc {
+        if self.backend == .Null { return false; }
+        if self.backend == .Wasapi { return self.wasapi.broken; }
+        return self.linux.broken;
+    }
+
+    /// Opens the stream again after the sound server restarted or the device was unplugged.
+    pub fn try_reconnect(self: *mut Self, app_name: *str, stream_name: *str) -> bool {
+        comptime if @target_os() == .Linux {
+            let old = self.linux;
+            self.linux = linux_audio.LinuxAudioStream.empty();
+            self.backend = .Null;
+            old.close();
+            if let st = linux_audio.LinuxAudioStream.open_auto(
+                app_name,
+                stream_name,
+                self.spec.sample_rate,
+                self.spec.channels,
+                self.spec.latency_ms,
+            ) {
+                self.backend = if st.backend == linux_audio.LINUX_BACKEND_PULSE {
+                    .Pulse
+                } else {
+                    .Alsa
+                };
+                self.linux = st;
+                return true;
+            }
+            return false;
+        } else comptime if @target_os() == .Windows {
+            _ = app_name;
+            _ = stream_name;
+            let old = self.wasapi;
+            self.wasapi = wasapi_audio.WasapiAudioStream.empty();
+            self.backend = .Null;
+            old.close();
+            if let wst = wasapi_audio.WasapiAudioStream.open(
+                self.spec.sample_rate,
+                self.spec.channels,
+                self.spec.latency_ms,
+            ) {
+                self.backend = .Wasapi;
+                self.wasapi = wst;
+                return true;
+            }
+            return false;
+        } else {
+            _ = app_name;
+            _ = stream_name;
+            return false;
+        }
+    }
+
+    pub fn close(self: AudioDevice) {
+        let AudioDevice.{ spec: _, backend: _, frames_written: _, linux, wasapi } = self;
+        linux.close();
+        wasapi.close();
+    }
+}

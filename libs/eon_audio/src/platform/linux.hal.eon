@@ -1,0 +1,520 @@
+module eon_audio.platform.linux @hal;
+
+import std.dl;
+
+// ============================================================================
+// Linux playback. Loads `libpulse-simple.so.0` at run time, which also covers
+// PipeWire through pipewire-pulse, and falls back to ALSA (`libasound.so.2`).
+// ============================================================================
+
+const PA_STREAM_PLAYBACK: u64 = 1_u64;
+const PA_SAMPLE_FLOAT32LE: i32 = 5_i32;
+const PA_INVALID_U32: u32 = 0xFFFFFFFF_u32;
+
+const SND_PCM_STREAM_PLAYBACK: u64 = 0_u64;
+const SND_PCM_ACCESS_RW_INTERLEAVED: u64 = 3_u64;
+const SND_PCM_FORMAT_S16_LE: u64 = 2_u64;
+const SND_PCM_FORMAT_FLOAT_LE: u64 = 14_u64;
+
+pub const LINUX_BACKEND_NONE: u8 = 0_u8;
+pub const LINUX_BACKEND_PULSE: u8 = 1_u8;
+pub const LINUX_BACKEND_ALSA: u8 = 2_u8;
+
+pub const LINUX_FMT_F32: u8 = 0_u8;
+pub const LINUX_FMT_S16: u8 = 1_u8;
+
+extern "C" struct PaSampleSpec {
+    format: i32;
+    rate: u32;
+    channels: u8;
+    pad0: u8;
+    pad1: u8;
+    pad2: u8;
+}
+
+extern "C" struct PaBufferAttr {
+    maxlength: u32;
+    tlength: u32;
+    prebuf: u32;
+    minreq: u32;
+    fragsize: u32;
+}
+
+@naked
+fn u8_slice_ptr(_s: *[u8]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn f32_slice_ptr(_s: *[f32]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn i16_slice_ptr(_s: *[i16]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+pub fn f32_to_s16_sample(x: f32) -> i16 @noalloc {
+    let bits = x.bitcast.[u32]();
+    if (bits & 0x7F800000_u32) == 0x7F800000_u32 { return 0_i16; }
+    var v = x;
+    if v > 1.0_f32 { v = 1.0_f32; }
+    if v < -1.0_f32 { v = -1.0_f32; }
+    let scaled = v * 32767.0_f32;
+    let rounded = if scaled >= 0.0_f32 { scaled + 0.5_f32 } else { scaled - 0.5_f32 };
+    let iv = rounded.trunc_to_int.[i32]();
+    if iv > 32767_i32 { return 32767_i16; }
+    if iv < -32767_i32 { return -32767_i16; }
+    return iv.trunc.[i16]();
+}
+
+@naked
+fn spec_ptr(_p: *PaSampleSpec) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn attr_ptr(_p: *PaBufferAttr) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn i32_mut_ptr(_p: *mut i32) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u64_mut_ptr(_p: *mut u64) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+fn copy_cstr_buf(src: *[u8], dst: *mut [u8]) -> bool @noalloc {
+    if dst.len == 0_usize || src.len >= dst.len {
+        return false;
+    }
+    var i: usize = 0_usize;
+    while i < src.len {
+        if src[i] == 0_u8 {
+            return false;
+        }
+        dst[i] = src[i];
+        i = i +% 1_usize;
+    }
+    dst[src.len] = 0_u8;
+    return true;
+}
+
+pub linear struct LinuxAudioStream {
+    pub backend: u8;
+    pub sample_format: u8;
+    pub sample_rate: u32;
+    pub channels: u8;
+    pub broken: bool;
+    lib: ?dl.DynLib;
+    handle: u64;
+    fn_write: u64;
+    fn_drain: u64;
+    fn_flush: u64;
+    fn_close: u64;
+    fn_recover: u64;
+}
+
+impl LinuxAudioStream {
+    pub fn empty() -> LinuxAudioStream @noalloc {
+        return LinuxAudioStream.{
+            backend: LINUX_BACKEND_NONE,
+            sample_format: LINUX_FMT_F32,
+            sample_rate: 0_u32,
+            channels: 0_u8,
+            broken: false,
+            lib: null,
+            handle: 0_u64,
+            fn_write: 0_u64,
+            fn_drain: 0_u64,
+            fn_flush: 0_u64,
+            fn_close: 0_u64,
+            fn_recover: 0_u64,
+        };
+    }
+
+    pub fn open_pulse(
+        app_name: *str,
+        stream_name: *str,
+        sample_rate: u32,
+        channels: u8,
+        latency_ms: u32,
+    ) -> ?LinuxAudioStream {
+        comptime if @target_os() == .Linux && @target_arch() == .X86_64 {
+            var app_c: [128]u8 = [0_u8; 128];
+            var st_c: [128]u8 = [0_u8; 128];
+            if !copy_cstr_buf(app_name.as_bytes(), &mut app_c) { return null; }
+            if !copy_cstr_buf(stream_name.as_bytes(), &mut st_c) { return null; }
+
+            let lib = dl.DynLib.open("libpulse-simple.so.0") catch { return null; };
+            let f_new = lib.sym("pa_simple_new") orelse { lib.close(); return null; };
+            let f_write = lib.sym("pa_simple_write") orelse { lib.close(); return null; };
+            let f_drain = lib.sym("pa_simple_drain") orelse { lib.close(); return null; };
+            let f_flush = lib.sym("pa_simple_flush") orelse { lib.close(); return null; };
+            let f_free = lib.sym("pa_simple_free") orelse { lib.close(); return null; };
+
+            let ss = PaSampleSpec.{
+                format: PA_SAMPLE_FLOAT32LE,
+                rate: sample_rate,
+                channels: channels,
+                pad0: 0_u8,
+                pad1: 0_u8,
+                pad2: 0_u8,
+            };
+            let clamped_ms = if latency_ms < 8_u32 { 8_u32 } else if latency_ms > 250_u32 { 250_u32 } else { latency_ms };
+            let frames = (sample_rate.widen.[u64]() *% clamped_ms.widen.[u64]()) / 1000_u64;
+            let tlen = (frames *% channels.widen.[u64]() *% 4_u64).trunc.[u32]();
+            let attr = PaBufferAttr.{
+                maxlength: PA_INVALID_U32,
+                tlength: if tlen < 2048_u32 { 2048_u32 } else { tlen },
+                prebuf: PA_INVALID_U32,
+                minreq: PA_INVALID_U32,
+                fragsize: PA_INVALID_U32,
+            };
+            var pa_err: i32 = 0_i32;
+            let h = dl.call_c9(
+                f_new,
+                0_u64,
+                u8_slice_ptr(&app_c),
+                PA_STREAM_PLAYBACK,
+                0_u64,
+                u8_slice_ptr(&st_c),
+                spec_ptr(&ss),
+                0_u64,
+                attr_ptr(&attr),
+                i32_mut_ptr(&mut pa_err),
+            );
+            if h == 0_u64 {
+                lib.close();
+                return null;
+            }
+            return LinuxAudioStream.{
+                backend: LINUX_BACKEND_PULSE,
+                sample_format: LINUX_FMT_F32,
+                sample_rate: sample_rate,
+                channels: channels,
+                broken: false,
+                lib: lib,
+                handle: h,
+                fn_write: f_write,
+                fn_drain: f_drain,
+                fn_flush: f_flush,
+                fn_close: f_free,
+                fn_recover: 0_u64,
+            };
+        } else {
+            _ = app_name;
+            _ = stream_name;
+            _ = sample_rate;
+            _ = channels;
+            _ = latency_ms;
+            return null;
+        }
+    }
+
+    pub fn open_alsa(
+        sample_rate: u32,
+        channels: u8,
+        latency_ms: u32,
+    ) -> ?LinuxAudioStream {
+        comptime if @target_os() == .Linux && @target_arch() == .X86_64 {
+            let lib = dl.DynLib.open("libasound.so.2") catch { return null; };
+            let f_open = lib.sym("snd_pcm_open") orelse { lib.close(); return null; };
+            let f_params = lib.sym("snd_pcm_set_params") orelse { lib.close(); return null; };
+            let f_writei = lib.sym("snd_pcm_writei") orelse { lib.close(); return null; };
+            let f_recover = lib.sym("snd_pcm_recover") orelse { lib.close(); return null; };
+            let f_drain = lib.sym("snd_pcm_drain") orelse { lib.close(); return null; };
+            let f_drop = lib.sym("snd_pcm_drop") orelse { lib.close(); return null; };
+            let f_close = lib.sym("snd_pcm_close") orelse { lib.close(); return null; };
+
+            let clamped_ms = if latency_ms < 8_u32 { 8_u32 } else if latency_ms > 250_u32 { 250_u32 } else { latency_ms };
+            let latency_us = clamped_ms.widen.[u64]() *% 1000_u64;
+            var dev_idx: usize = 0_usize;
+            while dev_idx < 5_usize {
+                var dev_c: [16]u8 = [0_u8; 16];
+                let dname = if dev_idx == 0_usize {
+                    "default"
+                } else if dev_idx == 1_usize {
+                    "pipewire"
+                } else if dev_idx == 2_usize {
+                    "pulse"
+                } else if dev_idx == 3_usize {
+                    "sysdefault"
+                } else {
+                    "plughw:0,0"
+                };
+                if copy_cstr_buf(dname.as_bytes(), &mut dev_c) {
+                    var pcm: u64 = 0_u64;
+                    let rc_open = dl.call_c4(f_open, u64_mut_ptr(&mut pcm), u8_slice_ptr(&dev_c), SND_PCM_STREAM_PLAYBACK, 0_u64).trunc.[u32]().bitcast.[i32]();
+                    if rc_open >= 0_i32 && pcm != 0_u64 {
+                        let rc_f32 = dl.call_c7(
+                            f_params,
+                            pcm,
+                            SND_PCM_FORMAT_FLOAT_LE,
+                            SND_PCM_ACCESS_RW_INTERLEAVED,
+                            channels.widen.[u64](),
+                            sample_rate.widen.[u64](),
+                            1_u64,
+                            latency_us,
+                        ).trunc.[u32]().bitcast.[i32]();
+                        if rc_f32 >= 0_i32 {
+                            return LinuxAudioStream.{
+                                backend: LINUX_BACKEND_ALSA,
+                                sample_format: LINUX_FMT_F32,
+                                sample_rate: sample_rate,
+                                channels: channels,
+                                broken: false,
+                                lib: lib,
+                                handle: pcm,
+                                fn_write: f_writei,
+                                fn_drain: f_drain,
+                                fn_flush: f_drop,
+                                fn_close: f_close,
+                                fn_recover: f_recover,
+                            };
+                        }
+                        let rc_s16 = dl.call_c7(
+                            f_params,
+                            pcm,
+                            SND_PCM_FORMAT_S16_LE,
+                            SND_PCM_ACCESS_RW_INTERLEAVED,
+                            channels.widen.[u64](),
+                            sample_rate.widen.[u64](),
+                            1_u64,
+                            latency_us,
+                        ).trunc.[u32]().bitcast.[i32]();
+                        if rc_s16 >= 0_i32 {
+                            return LinuxAudioStream.{
+                                backend: LINUX_BACKEND_ALSA,
+                                sample_format: LINUX_FMT_S16,
+                                sample_rate: sample_rate,
+                                channels: channels,
+                                broken: false,
+                                lib: lib,
+                                handle: pcm,
+                                fn_write: f_writei,
+                                fn_drain: f_drain,
+                                fn_flush: f_drop,
+                                fn_close: f_close,
+                                fn_recover: f_recover,
+                            };
+                        }
+                        _ = dl.call_c1(f_close, pcm);
+                    }
+                }
+                dev_idx = dev_idx +% 1_usize;
+            }
+            lib.close();
+            return null;
+        } else {
+            _ = sample_rate;
+            _ = channels;
+            _ = latency_ms;
+            return null;
+        }
+    }
+
+    pub fn open_auto(
+        app_name: *str,
+        stream_name: *str,
+        sample_rate: u32,
+        channels: u8,
+        latency_ms: u32,
+    ) -> ?LinuxAudioStream {
+        if let pa = LinuxAudioStream.open_pulse(app_name, stream_name, sample_rate, channels, latency_ms) {
+            return pa;
+        }
+        return LinuxAudioStream.open_alsa(sample_rate, channels, latency_ms);
+    }
+
+    /// Writes interleaved samples and waits for room. Returns the number of frames written, or 0 on failure.
+    pub fn write_f32(self: *mut Self, samples: *[f32]) -> usize @noalloc {
+        let ch = self.channels.widen.[usize]();
+        if self.broken || self.handle == 0_u64 || ch == 0_usize || samples.len == 0_usize {
+            return 0_usize;
+        }
+        let frames = samples.len / ch;
+        if frames == 0_usize {
+            return 0_usize;
+        }
+        if self.backend == LINUX_BACKEND_PULSE {
+            var pa_err: i32 = 0_i32;
+            let nbytes = (frames *% ch *% 4_usize).widen.[u64]();
+            let rc = dl.call_c4(
+                self.fn_write,
+                self.handle,
+                f32_slice_ptr(samples),
+                nbytes,
+                i32_mut_ptr(&mut pa_err),
+            ).trunc.[u32]().bitcast.[i32]();
+            if rc < 0_i32 {
+                self.broken = true;
+                return 0_usize;
+            }
+            return frames;
+        }
+        if self.backend == LINUX_BACKEND_ALSA {
+            if self.sample_format == LINUX_FMT_S16 {
+                var s16_buf: [1024]i16 = [0_i16; 1024];
+                let max_chunk = 1024_usize / ch;
+                var done: usize = 0_usize;
+                var retries: u32 = 0_u32;
+                while done < frames {
+                    let rem = frames -% done;
+                    let chunk = if rem < max_chunk { rem } else { max_chunk };
+                    let n_smp = chunk *% ch;
+                    var si: usize = 0_usize;
+                    while si < n_smp && si < 1024_usize {
+                        let src_i = done *% ch +% si;
+                        s16_buf[si] = if src_i < samples.len { f32_to_s16_sample(samples[src_i]) } else { 0_i16 };
+                        si = si +% 1_usize;
+                    }
+                    var sub_done: usize = 0_usize;
+                    let base16 = i16_slice_ptr(&s16_buf);
+                    let stride16 = (ch *% 2_usize).widen.[u64]();
+                    while sub_done < chunk {
+                        let srem = (chunk -% sub_done).widen.[u64]();
+                        let ptr16 = base16 +% sub_done.widen.[u64]() *% stride16;
+                        let res = dl.call_c3(self.fn_write, self.handle, ptr16, srem).bitcast.[i64]();
+                        if res > 0_i64 {
+                            sub_done = sub_done +% res.bitcast.[u64]().trunc.[usize]();
+                            retries = 0_u32;
+                        } else {
+                            if retries >= 4_u32 {
+                                self.broken = true;
+                                return 0_usize;
+                            }
+                            retries = retries +% 1_u32;
+                            let rec = dl.call_c3(self.fn_recover, self.handle, res.bitcast.[u64](), 1_u64).trunc.[u32]().bitcast.[i32]();
+                            if rec < 0_i32 {
+                                self.broken = true;
+                                return 0_usize;
+                            }
+                        }
+                    }
+                    done = done +% chunk;
+                }
+                return done;
+            }
+            let base = f32_slice_ptr(samples);
+            let stride = (ch *% 4_usize).widen.[u64]();
+            var done: usize = 0_usize;
+            var retries: u32 = 0_u32;
+            while done < frames {
+                let rem = (frames -% done).widen.[u64]();
+                let ptr = base +% done.widen.[u64]() *% stride;
+                let res = dl.call_c3(self.fn_write, self.handle, ptr, rem).bitcast.[i64]();
+                if res > 0_i64 {
+                    done = done +% res.bitcast.[u64]().trunc.[usize]();
+                    retries = 0_u32;
+                } else {
+                    if retries >= 4_u32 {
+                        self.broken = true;
+                        return 0_usize;
+                    }
+                    retries = retries +% 1_u32;
+                    let rec = dl.call_c3(self.fn_recover, self.handle, res.bitcast.[u64](), 1_u64).trunc.[u32]().bitcast.[i32]();
+                    if rec < 0_i32 {
+                        self.broken = true;
+                        return 0_usize;
+                    }
+                }
+            }
+            return done;
+        }
+        return 0_usize;
+    }
+
+    pub fn flush(self: *mut Self) @noalloc {
+        if self.handle == 0_u64 || self.fn_flush == 0_u64 { return; }
+        if self.backend == LINUX_BACKEND_PULSE {
+            var err: i32 = 0_i32;
+            _ = dl.call_c2(self.fn_flush, self.handle, i32_mut_ptr(&mut err));
+        } else if self.backend == LINUX_BACKEND_ALSA {
+            _ = dl.call_c1(self.fn_flush, self.handle);
+        }
+    }
+
+    pub fn drain(self: *mut Self) @noalloc {
+        if self.handle == 0_u64 || self.fn_drain == 0_u64 { return; }
+        if self.backend == LINUX_BACKEND_PULSE {
+            var err: i32 = 0_i32;
+            _ = dl.call_c2(self.fn_drain, self.handle, i32_mut_ptr(&mut err));
+        } else if self.backend == LINUX_BACKEND_ALSA {
+            _ = dl.call_c1(self.fn_drain, self.handle);
+        }
+    }
+
+    pub fn close(self: LinuxAudioStream) {
+        let LinuxAudioStream.{
+            backend,
+            sample_format: _,
+            sample_rate: _,
+            channels: _,
+            broken: _,
+            lib,
+            handle,
+            fn_write: _,
+            fn_drain: _,
+            fn_flush,
+            fn_close,
+            fn_recover: _,
+        } = self;
+        if handle != 0_u64 {
+            if fn_flush != 0_u64 {
+                if backend == LINUX_BACKEND_PULSE {
+                    var err: i32 = 0_i32;
+                    _ = dl.call_c2(fn_flush, handle, i32_mut_ptr(&mut err));
+                } else if backend == LINUX_BACKEND_ALSA {
+                    _ = dl.call_c1(fn_flush, handle);
+                }
+            }
+            if fn_close != 0_u64 {
+                _ = dl.call_c1(fn_close, handle);
+            }
+        }
+        if let d = lib {
+            d.close();
+        }
+    }
+}

@@ -1,0 +1,496 @@
+module eon_audio.platform.wasapi @hal;
+
+import std.dl;
+
+// ============================================================================
+// Windows playback through WASAPI in shared mode, with COM calls into ole32.dll.
+// `write_f32` does not allocate.
+// ============================================================================
+
+extern "C" fn CoInitializeEx(pv_reserved: u64, dw_co_init: u32) -> i32;
+extern "C" fn CoUninitialize();
+extern "C" fn CoCreateInstance(
+    rclsid: u64,
+    punk_outer: u64,
+    dw_cls_ctx: u32,
+    riid: u64,
+    ppv: *mut u64,
+) -> i32;
+extern "C" fn Sleep(ms: u32);
+
+const COINIT_MULTITHREADED: u32 = 0_u32;
+const CLSCTX_ALL: u32 = 23_u32;
+const RPC_E_CHANGED_MODE: i32 = -2147417850_i32; // 0x80010106
+
+const E_RENDER: u64 = 0_u64;
+const E_CONSOLE: u64 = 0_u64;
+const AUDCLNT_SHAREMODE_SHARED: u64 = 0_u64;
+const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u64 = 0x80000000_u64;
+const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u64 = 0x08000000_u64;
+
+@naked
+fn u8_slice_ptr(_s: *[u8]) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u32_mut_ptr(_p: *mut u32) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+@naked
+fn u64_mut_ptr(_p: *mut u64) -> u64 @noalloc {
+    comptime if @target_arch() == .AArch64 || @target_arch() == .RiscV64 {
+        raw { asm("ret", options(noreturn)); }
+    } else {
+        raw { asm("mov rax, rdi; ret", options(noreturn)); }
+    }
+    return 0_u64;
+}
+
+fn com_vtable_fn(obj: u64, idx: usize) -> u64 @noalloc {
+    if obj == 0_u64 {
+        return 0_u64;
+    }
+    raw {
+        let vt = rawptr.[u64].from_usize(obj.trunc.[usize]()).*;
+        if vt == 0_u64 {
+            return 0_u64;
+        }
+        return rawptr.[u64].from_usize((vt +% (idx *% 8_usize).widen.[u64]()).trunc.[usize]()).*;
+    }
+}
+
+fn com_release(obj: u64) @noalloc {
+    if obj == 0_u64 {
+        return;
+    }
+    let f = com_vtable_fn(obj, 2_usize);
+    if f != 0_u64 {
+        _ = dl.call_c1(f, obj);
+    }
+}
+
+fn hr_ok(v: u64) -> bool @noalloc {
+    return (v.trunc.[u32]().bitcast.[i32]()) >= 0_i32;
+}
+
+fn put_le_u16(b: *mut [u8], off: usize, v: u16) @noalloc {
+    if b.len >= 2_usize && off <= b.len - 2_usize {
+        b[off] = (v & 0xFF_u16).trunc.[u8]();
+        b[off + 1_usize] = ((v >> 8_u16) & 0xFF_u16).trunc.[u8]();
+    }
+}
+
+fn put_le_u32(b: *mut [u8], off: usize, v: u32) @noalloc {
+    if b.len >= 4_usize && off <= b.len - 4_usize {
+        b[off] = (v & 0xFF_u32).trunc.[u8]();
+        b[off + 1_usize] = ((v >> 8_u32) & 0xFF_u32).trunc.[u8]();
+        b[off + 2_usize] = ((v >> 16_u32) & 0xFF_u32).trunc.[u8]();
+        b[off + 3_usize] = ((v >> 24_u32) & 0xFF_u32).trunc.[u8]();
+    }
+}
+
+fn clamp_f32_sample(x: f32) -> f32 @noalloc {
+    let bits = x.bitcast.[u32]();
+    if (bits & 0x7F800000_u32) == 0x7F800000_u32 {
+        return 0.0_f32;
+    }
+    if x > 1.0_f32 {
+        return 1.0_f32;
+    }
+    if x < -1.0_f32 {
+        return -1.0_f32;
+    }
+    return x;
+}
+
+pub linear struct WasapiAudioStream {
+    pub active: bool;
+    pub broken: bool;
+    co_init: bool;
+    channels: u8;
+    buffer_frames: u32;
+    enumerator: u64;
+    device: u64;
+    audio_client: u64;
+    render_client: u64;
+}
+
+impl WasapiAudioStream {
+    pub fn empty() -> WasapiAudioStream @noalloc {
+        return WasapiAudioStream.{
+            active: false,
+            broken: false,
+            co_init: false,
+            channels: 2_u8,
+            buffer_frames: 0_u32,
+            enumerator: 0_u64,
+            device: 0_u64,
+            audio_client: 0_u64,
+            render_client: 0_u64,
+        };
+    }
+
+    pub fn open(sample_rate: u32, channels: u8, latency_ms: u32) -> ?WasapiAudioStream {
+        comptime if @target_os() == .Windows {
+            // CLSID_MMDeviceEnumerator {BCDE0395-E52F-467C-8E3D-C4579291692E}
+            let clsid_enum: [16]u8 = [
+                0x95_u8, 0x03_u8, 0xDE_u8, 0xBC_u8,
+                0x2F_u8, 0xE5_u8,
+                0x7C_u8, 0x46_u8,
+                0x8E_u8, 0x3D_u8, 0xC4_u8, 0x57_u8, 0x92_u8, 0x91_u8, 0x69_u8, 0x2E_u8,
+            ];
+            // IID_IMMDeviceEnumerator {A95664D2-9614-4F35-A746-DE8DB63617E6}
+            let iid_enum: [16]u8 = [
+                0xD2_u8, 0x64_u8, 0x56_u8, 0xA9_u8,
+                0x14_u8, 0x96_u8,
+                0x35_u8, 0x4F_u8,
+                0xA7_u8, 0x46_u8, 0xDE_u8, 0x8D_u8, 0xB6_u8, 0x36_u8, 0x17_u8, 0xE6_u8,
+            ];
+            // IID_IAudioClient {1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}
+            let iid_client: [16]u8 = [
+                0x4C_u8, 0xAD_u8, 0xB9_u8, 0x1C_u8,
+                0xFA_u8, 0xDB_u8,
+                0x32_u8, 0x4C_u8,
+                0xB1_u8, 0x78_u8, 0xC2_u8, 0xF5_u8, 0x68_u8, 0xA7_u8, 0x03_u8, 0xB2_u8,
+            ];
+            // IID_IAudioRenderClient {F294ACFC-3146-4483-A7BF-ADDCA7C260E2}
+            let iid_render: [16]u8 = [
+                0xFC_u8, 0xAC_u8, 0x94_u8, 0xF2_u8,
+                0x46_u8, 0x31_u8,
+                0x83_u8, 0x44_u8,
+                0xA7_u8, 0xBF_u8, 0xAD_u8, 0xDC_u8, 0xA7_u8, 0xC2_u8, 0x60_u8, 0xE2_u8,
+            ];
+
+            var co_hr: i32 = 0_i32;
+            raw {
+                co_hr = CoInitializeEx(0_u64, COINIT_MULTITHREADED);
+            }
+            if co_hr < 0_i32 && co_hr != RPC_E_CHANGED_MODE {
+                return null;
+            }
+            let did_co_init = co_hr >= 0_i32;
+
+            var p_enum: u64 = 0_u64;
+            var hr: i32 = 0_i32;
+            raw {
+                hr = CoCreateInstance(
+                    u8_slice_ptr(&clsid_enum),
+                    0_u64,
+                    CLSCTX_ALL,
+                    u8_slice_ptr(&iid_enum),
+                    &mut p_enum,
+                );
+            }
+            if hr < 0_i32 || p_enum == 0_u64 {
+                if did_co_init {
+                    raw { CoUninitialize(); }
+                }
+                return null;
+            }
+
+            // IMMDeviceEnumerator::GetDefaultAudioEndpoint (vtable[4])
+            var p_dev: u64 = 0_u64;
+            let fn_get_def = com_vtable_fn(p_enum, 4_usize);
+            if fn_get_def == 0_u64 || !hr_ok(dl.call_c4(fn_get_def, p_enum, E_RENDER, E_CONSOLE, u64_mut_ptr(&mut p_dev))) || p_dev == 0_u64 {
+                com_release(p_enum);
+                if did_co_init {
+                    raw { CoUninitialize(); }
+                }
+                return null;
+            }
+
+            // IMMDevice::Activate (vtable[3]) -> IAudioClient
+            var p_client: u64 = 0_u64;
+            let fn_act = com_vtable_fn(p_dev, 3_usize);
+            if fn_act == 0_u64
+                || !hr_ok(dl.call_c5(fn_act, p_dev, u8_slice_ptr(&iid_client), CLSCTX_ALL.widen.[u64](), 0_u64, u64_mut_ptr(&mut p_client)))
+                || p_client == 0_u64
+            {
+                com_release(p_dev);
+                com_release(p_enum);
+                if did_co_init {
+                    raw { CoUninitialize(); }
+                }
+                return null;
+            }
+
+            // Build WAVEFORMATEXTENSIBLE (40 bytes) for IEEE float32 PCM
+            var wfx: [40]u8 = [0_u8; 40];
+            let ch_u16 = channels.widen.[u16]();
+            let block_align: u16 = ch_u16 *% 4_u16;
+            let avg_bytes: u32 = sample_rate *% block_align.widen.[u32]();
+            let ch_mask: u32 = if channels == 1_u8 { 4_u32 } else { 3_u32 };
+            put_le_u16(&mut wfx, 0_usize, 0xFFFE_u16); // WAVE_FORMAT_EXTENSIBLE
+            put_le_u16(&mut wfx, 2_usize, ch_u16);
+            put_le_u32(&mut wfx, 4_usize, sample_rate);
+            put_le_u32(&mut wfx, 8_usize, avg_bytes);
+            put_le_u16(&mut wfx, 12_usize, block_align);
+            put_le_u16(&mut wfx, 14_usize, 32_u16); // wBitsPerSample
+            put_le_u16(&mut wfx, 16_usize, 22_u16); // cbSize
+            put_le_u16(&mut wfx, 18_usize, 32_u16); // wValidBitsPerSample
+            put_le_u32(&mut wfx, 20_usize, ch_mask);
+            // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {00000003-0000-0010-8000-00AA00389B71}
+            wfx[24_usize] = 0x03_u8;
+            wfx[25_usize] = 0x00_u8;
+            wfx[26_usize] = 0x00_u8;
+            wfx[27_usize] = 0x00_u8;
+            wfx[28_usize] = 0x00_u8;
+            wfx[29_usize] = 0x00_u8;
+            wfx[30_usize] = 0x10_u8;
+            wfx[31_usize] = 0x00_u8;
+            wfx[32_usize] = 0x80_u8;
+            wfx[33_usize] = 0x00_u8;
+            wfx[34_usize] = 0x00_u8;
+            wfx[35_usize] = 0xAA_u8;
+            wfx[36_usize] = 0x00_u8;
+            wfx[37_usize] = 0x38_u8;
+            wfx[38_usize] = 0x9B_u8;
+            wfx[39_usize] = 0x71_u8;
+
+            // Buffer duration in 100ns units (minimum 40ms for stable shared-mode playback)
+            let eff_lat_ms: u64 = if latency_ms < 40_u32 { 40_u64 } else { latency_ms.widen.[u64]() };
+            let hns_dur: u64 = eff_lat_ms *% 10000_u64;
+
+            // IAudioClient::Initialize (vtable[3])
+            let fn_init = com_vtable_fn(p_client, 3_usize);
+            var init_ok = false;
+            if fn_init != 0_u64 {
+                let flags1 = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                if hr_ok(dl.call_c7(fn_init, p_client, AUDCLNT_SHAREMODE_SHARED, flags1, hns_dur, 0_u64, u8_slice_ptr(&wfx), 0_u64)) {
+                    init_ok = true;
+                } else if hr_ok(dl.call_c7(fn_init, p_client, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, hns_dur, 0_u64, u8_slice_ptr(&wfx), 0_u64)) {
+                    init_ok = true;
+                } else if hr_ok(dl.call_c7(fn_init, p_client, AUDCLNT_SHAREMODE_SHARED, 0_u64, hns_dur, 0_u64, u8_slice_ptr(&wfx), 0_u64)) {
+                    init_ok = true;
+                }
+            }
+            if !init_ok {
+                com_release(p_client);
+                com_release(p_dev);
+                com_release(p_enum);
+                if did_co_init {
+                    raw { CoUninitialize(); }
+                }
+                return null;
+            }
+
+            // IAudioClient::GetBufferSize (vtable[4])
+            var buf_frames: u32 = 0_u32;
+            let fn_bufsz = com_vtable_fn(p_client, 4_usize);
+            if fn_bufsz == 0_u64 || !hr_ok(dl.call_c2(fn_bufsz, p_client, u32_mut_ptr(&mut buf_frames))) || buf_frames == 0_u32 {
+                com_release(p_client);
+                com_release(p_dev);
+                com_release(p_enum);
+                if did_co_init {
+                    raw { CoUninitialize(); }
+                }
+                return null;
+            }
+
+            // IAudioClient::GetService (vtable[14]) -> IAudioRenderClient
+            var p_render: u64 = 0_u64;
+            let fn_svc = com_vtable_fn(p_client, 14_usize);
+            if fn_svc == 0_u64
+                || !hr_ok(dl.call_c3(fn_svc, p_client, u8_slice_ptr(&iid_render), u64_mut_ptr(&mut p_render)))
+                || p_render == 0_u64
+            {
+                com_release(p_client);
+                com_release(p_dev);
+                com_release(p_enum);
+                if did_co_init {
+                    raw { CoUninitialize(); }
+                }
+                return null;
+            }
+
+            // IAudioClient::Start (vtable[10])
+            let fn_start = com_vtable_fn(p_client, 10_usize);
+            if fn_start == 0_u64 || !hr_ok(dl.call_c1(fn_start, p_client)) {
+                com_release(p_render);
+                com_release(p_client);
+                com_release(p_dev);
+                com_release(p_enum);
+                if did_co_init {
+                    raw { CoUninitialize(); }
+                }
+                return null;
+            }
+
+            return WasapiAudioStream.{
+                active: true,
+                broken: false,
+                co_init: did_co_init,
+                channels: channels,
+                buffer_frames: buf_frames,
+                enumerator: p_enum,
+                device: p_dev,
+                audio_client: p_client,
+                render_client: p_render,
+            };
+        } else {
+            _ = sample_rate;
+            _ = channels;
+            _ = latency_ms;
+            return null;
+        }
+    }
+
+    pub fn write_f32(self: *mut Self, samples: *[f32]) -> usize @noalloc {
+        comptime if @target_os() == .Windows {
+            if !self.active || self.broken || self.audio_client == 0_u64 || self.render_client == 0_u64 {
+                return 0_usize;
+            }
+            let ch = self.channels.widen.[usize]();
+            if ch == 0_usize {
+                return 0_usize;
+            }
+            let total_frames = samples.len / ch;
+            if total_frames == 0_usize {
+                return 0_usize;
+            }
+
+            let fn_pad = com_vtable_fn(self.audio_client, 6_usize);
+            let fn_get = com_vtable_fn(self.render_client, 3_usize);
+            let fn_rel = com_vtable_fn(self.render_client, 4_usize);
+            if fn_pad == 0_u64 || fn_get == 0_u64 || fn_rel == 0_u64 {
+                self.broken = true;
+                return 0_usize;
+            }
+
+            var written: usize = 0_usize;
+            var waits: u32 = 0_u32;
+            while written < total_frames {
+                var padding: u32 = 0_u32;
+                if !hr_ok(dl.call_c2(fn_pad, self.audio_client, u32_mut_ptr(&mut padding))) {
+                    self.broken = true;
+                    return written;
+                }
+                if padding >= self.buffer_frames {
+                    if waits >= 120_u32 {
+                        return written;
+                    }
+                    waits = waits +% 1_u32;
+                    raw { Sleep(1_u32); }
+                    continue;
+                }
+                let avail = (self.buffer_frames - padding).widen.[usize]();
+                let rem = total_frames - written;
+                let take = if rem < avail { rem } else { avail };
+                var dst_ptr: u64 = 0_u64;
+                if !hr_ok(dl.call_c3(fn_get, self.render_client, take.widen.[u64](), u64_mut_ptr(&mut dst_ptr))) || dst_ptr == 0_u64 {
+                    self.broken = true;
+                    return written;
+                }
+                let sample_count = take *% ch;
+                let src_base = written *% ch;
+                raw {
+                    var si: usize = 0_usize;
+                    while si < sample_count {
+                        let sidx = src_base +% si;
+                        let val = if sidx < samples.len { clamp_f32_sample(samples[sidx]) } else { 0.0_f32 };
+                        let p = rawptr_mut.[f32].from_usize((dst_ptr +% (si *% 4_usize).widen.[u64]()).trunc.[usize]());
+                        p.* = val;
+                        si = si +% 1_usize;
+                    }
+                }
+                if !hr_ok(dl.call_c3(fn_rel, self.render_client, take.widen.[u64](), 0_u64)) {
+                    self.broken = true;
+                    return written;
+                }
+                written = written +% take;
+            }
+            return written;
+        } else {
+            _ = self;
+            _ = samples;
+            return 0_usize;
+        }
+    }
+
+    pub fn flush(self: *mut Self) @noalloc {
+        comptime if @target_os() == .Windows {
+            if !self.active || self.audio_client == 0_u64 {
+                return;
+            }
+            let fn_stop = com_vtable_fn(self.audio_client, 11_usize);
+            let fn_reset = com_vtable_fn(self.audio_client, 12_usize);
+            let fn_start = com_vtable_fn(self.audio_client, 10_usize);
+            if fn_stop != 0_u64 { _ = dl.call_c1(fn_stop, self.audio_client); }
+            if fn_reset != 0_u64 { _ = dl.call_c1(fn_reset, self.audio_client); }
+            if fn_start != 0_u64 { _ = dl.call_c1(fn_start, self.audio_client); }
+        } else {
+            _ = self;
+        }
+    }
+
+    pub fn drain(self: *mut Self) @noalloc {
+        comptime if @target_os() == .Windows {
+            if !self.active || self.audio_client == 0_u64 {
+                return;
+            }
+            let fn_pad = com_vtable_fn(self.audio_client, 6_usize);
+            if fn_pad == 0_u64 {
+                return;
+            }
+            var tries: u32 = 0_u32;
+            while tries < 200_u32 {
+                var padding: u32 = 0_u32;
+                if !hr_ok(dl.call_c2(fn_pad, self.audio_client, u32_mut_ptr(&mut padding))) || padding == 0_u32 {
+                    break;
+                }
+                raw { Sleep(1_u32); }
+                tries = tries +% 1_u32;
+            }
+        } else {
+            _ = self;
+        }
+    }
+
+    pub fn close(self: WasapiAudioStream) {
+        let WasapiAudioStream.{
+            active,
+            broken: _,
+            co_init,
+            channels: _,
+            buffer_frames: _,
+            enumerator,
+            device,
+            audio_client,
+            render_client,
+        } = self;
+        comptime if @target_os() == .Windows {
+            if active && audio_client != 0_u64 {
+                let fn_stop = com_vtable_fn(audio_client, 11_usize);
+                if fn_stop != 0_u64 {
+                    _ = dl.call_c1(fn_stop, audio_client);
+                }
+            }
+            com_release(render_client);
+            com_release(audio_client);
+            com_release(device);
+            com_release(enumerator);
+            if co_init {
+                raw { CoUninitialize(); }
+            }
+        } else {
+            _ = active;
+            _ = co_init;
+            _ = enumerator;
+            _ = device;
+            _ = audio_client;
+            _ = render_client;
+        }
+    }
+}
