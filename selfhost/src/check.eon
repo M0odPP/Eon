@@ -4964,6 +4964,293 @@ impl Checker {
         return t;
     }
 
+    /// Walk an untaken `comptime if` branch solely to mark referenced outer locals and
+    /// module-level private functions/imports as used (`ZM-01`) without typechecking target-specific code.
+    fn mark_skipped_sym(self: *mut Self, sym: u32) {
+        if sym == span.SYM_EMPTY {
+            return;
+        }
+        if let lid = self.lookup_local(sym) {
+            if let l = self.st.locals.get_mut(lid.widen.[usize]()) {
+                l.used = true;
+                l.mutated = true;
+            }
+            return;
+        }
+        self.prog.mark_module_binding_used(self.mod_id, sym);
+    }
+
+    @recursive
+    fn mark_skipped_body(self: *mut Self, arena: *ast.AstArena, bk: ast.BodyKind, bid: u32) {
+        if bid == ast.NONE_ID {
+            return;
+        }
+        if bk == .Block {
+            self.mark_skipped_comptime_block(arena, bid);
+        } else if bk == .Expr {
+            self.mark_skipped_comptime_expr(arena, bid);
+        } else if bk == .Jump {
+            if let j = arena.get_jump(bid) {
+                if j.value != ast.NONE_ID {
+                    self.mark_skipped_comptime_expr(arena, j.value);
+                }
+            }
+        }
+    }
+
+    @recursive
+    fn mark_skipped_comptime_if(self: *mut Self, arena: *ast.AstArena, if_id: u32) {
+        let data = arena.get_if(if_id) orelse { return; };
+        if data.cond_expr != ast.NONE_ID {
+            self.mark_skipped_comptime_expr(arena, data.cond_expr);
+        }
+        self.mark_skipped_comptime_block(arena, data.then_block);
+        if data.else_kind == .Block {
+            self.mark_skipped_comptime_block(arena, data.else_id);
+        } else if data.else_kind == .If {
+            self.mark_skipped_comptime_if(arena, data.else_id);
+        }
+    }
+
+    @recursive
+    fn mark_skipped_comptime_block(self: *mut Self, arena: *ast.AstArena, block_id: u32) {
+        let blk = arena.get_block(block_id) orelse { return; };
+        let stmts = arena.stmt_list_range(blk.stmts);
+        var i: usize = 0_usize;
+        while i < stmts.len {
+            self.mark_skipped_comptime_stmt(arena, stmts[i]);
+            i = i +% 1_usize;
+        }
+        if blk.tail_expr != ast.NONE_ID {
+            self.mark_skipped_comptime_expr(arena, blk.tail_expr);
+        }
+    }
+
+    @recursive
+    fn mark_skipped_comptime_gargs(self: *mut Self, arena: *ast.AstArena, range: ast.IdRange) {
+        let gargs = arena.generic_args_range(range);
+        var i: usize = 0_usize;
+        while i < gargs.len {
+            let ga = gargs[i];
+            if ga.kind == .Type {
+                if ga.node_id != ast.NONE_ID {
+                    self.mark_skipped_comptime_type(arena, ga.node_id);
+                }
+            } else if ga.kind == .Expr {
+                if ga.node_id != ast.NONE_ID {
+                    self.mark_skipped_comptime_expr(arena, ga.node_id);
+                }
+            } else {
+                let segs = arena.idents_range(ga.segs);
+                if segs.len > 0_usize {
+                    self.mark_skipped_sym(segs[0_usize].sym);
+                }
+            }
+            i = i +% 1_usize;
+        }
+    }
+
+    @recursive
+    fn mark_skipped_comptime_type(self: *mut Self, arena: *ast.AstArena, type_id: u32) {
+        let te = arena.get_type(type_id) orelse { return; };
+        let k = te.kind;
+        if k == .Optional || k == .Borrow {
+            if te.primary != ast.NONE_ID {
+                self.mark_skipped_comptime_type(arena, te.primary);
+            }
+        } else if k == .Array {
+            if te.primary != ast.NONE_ID {
+                self.mark_skipped_comptime_type(arena, te.primary);
+            }
+            if te.aux != ast.NONE_ID {
+                self.mark_skipped_comptime_expr(arena, te.aux);
+            }
+        } else if k == .Path || k == .Dyn {
+            let segs = arena.idents_range(te.list);
+            if segs.len > 0_usize {
+                self.mark_skipped_sym(segs[0_usize].sym);
+            }
+            self.mark_skipped_comptime_gargs(arena, te.list2);
+        } else if k == .Tuple || k == .FnPtr || k == .ErrorUnion {
+            if te.primary != ast.NONE_ID {
+                self.mark_skipped_comptime_type(arena, te.primary);
+            }
+            let ts = arena.type_list_range(te.list);
+            var i: usize = 0_usize;
+            while i < ts.len {
+                self.mark_skipped_comptime_type(arena, ts[i]);
+                i = i +% 1_usize;
+            }
+        } else if k == .InlineStruct {
+            let fs = arena.fields_range(te.list);
+            var i: usize = 0_usize;
+            while i < fs.len {
+                self.mark_skipped_comptime_type(arena, fs[i].ty);
+                i = i +% 1_usize;
+            }
+        }
+    }
+
+    @recursive
+    fn mark_skipped_comptime_stmt(self: *mut Self, arena: *ast.AstArena, stmt_id: u32) {
+        let s = arena.get_stmt(stmt_id) orelse { return; };
+        let k = s.kind;
+        if k == .Let || k == .Var {
+            if s.b != ast.NONE_ID {
+                self.mark_skipped_comptime_type(arena, s.b);
+            }
+            if s.c != ast.NONE_ID {
+                self.mark_skipped_comptime_expr(arena, s.c);
+            }
+        } else if k == .Const {
+            if let c = arena.get_const_decl(s.a) {
+                if c.ty != ast.NONE_ID {
+                    self.mark_skipped_comptime_type(arena, c.ty);
+                }
+                if c.value != ast.NONE_ID {
+                    self.mark_skipped_comptime_expr(arena, c.value);
+                }
+            }
+        } else if k == .Defer || k == .Errdefer {
+            self.mark_skipped_body(arena, s.body_kind, s.a);
+        } else if k == .Jump {
+            if let j = arena.get_jump(s.a) {
+                if j.value != ast.NONE_ID {
+                    self.mark_skipped_comptime_expr(arena, j.value);
+                }
+            }
+        } else if k == .If {
+            self.mark_skipped_comptime_if(arena, s.a);
+        } else if k == .Match {
+            if s.a != ast.NONE_ID {
+                self.mark_skipped_comptime_expr(arena, s.a);
+            }
+            let arms = arena.match_arms_range(s.list);
+            var i: usize = 0_usize;
+            while i < arms.len {
+                if arms[i].guard != ast.NONE_ID {
+                    self.mark_skipped_comptime_expr(arena, arms[i].guard);
+                }
+                self.mark_skipped_body(arena, arms[i].body_kind, arms[i].body_id);
+                i = i +% 1_usize;
+            }
+        } else if k == .While {
+            if s.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, s.a); }
+            if s.b != ast.NONE_ID { self.mark_skipped_comptime_block(arena, s.b); }
+        } else if k == .For || k == .ParFor {
+            if s.c != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, s.c); }
+            if s.has_range && s.d != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, s.d); }
+            if s.b != ast.NONE_ID { self.mark_skipped_comptime_block(arena, s.b); }
+        } else if k == .Loop || k == .ComptimeBlock || k == .RawBlock {
+            if s.a != ast.NONE_ID { self.mark_skipped_comptime_block(arena, s.a); }
+        } else if k == .Assign {
+            if s.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, s.a); }
+            if s.b != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, s.b); }
+        } else if k == .Discard || k == .Expr {
+            if s.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, s.a); }
+        }
+    }
+
+    @recursive
+    fn mark_skipped_comptime_expr(self: *mut Self, arena: *ast.AstArena, expr_id: u32) {
+        let e = arena.get_expr(expr_id) orelse { return; };
+        let k = e.kind;
+        if k == .Ident {
+            self.mark_skipped_sym(e.a);
+        } else if k == .SelfVal {
+            if let ssym = self.interner.lookup("self".as_bytes()) {
+                self.mark_skipped_sym(ssym);
+            }
+        } else if k == .NamedStructLit {
+            if e.a != ast.NONE_ID {
+                self.mark_skipped_comptime_expr(arena, e.a);
+            }
+            let flds = arena.field_inits_range(e.list);
+            var fi: usize = 0_usize;
+            while fi < flds.len {
+                self.mark_skipped_comptime_expr(arena, flds[fi].value);
+                fi = fi +% 1_usize;
+            }
+        } else if k == .AnonStructLit {
+            let flds = arena.field_inits_range(e.list);
+            var fi: usize = 0_usize;
+            while fi < flds.len {
+                self.mark_skipped_comptime_expr(arena, flds[fi].value);
+                fi = fi +% 1_usize;
+            }
+        } else if k == .ArrayLit || k == .Tuple {
+            let es = arena.expr_list_range(e.list);
+            var i: usize = 0_usize;
+            while i < es.len {
+                self.mark_skipped_comptime_expr(arena, es[i]);
+                i = i +% 1_usize;
+            }
+        } else if k == .ArrayRepeat || k == .Binary || k == .Index {
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.a); }
+            if e.b != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.b); }
+        } else if k == .Paren || k == .Unary || k == .Deref || k == .Field || k == .ComptimeExpr || k == .Is {
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.a); }
+        } else if k == .GenericApply {
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.a); }
+            self.mark_skipped_comptime_gargs(arena, e.list);
+        } else if k == .Builtin {
+            self.mark_skipped_comptime_gargs(arena, e.list);
+        } else if k == .Slice {
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.a); }
+            if e.b != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.b); }
+            if e.c != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.c); }
+        } else if k == .Call {
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.a); }
+            let args = arena.expr_list_range(e.list);
+            var i: usize = 0_usize;
+            while i < args.len {
+                self.mark_skipped_comptime_expr(arena, args[i]);
+                i = i +% 1_usize;
+            }
+        } else if k == .Orelse || k == .Catch {
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.a); }
+            self.mark_skipped_body(arena, e.body_kind, e.b);
+        } else if k == .Closure {
+            let ps = arena.params_range(e.list);
+            var pi: usize = 0_usize;
+            while pi < ps.len {
+                if ps[pi].ty != ast.NONE_ID {
+                    self.mark_skipped_comptime_type(arena, ps[pi].ty);
+                }
+                pi = pi +% 1_usize;
+            }
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_block(arena, e.a); }
+        } else if k == .If {
+            self.mark_skipped_comptime_if(arena, e.a);
+        } else if k == .Match {
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_expr(arena, e.a); }
+            let arms = arena.match_arms_range(e.list);
+            var i: usize = 0_usize;
+            while i < arms.len {
+                if arms[i].guard != ast.NONE_ID {
+                    self.mark_skipped_comptime_expr(arena, arms[i].guard);
+                }
+                self.mark_skipped_body(arena, arms[i].body_kind, arms[i].body_id);
+                i = i +% 1_usize;
+            }
+        } else if k == .Loop || k == .ComptimeBlock {
+            if e.a != ast.NONE_ID { self.mark_skipped_comptime_block(arena, e.a); }
+        } else if k == .Asm {
+            let ops = arena.asm_ops_range(e.list2);
+            var i: usize = 0_usize;
+            while i < ops.len {
+                if ops[i].kind == .Named {
+                    if ops[i].arg != ast.NONE_ID {
+                        self.mark_skipped_comptime_expr(arena, ops[i].arg);
+                    }
+                } else if ops[i].expr != ast.NONE_ID {
+                    self.mark_skipped_comptime_expr(arena, ops[i].expr);
+                }
+                i = i +% 1_usize;
+            }
+        }
+    }
+
     @recursive
     fn check_comptime_if(
         self: *mut Self,
@@ -4996,11 +5283,19 @@ impl Checker {
         try self.table.set_comptime_branch(self.alloc, if_id, taken);
         var res = CheckBlockRes.{ ty: types.TY_VOID, diverged: false };
         if taken {
+            if data.else_kind == .Block {
+                self.mark_skipped_comptime_block(arena, data.else_id);
+            } else if data.else_kind == .If {
+                self.mark_skipped_comptime_if(arena, data.else_id);
+            }
             res = try self.check_block_expr(arena, data.then_block, expected);
-        } else if data.else_kind == .Block {
-            res = try self.check_block_expr(arena, data.else_id, expected);
-        } else if data.else_kind == .If {
-            res = try self.check_if(arena, data.else_id, expected);
+        } else {
+            self.mark_skipped_comptime_block(arena, data.then_block);
+            if data.else_kind == .Block {
+                res = try self.check_block_expr(arena, data.else_id, expected);
+            } else if data.else_kind == .If {
+                res = try self.check_if(arena, data.else_id, expected);
+            }
         }
         try self.pop_scope();
         return res;
