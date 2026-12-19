@@ -4,46 +4,64 @@ import core.col;
 import core.str;
 
 // ---------------------------------------------------------------------------
-// Canonical, comment-preserving, idempotent Eon source formatter (`eonc fmt`)
+// Source formatter behind `eon fmt` and the language server.
+//
+// It works line by line: it sets the indentation and the spaces between tokens,
+// removes surplus blank lines, and never joins or splits lines. Two or more
+// spaces in a row are kept, so that columns and trailing comments stay aligned.
 // ---------------------------------------------------------------------------
 
 enum FmtTokKind : u8 {
-    Word = 0,       // identifier, keyword, number literal
-    Str = 1,        // string / raw string / byte string / char literal
-    Comment = 2,    // // ... or /* ... */
-    LParen = 3,     // (
-    RParen = 4,     // )
-    LBracket = 5,   // [
-    RBracket = 6,   // ]
-    LBrace = 7,     // {
-    RBrace = 8,     // }
-    Comma = 9,      // ,
-    Semi = 10,      // ;
-    Colon = 11,     // :
-    DoubleColon = 12, // ::
-    Dot = 13,       // .
-    DotBrace = 14,  // .{
-    DotStar = 15,   // .*
-    DotBracket = 16,// .[
-    Range = 17,     // .. or ..=
-    Arrow = 18,     // ->
-    FatArrow = 19,  // =>
-    At = 20,        // @
-    Question = 21,  // ?
-    Bang = 22,      // !
-    Tilde = 23,     // ~
-    Amp = 24,       // &
-    Star = 25,      // *
-    Minus = 26,     // -
-    BinOp = 27,     // +, /, %, +%, -%, *%, +?, ==, !=, <=, >=, &&, ||, =, +=, etc.
-    Label = 28,     // 'outer
-    Other = 29,
+    Word = 0,         // identifier or keyword
+    Num = 1,          // number literal
+    Str = 2,          // string, raw string, byte string or character literal
+    Comment = 3,      // `//` or `/* */`
+    LParen = 4,
+    RParen = 5,
+    LBracket = 6,
+    RBracket = 7,
+    LBrace = 8,
+    RBrace = 9,
+    Comma = 10,
+    Semi = 11,
+    Colon = 12,
+    DoubleColon = 13,
+    Dot = 14,
+    DotBrace = 15,    // `.{`
+    DotStar = 16,     // `.*`
+    DotBracket = 17,  // `.[`
+    Range = 18,       // `..` or `..=`
+    Arrow = 19,       // `->`
+    FatArrow = 20,    // `=>`
+    At = 21,
+    Question = 22,
+    Bang = 23,
+    Tilde = 24,
+    Amp = 25,
+    Star = 26,
+    Minus = 27,
+    Pipe = 28,
+    BinOp = 29,       // every other operator, such as `+%`, `==` or `&&`
+    Label = 30,       // `'outer`
+    RawLine = 31,     // a line of a raw string, `\\` up to the end of the line
+    Other = 32,
 }
 
 struct FmtTok {
     kind: FmtTokKind;
     start: usize;
     end: usize;
+}
+
+/// An open bracket.
+struct FmtScope {
+    indent: usize;      // indentation of the line that opened it
+    attach: usize;      // indentation for a block that follows its closing bracket
+    wrap_deeper: bool;  // an expression that wraps inside it gets one more level
+}
+
+fn is_byte_at(src: *[u8], i: usize, b: u8) -> bool {
+    return i < src.len && src[i] == b;
 }
 
 fn is_ws(b: u8) -> bool {
@@ -69,10 +87,8 @@ fn tok_bytes_eq(src: *[u8], t: *FmtTok, lit: *str) -> bool {
     return str.bytes_eq(sl, lit.as_bytes());
 }
 
-fn is_space_after_kw(src: *[u8], t: *FmtTok) -> bool {
-    if t.kind != .Word {
-        return false;
-    }
+/// Reserved words that cannot end a value. `self`, `true`, `null` and similar words can, so they are not listed.
+fn is_keyword_text(src: *[u8], t: *FmtTok) -> bool {
     return tok_bytes_eq(src, t, "if")
         || tok_bytes_eq(src, t, "else")
         || tok_bytes_eq(src, t, "while")
@@ -122,194 +138,185 @@ fn is_space_after_kw(src: *[u8], t: *FmtTok) -> bool {
         || tok_bytes_eq(src, t, "dyn");
 }
 
-fn is_prefix_prev(k: FmtTokKind) -> bool {
-    return k == .LParen
-        || k == .LBracket
-        || k == .LBrace
-        || k == .Comma
-        || k == .Semi
-        || k == .Colon
-        || k == .Arrow
-        || k == .FatArrow
-        || k == .BinOp
-        || k == .Bang
-        || k == .Tilde
-        || k == .Amp
-        || k == .Star
-        || k == .Minus
-        || k == .Question
-        || k == .Range
-        || k == .DotBrace;
+fn is_digit_at(src: *[u8], i: usize, hex: bool) -> bool {
+    if i >= src.len {
+        return false;
+    }
+    let b = src[i];
+    return is_digit(b) || (hex && ((b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')));
 }
 
-fn is_word_or_val(k: FmtTokKind) -> bool {
-    return k == .Word || k == .Str || k == .RParen || k == .RBracket || k == .RBrace || k == .DotStar;
+/// End of the digits and `_` separators that start at `start`.
+fn scan_digits(src: *[u8], start: usize, hex: bool) -> usize {
+    var p = start;
+    while is_digit_at(src, p, hex) || is_byte_at(src, p, b'_') {
+        p = p +% 1_usize;
+    }
+    return p;
 }
 
+/// End of the identifier characters that start at `start`.
+fn scan_ident(src: *[u8], start: usize) -> usize {
+    var p = start;
+    while p < src.len && is_ident_cont(src[p]) {
+        p = p +% 1_usize;
+    }
+    return p;
+}
+
+/// End of the number at `start`, such as `1_000_u32`, `1.5e-3_f64` or `0x1.fp+3`.
+fn scan_number(src: *[u8], start: usize) -> usize {
+    let hex = is_byte_at(src, start, b'0') && is_byte_at(src, start +% 1_usize, b'x');
+    var p = scan_digits(src, if hex { start +% 2_usize } else { start }, hex);
+    if is_byte_at(src, p, b'.') && is_digit_at(src, p +% 1_usize, hex) {
+        p = scan_digits(src, p +% 1_usize, hex);
+    }
+    let has_exponent = if hex {
+        is_byte_at(src, p, b'p') || is_byte_at(src, p, b'P')
+    } else {
+        is_byte_at(src, p, b'e') || is_byte_at(src, p, b'E')
+    };
+    if has_exponent {
+        p = p +% 1_usize;
+        if is_byte_at(src, p, b'+') || is_byte_at(src, p, b'-') {
+            p = p +% 1_usize;
+        }
+    }
+    return scan_ident(src, p);
+}
+
+/// End of a literal that closes with `quote`. `start` is the position after the opening quote.
+fn scan_quoted(src: *[u8], start: usize, line_end: usize, quote: u8) -> usize {
+    var p = start;
+    while p < line_end {
+        if is_byte_at(src, p, b'\\') {
+            p = p +% 2_usize;
+            continue;
+        }
+        p = p +% 1_usize;
+        if is_byte_at(src, p -% 1_usize, quote) {
+            return p;
+        }
+    }
+    return line_end;
+}
+
+/// Where a block comment stops on a line, and how many comments are still open there.
+struct FmtCommentEnd {
+    pos: usize;
+    depth: usize;
+}
+
+/// Scans a block comment up to its end or the end of the line, whichever comes first. Block comments nest.
+fn scan_block_comment(src: *[u8], start: usize, line_end: usize, open: usize) -> FmtCommentEnd {
+    var p = start;
+    var depth = open;
+    while p < line_end {
+        if is_byte_at(src, p, b'/') && is_byte_at(src, p +% 1_usize, b'*') {
+            depth = depth +% 1_usize;
+            p = p +% 2_usize;
+        } else if is_byte_at(src, p, b'*') && is_byte_at(src, p +% 1_usize, b'/') {
+            depth = depth -| 1_usize;
+            p = p +% 2_usize;
+            if depth == 0_usize {
+                break;
+            }
+        } else {
+            p = p +% 1_usize;
+        }
+    }
+    return FmtCommentEnd.{ pos: p, depth: depth };
+}
+
+/// Position after the last character of `src[start..end]` that is not a space.
+fn trim_end(src: *[u8], start: usize, end: usize) -> usize {
+    var e = end;
+    while e > start {
+        let i = e - 1_usize;
+        if i < src.len && is_ws(src[i]) {
+            e = i;
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
+/// Splits one line into tokens. `open_comments` is the number of block comments open at the start of the line;
+/// the result is their number at its end.
 fn tokenize_line(
     alloc: *mut AllocCap,
     src: *[u8],
     line_start: usize,
     line_end: usize,
-    in_block_comment: *mut bool,
+    open_comments: usize,
     out: *mut col.DynBuf[FmtTok],
-) -> !OutOfMemory {
+) -> usize ! OutOfMemory {
     out.clear();
+    var depth = open_comments;
     var p = line_start;
     while p < line_end && p < src.len {
-        if in_block_comment.* {
-            let cs = p;
-            while p < line_end && p < src.len {
-                if src[p] == b'*' && p +% 1_usize < line_end && p +% 1_usize < src.len && src[p +% 1_usize] == b'/' {
-                    p = p +% 2_usize;
-                    in_block_comment.* = false;
-                    break;
-                }
-                p = p +% 1_usize;
-            }
-            try out.push(alloc, FmtTok.{ kind: .Comment, start: cs, end: p });
+        let ch = src[p];
+        if depth > 0_usize || (ch == b'/' && is_byte_at(src, p +% 1_usize, b'*')) {
+            let c = scan_block_comment(src, p, line_end, depth);
+            try out.push(alloc, FmtTok.{ kind: .Comment, start: p, end: c.pos });
+            p = c.pos;
+            depth = c.depth;
             continue;
         }
-        let ch = src[p];
         if is_ws(ch) {
             p = p +% 1_usize;
             continue;
         }
-        // Line comment `// ...`
-        if ch == b'/' && p +% 1_usize < line_end && p +% 1_usize < src.len && src[p +% 1_usize] == b'/' {
-            var ce = line_end;
-            while ce > p {
-                let c1 = ce - 1_usize;
-                if c1 < src.len && is_ws(src[c1]) {
-                    ce = c1;
-                } else {
-                    break;
-                }
-            }
-            try out.push(alloc, FmtTok.{ kind: .Comment, start: p, end: ce });
+        if ch == b'/' && is_byte_at(src, p +% 1_usize, b'/') {
+            try out.push(alloc, FmtTok.{ kind: .Comment, start: p, end: trim_end(src, p, line_end) });
             break;
         }
-        // Block comment `/* ... */`
-        if ch == b'/' && p +% 1_usize < line_end && p +% 1_usize < src.len && src[p +% 1_usize] == b'*' {
-            let cs = p;
-            p = p +% 2_usize;
-            in_block_comment.* = true;
-            while p < line_end && p < src.len {
-                if src[p] == b'*' && p +% 1_usize < line_end && p +% 1_usize < src.len && src[p +% 1_usize] == b'/' {
-                    p = p +% 2_usize;
-                    in_block_comment.* = false;
-                    break;
-                }
-                p = p +% 1_usize;
-            }
-            try out.push(alloc, FmtTok.{ kind: .Comment, start: cs, end: p });
-            continue;
+        if ch == b'\\' && is_byte_at(src, p +% 1_usize, b'\\') {
+            // Spaces at the end of a raw string line are part of the string.
+            try out.push(alloc, FmtTok.{ kind: .RawLine, start: p, end: line_end });
+            break;
         }
-        // Raw string `r"..."` or byte string `b"..."` or byte char `b'...'`
-        if (ch == b'r' || ch == b'b') && p +% 1_usize < line_end && p +% 1_usize < src.len {
-            let nx = src[p +% 1_usize];
-            if nx == b'"' || (ch == b'b' && nx == b'\'') {
-                let ss = p;
-                let quote = nx;
-                p = p +% 2_usize;
-                while p < line_end && p < src.len {
-                    let c2 = src[p];
-                    if ch == b'b' && c2 == b'\\' && p +% 1_usize < line_end {
-                        p = p +% 2_usize;
-                        continue;
-                    }
-                    p = p +% 1_usize;
-                    if c2 == quote {
-                        break;
-                    }
-                }
-                try out.push(alloc, FmtTok.{ kind: .Str, start: ss, end: p });
-                continue;
-            }
-        }
-        // Double-quoted string literal
         if ch == b'"' {
-            let ss = p;
-            p = p +% 1_usize;
-            while p < line_end && p < src.len {
-                let c2 = src[p];
-                if c2 == b'\\' && p +% 1_usize < line_end {
-                    p = p +% 2_usize;
-                    continue;
-                }
-                p = p +% 1_usize;
-                if c2 == b'"' {
-                    break;
-                }
-            }
-            try out.push(alloc, FmtTok.{ kind: .Str, start: ss, end: p });
+            let e = scan_quoted(src, p +% 1_usize, line_end, b'"');
+            try out.push(alloc, FmtTok.{ kind: .Str, start: p, end: e });
+            p = e;
             continue;
         }
-        // Char literal or loop label `'outer`
+        if ch == b'b' && (is_byte_at(src, p +% 1_usize, b'"') || is_byte_at(src, p +% 1_usize, b'\'')) {
+            let quote: u8 = if is_byte_at(src, p +% 1_usize, b'"') { b'"' } else { b'\'' };
+            let e = scan_quoted(src, p +% 2_usize, line_end, quote);
+            try out.push(alloc, FmtTok.{ kind: .Str, start: p, end: e });
+            p = e;
+            continue;
+        }
         if ch == b'\'' {
-            let ss = p;
-            // Detect char literal: `'x'` or `'\n'` or `'\xNN'`
-            var is_char = false;
-            if p +% 2_usize < line_end && p +% 2_usize < src.len && src[p +% 1_usize] != b'\\' && src[p +% 2_usize] == b'\'' {
-                is_char = true;
-                p = p +% 3_usize;
-            } else if p +% 1_usize < line_end && p +% 1_usize < src.len && src[p +% 1_usize] == b'\\' {
-                is_char = true;
-                p = p +% 2_usize;
-                while p < line_end && p < src.len {
-                    let c2 = src[p];
-                    p = p +% 1_usize;
-                    if c2 == b'\'' {
-                        break;
-                    }
-                }
+            // A character literal such as `'x'` or `'\n'`, or a loop label such as `'outer`.
+            let name_end = scan_ident(src, p +% 1_usize);
+            if name_end > p +% 1_usize && !is_byte_at(src, name_end, b'\'') {
+                try out.push(alloc, FmtTok.{ kind: .Label, start: p, end: name_end });
+                p = name_end;
             } else {
-                p = p +% 1_usize;
-                while p < line_end && p < src.len && is_ident_cont(src[p]) {
-                    p = p +% 1_usize;
-                }
+                let empty = is_byte_at(src, p +% 1_usize, b'\'');
+                let e = if empty { p +% 2_usize } else { scan_quoted(src, p +% 1_usize, line_end, b'\'') };
+                try out.push(alloc, FmtTok.{ kind: .Str, start: p, end: e });
+                p = e;
             }
-            let fk: FmtTokKind = if is_char { .Str } else { .Label };
-            try out.push(alloc, FmtTok.{ kind: fk, start: ss, end: p });
             continue;
         }
-        // Identifier / keyword
         if is_ident_start(ch) {
-            let ws = p;
-            p = p +% 1_usize;
-            while p < line_end && p < src.len && is_ident_cont(src[p]) {
-                p = p +% 1_usize;
-            }
-            try out.push(alloc, FmtTok.{ kind: .Word, start: ws, end: p });
+            let e = scan_ident(src, p);
+            try out.push(alloc, FmtTok.{ kind: .Word, start: p, end: e });
+            p = e;
             continue;
         }
-        // Numeric literal (including hex, bin, float `1.5e-3_f64`)
         if is_digit(ch) {
-            let ns = p;
-            p = p +% 1_usize;
-            while p < line_end && p < src.len {
-                let c2 = src[p];
-                if is_ident_cont(c2) {
-                    if (c2 == b'e' || c2 == b'E') && p +% 1_usize < line_end && p +% 1_usize < src.len {
-                        let c3 = src[p +% 1_usize];
-                        if c3 == b'+' || c3 == b'-' {
-                            p = p +% 2_usize;
-                            continue;
-                        }
-                    }
-                    p = p +% 1_usize;
-                    continue;
-                }
-                if c2 == b'.' && p +% 1_usize < line_end && p +% 1_usize < src.len && is_digit(src[p +% 1_usize]) {
-                    p = p +% 1_usize;
-                    continue;
-                }
-                break;
-            }
-            try out.push(alloc, FmtTok.{ kind: .Word, start: ns, end: p });
+            let e = scan_number(src, p);
+            try out.push(alloc, FmtTok.{ kind: .Num, start: p, end: e });
+            p = e;
             continue;
         }
-        // Multi-character operators & punctuation
+        // Operators and punctuation
         let rem = line_end - p;
         let next1: u8 = if rem >= 2_usize && p +% 1_usize < src.len { src[p +% 1_usize] } else { 0_u8 };
         let next2: u8 = if rem >= 3_usize && p +% 2_usize < src.len { src[p +% 2_usize] } else { 0_u8 };
@@ -399,145 +406,351 @@ fn tokenize_line(
         else if ch == b'&' { k = .Amp; }
         else if ch == b'*' { k = .Star; }
         else if ch == b'-' { k = .Minus; }
-        else if ch == b'+' || ch == b'/' || ch == b'%' || ch == b'=' || ch == b'<' || ch == b'>' || ch == b'|' || ch == b'^' {
+        else if ch == b'|' { k = .Pipe; }
+        else if ch == b'+' || ch == b'/' || ch == b'%' || ch == b'=' || ch == b'<' || ch == b'>' || ch == b'^' {
             k = .BinOp;
         }
         try out.push(alloc, FmtTok.{ kind: k, start: p, end: p +% 1_usize });
         p = p +% 1_usize;
     }
-    return;
+    return depth;
 }
 
-fn needs_space_between(src: *[u8], toks: *[FmtTok], idx: usize) -> bool {
-    if idx == 0_usize || idx >= toks.len {
-        return false;
-    }
-    let prev = toks[idx - 1_usize];
-    let cur = toks[idx];
-    let prev2_exists = idx >= 2_usize;
-    let prev2 = if prev2_exists { toks[idx - 2_usize] } else { prev };
+fn is_open(k: FmtTokKind) -> bool {
+    return k == .LParen || k == .LBracket || k == .DotBracket || k == .LBrace || k == .DotBrace;
+}
 
-    // Always separate trailing comments from preceding code by 1 space.
-    if cur.kind == .Comment {
-        return true;
-    }
-    if prev.kind == .Comment {
-        return true;
-    }
-    // Never space after opening delimiters or before closing delimiters/semicolons/commas.
-    if prev.kind == .LParen || prev.kind == .LBracket || prev.kind == .DotBracket {
-        return false;
-    }
-    if cur.kind == .RParen || cur.kind == .RBracket || cur.kind == .Comma || cur.kind == .Semi {
-        return false;
-    }
-    // No space inside `::`, `.`, `.*`, `.[`, `..`, `..=`, `@attr`.
-    if prev.kind == .DoubleColon || cur.kind == .DoubleColon {
-        return false;
-    }
-    if prev.kind == .Dot || cur.kind == .Dot || cur.kind == .DotStar || cur.kind == .DotBracket || cur.kind == .DotBrace {
-        return false;
-    }
-    if prev.kind == .Range || cur.kind == .Range {
-        return false;
-    }
-    if prev.kind == .At {
-        return false;
-    }
-    // Always space after `,`, `;`, `:`, `->`, `=>`, `BinOp`.
-    if prev.kind == .Comma || prev.kind == .Semi || prev.kind == .Colon {
-        return true;
-    }
-    if cur.kind == .Colon {
-        return false;
-    }
-    if prev.kind == .Arrow || cur.kind == .Arrow || prev.kind == .FatArrow || cur.kind == .FatArrow {
-        return true;
-    }
-    if prev.kind == .BinOp || cur.kind == .BinOp {
-        return true;
-    }
-    // Braces: space inside single-line `{ x }` / `.{ a: 1 }`, space before `{`.
-    if prev.kind == .LBrace || prev.kind == .DotBrace {
-        return cur.kind != .RBrace;
-    }
-    if cur.kind == .RBrace {
-        return prev.kind != .LBrace && prev.kind != .DotBrace;
-    }
-    if cur.kind == .LBrace {
-        return prev.kind != .LParen && prev.kind != .LBracket && prev.kind != .LBrace;
-    }
-    // Optional prefix `?T` vs error union `T ! E`:
-    if prev.kind == .Question {
-        return false;
-    }
-    if cur.kind == .Question {
-        return is_word_or_val(prev.kind);
-    }
-    // Unary `!x` vs error-union separator `T ! E`:
-    if cur.kind == .Bang {
-        return is_word_or_val(prev.kind);
-    }
-    if prev.kind == .Bang {
-        // Error union `Ret ! Err` (after `->` or word), vs unary `!cond`
-        if prev2_exists && (prev2.kind == .Arrow || is_word_or_val(prev2.kind)) {
+fn is_close(k: FmtTokKind) -> bool {
+    return k == .RParen || k == .RBracket || k == .RBrace;
+}
+
+/// Whether `toks[i]` is part of an `ensures` clause, where `return` stands for the returned value.
+fn is_in_ensures(src: *[u8], toks: *[FmtTok], i: usize) -> bool {
+    var j = i;
+    while j > 0_usize {
+        j = j - 1_usize;
+        if j >= toks.len || toks[j].kind == .LBrace {
+            return false;
+        }
+        if tok_bytes_eq(src, &toks[j], "ensures") {
             return true;
         }
-        return false;
-    }
-    if prev.kind == .Tilde {
-        return false;
-    }
-    // Unary `&x` / `&mut x` vs bitwise `a & b`:
-    if cur.kind == .Amp {
-        return is_word_or_val(prev.kind);
-    }
-    if prev.kind == .Amp {
-        if prev2_exists && is_word_or_val(prev2.kind) && !is_space_after_kw(src, &prev2) {
-            return true;
-        }
-        return false;
-    }
-    // Pointer `*T` / `*mut T` vs multiply `a * b`:
-    if cur.kind == .Star {
-        return is_word_or_val(prev.kind);
-    }
-    if prev.kind == .Star {
-        if prev2_exists && is_word_or_val(prev2.kind) && !is_space_after_kw(src, &prev2) {
-            return true;
-        }
-        return false;
-    }
-    // Unary `-x` vs binary `a - b`:
-    if cur.kind == .Minus {
-        return is_word_or_val(prev.kind);
-    }
-    if prev.kind == .Minus {
-        if prev2_exists && is_word_or_val(prev2.kind) && !is_space_after_kw(src, &prev2) {
-            return true;
-        }
-        return false;
-    }
-    // Function call `foo(x)` / indexing `a[i]` vs keyword `if (x)` / `return [1]`:
-    if cur.kind == .LParen || cur.kind == .LBracket {
-        if prev.kind == .Word && is_space_after_kw(src, &prev) {
-            return true;
-        }
-        return false;
-    }
-    // Attributes `@inline` following something else on same line:
-    if cur.kind == .At {
-        return !is_prefix_prev(prev.kind);
-    }
-    // Word / literal / label adjacency:
-    if prev.kind == .Word || prev.kind == .Str || prev.kind == .Label || prev.kind == .RParen || prev.kind == .RBracket || prev.kind == .RBrace {
-        return cur.kind == .Word || cur.kind == .Str || cur.kind == .Label || cur.kind == .Tilde;
     }
     return false;
 }
 
-/// Format an Eon source file into canonical style, preserving all comments, strings,
-/// and semantic blank lines. Guaranteed idempotent: `format(format(x)) == format(x)`.
+/// A reserved word that is not the name of an attribute or a member.
+fn is_keyword(src: *[u8], toks: *[FmtTok], i: usize) -> bool {
+    if i >= toks.len || toks[i].kind != .Word || !is_keyword_text(src, &toks[i]) {
+        return false;
+    }
+    if i == 0_usize {
+        return true;
+    }
+    let before = toks[i - 1_usize].kind;
+    if before == .Dot || before == .At {
+        return false;
+    }
+    return !tok_bytes_eq(src, &toks[i], "return") || !is_in_ensures(src, toks, i);
+}
+
+/// A keyword that takes a value on its left.
+fn is_infix_keyword(src: *[u8], t: *FmtTok) -> bool {
+    return tok_bytes_eq(src, t, "as")
+        || tok_bytes_eq(src, t, "is")
+        || tok_bytes_eq(src, t, "in")
+        || tok_bytes_eq(src, t, "catch")
+        || tok_bytes_eq(src, t, "orelse");
+}
+
+/// Index of the bracket that `toks[i]`, a `]`, closes. Returns `toks.len` if it is on another line.
+fn find_open_bracket(toks: *[FmtTok], i: usize) -> usize {
+    var depth: usize = 0_usize;
+    var j = i;
+    while j < toks.len {
+        let k = toks[j].kind;
+        if k == .RBracket {
+            depth = depth +% 1_usize;
+        } else if k == .LBracket || k == .DotBracket {
+            depth = depth -% 1_usize;
+            if depth == 0_usize {
+                return j;
+            }
+        }
+        if j == 0_usize {
+            break;
+        }
+        j = j - 1_usize;
+    }
+    return toks.len;
+}
+
+/// Whether `toks[i]`, a `]`, closes the length of an array type such as `[4]u8`.
+@recursive
+fn closes_array_length(src: *[u8], toks: *[FmtTok], i: usize) -> bool {
+    let n = i +% 1_usize;
+    if n >= toks.len {
+        return false;
+    }
+    let next = toks[n].kind;
+    if next == .Word {
+        if is_infix_keyword(src, &toks[n]) || tok_bytes_eq(src, &toks[n], "else") {
+            return false;
+        }
+    } else if next != .Star && next != .Question && next != .LParen && next != .LBracket {
+        return false;
+    }
+    let o = find_open_bracket(toks, i);
+    if o >= toks.len || toks[o].kind == .DotBracket {
+        return false;
+    }
+    if o == 0_usize {
+        return true;
+    }
+    let before = o - 1_usize;
+    return !tok_bytes_eq(src, &toks[before], "impl") && !ends_value(src, toks, before);
+}
+
+/// Whether `toks[i]` is the last token of a value or a type.
+@recursive
+fn ends_value(src: *[u8], toks: *[FmtTok], i: usize) -> bool {
+    if i >= toks.len {
+        return false;
+    }
+    let k = toks[i].kind;
+    if k == .Word {
+        return !is_keyword(src, toks, i);
+    }
+    if k == .RBracket {
+        return !closes_array_length(src, toks, i);
+    }
+    return k == .Num || k == .Str || k == .RawLine || k == .RParen || k == .RBrace || k == .DotStar;
+}
+
+/// Whether an operand stands before `toks[i]`, which makes `-`, `*`, `&`, `!` or `|` there a binary operator.
+/// `after_value` says the same about the first token of the line.
+fn has_left_operand(src: *[u8], toks: *[FmtTok], i: usize, after_value: bool) -> bool {
+    if i == 0_usize {
+        return after_value;
+    }
+    return ends_value(src, toks, i - 1_usize);
+}
+
+/// Index of the `|` that ends the parameters opened by `toks[i]`, or `toks.len`.
+fn find_params_end(toks: *[FmtTok], i: usize) -> usize {
+    var depth: usize = 0_usize;
+    var j = i +% 1_usize;
+    while j < toks.len {
+        let k = toks[j].kind;
+        if is_open(k) {
+            depth = depth +% 1_usize;
+        } else if is_close(k) {
+            if depth == 0_usize {
+                return toks.len;
+            }
+            depth = depth - 1_usize;
+        } else if k == .Pipe && depth == 0_usize {
+            return j;
+        }
+        j = j +% 1_usize;
+    }
+    return toks.len;
+}
+
+/// Role of `toks[i]`, a `|`, in parameters such as `|e|`: 1 opens them, 2 closes them, 0 is the operator.
+fn param_bar(src: *[u8], toks: *[FmtTok], i: usize, after_value: bool) -> u8 {
+    var j: usize = 0_usize;
+    while j < toks.len && j <= i {
+        if toks[j].kind == .Pipe && !has_left_operand(src, toks, j, after_value) {
+            let e = find_params_end(toks, j);
+            if e < toks.len {
+                if j == i {
+                    return 1_u8;
+                }
+                if e == i {
+                    return 2_u8;
+                }
+                j = e;
+            }
+        }
+        j = j +% 1_usize;
+    }
+    return 0_u8;
+}
+
+fn starts_upper(src: *[u8], t: *FmtTok) -> bool {
+    let i = t.start;
+    if i >= src.len {
+        return false;
+    }
+    let b = src[i];
+    return b >= b'A' && b <= b'Z';
+}
+
+fn needs_space_between(src: *[u8], toks: *[FmtTok], idx: usize, after_value: bool) -> bool {
+    if idx == 0_usize || idx >= toks.len {
+        return false;
+    }
+    let pi = idx - 1_usize;
+    let pk = toks[pi].kind;
+    let ck = toks[idx].kind;
+
+    if ck == .Comment || pk == .Comment {
+        return true;
+    }
+    if pk == .LParen || pk == .LBracket || pk == .DotBracket {
+        return false;
+    }
+    if ck == .RParen || ck == .RBracket || ck == .Comma || ck == .Semi {
+        return false;
+    }
+    if pk == .DoubleColon || ck == .DoubleColon || pk == .Dot || ck == .DotStar || ck == .DotBracket {
+        return false;
+    }
+    if pk == .Range || ck == .Range || pk == .At {
+        return false;
+    }
+    if pk == .Pipe && param_bar(src, toks, pi, after_value) == 1_u8 {
+        return false;
+    }
+    if ck == .Pipe && param_bar(src, toks, idx, after_value) == 2_u8 {
+        return false;
+    }
+    if pk == .Comma || pk == .Semi || pk == .Colon {
+        return true;
+    }
+    if ck == .Colon {
+        // `enum Name : u8`, but `name: Type`.
+        if idx < 2_usize {
+            return false;
+        }
+        let head = toks[idx - 2_usize];
+        return tok_bytes_eq(src, &head, "enum") || tok_bytes_eq(src, &head, "bitfield");
+    }
+    if pk == .Arrow || pk == .FatArrow || pk == .BinOp || pk == .Pipe {
+        return true;
+    }
+    if ck == .Arrow || ck == .FatArrow || ck == .BinOp || ck == .Pipe {
+        return true;
+    }
+    if pk == .LBrace || pk == .DotBrace {
+        return ck != .RBrace;
+    }
+    if ck == .RBrace || ck == .LBrace {
+        return true;
+    }
+    if ck == .Dot || ck == .DotBrace {
+        // `return .Variant` and `} .Variant => ...` start a value, `x.field` and `T.{ ... }` continue one.
+        if ck == .Dot && pk == .RBrace {
+            let ni = idx +% 1_usize;
+            return ni < toks.len && starts_upper(src, &toks[ni]);
+        }
+        return is_keyword(src, toks, pi);
+    }
+    if pk == .Question || pk == .Tilde {
+        return false;
+    }
+    if pk == .Bang || pk == .Amp || pk == .Star || pk == .Minus {
+        // Binary after a value (`T ! E`, `a - b`), unary otherwise (`!x`, `*T`, `-x`).
+        return has_left_operand(src, toks, pi, after_value);
+    }
+    if pk == .RBracket && closes_array_length(src, toks, pi) {
+        return false;
+    }
+    if ck == .Question || ck == .Bang || ck == .Amp || ck == .Star || ck == .Minus || ck == .Tilde || ck == .At {
+        return true;
+    }
+    if ck == .LParen || ck == .LBracket {
+        // `f(x)` and `fn(x: u32)`, but `if (a)` and `return [0_u8; 4]`.
+        return is_keyword(src, toks, pi) && !tok_bytes_eq(src, &toks[pi], "fn") && !tok_bytes_eq(src, &toks[pi], "impl");
+    }
+    return pk == .Word || pk == .Num || pk == .Str || pk == .RawLine || pk == .Label
+        || pk == .RParen || pk == .RBracket || pk == .RBrace || pk == .DotStar;
+}
+
+/// Number of spaces to write before `toks[idx]`.
+fn gap_before(src: *[u8], toks: *[FmtTok], idx: usize, after_value: bool) -> usize {
+    if !needs_space_between(src, toks, idx, after_value) || idx == 0_usize || idx >= toks.len {
+        return 0_usize;
+    }
+    let gap_start = toks[idx - 1_usize].end;
+    let gap_end = toks[idx].start;
+    if gap_end < gap_start +% 2_usize {
+        return 1_usize;
+    }
+    var p = gap_start;
+    while p < gap_end {
+        if p >= src.len || src[p] != b' ' {
+            return 1_usize;
+        }
+        p = p +% 1_usize;
+    }
+    return gap_end -% gap_start;
+}
+
+/// Whether the line contains nothing but attributes, such as `@inline` or `@align(16)`.
+fn is_attribute_line(toks: *[FmtTok]) -> bool {
+    var i: usize = 0_usize;
+    while i < toks.len && toks[i].kind != .Comment {
+        let name = i +% 1_usize;
+        if toks[i].kind != .At || name >= toks.len || toks[name].kind != .Word {
+            return false;
+        }
+        i = name +% 1_usize;
+        if i < toks.len && toks[i].kind == .LParen {
+            var depth: usize = 0_usize;
+            while i < toks.len {
+                if is_open(toks[i].kind) {
+                    depth = depth +% 1_usize;
+                } else if is_close(toks[i].kind) {
+                    depth = depth -% 1_usize;
+                }
+                i = i +% 1_usize;
+                if depth == 0_usize {
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/// Whether a line that starts with `t` can only continue the expression above it.
+fn continues_expr(src: *[u8], t: *FmtTok) -> bool {
+    let k = t.kind;
+    if k == .BinOp || k == .Arrow || k == .FatArrow || k == .DotStar || k == .DotBracket {
+        return true;
+    }
+    return k == .Word
+        && (tok_bytes_eq(src, t, "catch")
+            || tok_bytes_eq(src, t, "orelse")
+            || tok_bytes_eq(src, t, "as")
+            || tok_bytes_eq(src, t, "where")
+            || tok_bytes_eq(src, t, "ensures"));
+}
+
+/// Whether `t` starts the second line of a header, as in `if a` / `&& b {`.
+fn wraps_header(src: *[u8], t: *FmtTok) -> bool {
+    return t.kind == .Arrow || t.kind == .Pipe
+        || tok_bytes_eq(src, t, "&&") || tok_bytes_eq(src, t, "||")
+        || tok_bytes_eq(src, t, "where") || tok_bytes_eq(src, t, "ensures");
+}
+
+/// Whether a new statement, field or element can start after a line that ends with `k`.
+fn ends_item(k: FmtTokKind) -> bool {
+    return k == .Semi || k == .Comma || k == .RBrace || is_open(k);
+}
+
+fn push_spaces(alloc: *mut AllocCap, out: *mut str.StrBuf, n: usize) -> !OutOfMemory {
+    var i: usize = 0_usize;
+    while i < n {
+        try out.push_byte_grow(alloc, b' ');
+        i = i +% 1_usize;
+    }
+    return;
+}
+
+/// Formats an Eon source file. Formatting the result again changes nothing.
 pub fn format_eon_source(
     alloc: *mut AllocCap,
     src: *[u8],
@@ -546,14 +759,18 @@ pub fn format_eon_source(
     out.clear();
     var line_toks = try col.DynBuf.[FmtTok].init(alloc, 64_usize);
     errdefer line_toks.destroy(alloc);
+    var scopes = try col.DynBuf.[FmtScope].init(alloc, 32_usize);
+    errdefer scopes.destroy(alloc);
 
-    var brace_depth: usize = 0_usize;
-    var paren_depth: usize = 0_usize;
-    var bracket_depth: usize = 0_usize;
-    var in_block_comment = false;
+    var comment_depth: usize = 0_usize;
     var prev_was_blank = true;
     var prev_opened_block = false;
     var pending_blank = false;
+    var unfinished = false;              // the statement above goes on
+    var after_value = false;             // it goes on after an operand
+    var prev_indent: usize = 0_usize;    // indentation of the last line of code
+    var prev_heads_chain = false;        // that line can be followed by an aligned `else`
+    var prev_raw_line = false;           // that line is a line of a raw string
 
     var pos: usize = 0_usize;
     while pos < src.len {
@@ -572,103 +789,118 @@ pub fn format_eon_source(
             pos = pos +% 1_usize;
         }
 
-        let was_in_bc = in_block_comment;
-        try tokenize_line(alloc, src, ls, le, &mut in_block_comment, &mut line_toks);
+        let in_comment = comment_depth > 0_usize;
+        comment_depth = try tokenize_line(alloc, src, ls, le, comment_depth, &mut line_toks);
         let ts = line_toks.as_slice();
         if ts.len == 0_usize {
-            if !prev_was_blank && !prev_opened_block {
-                pending_blank = true;
+            if in_comment {
+                try out.push_byte_grow(alloc, 10_u8);
+            } else {
+                if !prev_was_blank && !prev_opened_block {
+                    pending_blank = true;
+                }
+                prev_was_blank = true;
             }
-            prev_was_blank = true;
             continue;
         }
+        let first = ts[0_usize];
+        let closer_first = is_close(first.kind);
 
-        // Count leading closing delimiters to dedent this line cleanly.
-        var lead_close_brace: usize = 0_usize;
-        var lead_close_paren: usize = 0_usize;
-        var lead_close_bracket: usize = 0_usize;
-        var k: usize = 0_usize;
-        while k < ts.len {
-            if ts[k].kind == .RBrace {
-                lead_close_brace = lead_close_brace +% 1_usize;
-            } else if ts[k].kind == .RParen {
-                lead_close_paren = lead_close_paren +% 1_usize;
-            } else if ts[k].kind == .RBracket {
-                lead_close_bracket = lead_close_bracket +% 1_usize;
-            } else {
-                break;
-            }
-            k = k +% 1_usize;
-        }
-
-        // Do not emit blank lines immediately before a closing `}` / `)` / `]`.
-        if pending_blank && lead_close_brace == 0_usize && lead_close_paren == 0_usize && lead_close_bracket == 0_usize {
+        // Blank lines before a closing bracket are dropped.
+        if pending_blank && !closer_first {
             try out.push_byte_grow(alloc, 10_u8);
         }
         pending_blank = false;
 
-        let eff_brace = if brace_depth >= lead_close_brace { brace_depth - lead_close_brace } else { 0_usize };
-        let eff_paren = if paren_depth >= lead_close_paren { paren_depth - lead_close_paren } else { 0_usize };
-        let eff_bracket = if bracket_depth >= lead_close_bracket { bracket_depth - lead_close_bracket } else { 0_usize };
-        let indent_level = eff_brace +% eff_paren +% eff_bracket;
+        var base: usize = 0_usize;
+        var opener_indent: usize = 0_usize;
+        var wrap_deeper = true;
+        let open_scopes = scopes.as_slice();
+        if open_scopes.len > 0_usize {
+            let top = open_scopes[open_scopes.len - 1_usize];
+            base = top.indent +% 4_usize;
+            opener_indent = top.indent;
+            wrap_deeper = top.wrap_deeper;
+        }
+        var indent = base;
+        if closer_first {
+            indent = opener_indent;
+        } else if first.kind == .RawLine && prev_raw_line {
+            indent = prev_indent;
+        } else if tok_bytes_eq(src, &first, "else") {
+            indent = if prev_heads_chain { prev_indent } else { prev_indent +% 4_usize };
+        } else if wrap_deeper && first.kind != .LBrace && first.kind != .Semi
+            && (unfinished || continues_expr(src, &first))
+        {
+            indent = base +% 4_usize;
+        }
 
-        if was_in_bc {
-            // Preserve interior lines of multi-line block comments verbatim (trimmed of trailing spaces).
-            var te = le;
-            while te > ls {
-                let t1 = te - 1_usize;
-                if t1 < src.len && is_ws(src[t1]) { te = t1; } else { break; }
-            }
-            let raw_sl = src.sub(ls, te) catch { "".as_bytes() };
+        if in_comment {
+            // Lines inside a block comment keep their text and indentation.
+            let raw_sl = src.sub(ls, trim_end(src, ls, le)) catch { "".as_bytes() };
             try out.push_bytes_grow(alloc, raw_sl);
-            try out.push_byte_grow(alloc, 10_u8);
         } else {
-            var sp_i: usize = 0_usize;
-            let n_spaces = indent_level *% 4_usize;
-            while sp_i < n_spaces {
-                try out.push_byte_grow(alloc, b' ');
-                sp_i = sp_i +% 1_usize;
-            }
+            try push_spaces(alloc, out, indent);
             var ti: usize = 0_usize;
             while ti < ts.len {
-                if ti > 0_usize && needs_space_between(src, ts, ti) {
-                    try out.push_byte_grow(alloc, b' ');
-                }
+                try push_spaces(alloc, out, gap_before(src, ts, ti, after_value));
                 let t = ts[ti];
                 let tb = src.sub(t.start, t.end) catch { "".as_bytes() };
                 try out.push_bytes_grow(alloc, tb);
                 ti = ti +% 1_usize;
             }
-            try out.push_byte_grow(alloc, 10_u8);
         }
+        try out.push_byte_grow(alloc, 10_u8);
 
-        // Update delimiter depths across all non-comment tokens on this line.
-        var last_non_comment: FmtTokKind = .Other;
+        // A block belongs to the statement it ends: a header that wraps does not push the block deeper.
+        var attach = if indent > base && wraps_header(src, &first) { base } else { indent };
+        var outer = scopes.len();
+        var has_code = false;
+        var last: FmtTokKind = .Other;
+        var last_idx: usize = 0_usize;
         var ti2: usize = 0_usize;
         while ti2 < ts.len {
             let tk = ts[ti2].kind;
-            if tk != .Comment {
-                last_non_comment = tk;
+            if is_open(tk) {
+                var deeper = true;
+                if tk != .LBrace && tk != .DotBrace {
+                    // Text after the bracket sets the column, and grouping parentheses align their operands.
+                    let ni = ti2 +% 1_usize;
+                    deeper = (ni >= ts.len || ts[ni].kind == .Comment)
+                        && (tk != .LParen || (ti2 > 0_usize && ends_value(src, ts, ti2 - 1_usize)));
+                }
+                let scope_indent = if tk == .LBrace { attach } else { indent };
+                try scopes.push(alloc, FmtScope.{ indent: scope_indent, attach: attach, wrap_deeper: deeper });
+            } else if is_close(tk) {
+                if let closed = scopes.pop() {
+                    if scopes.len() < outer {
+                        outer = scopes.len();
+                        attach = closed.attach;
+                    }
+                }
             }
-            if tk == .LBrace || tk == .DotBrace {
-                brace_depth = brace_depth +% 1_usize;
-            } else if tk == .RBrace {
-                if brace_depth > 0_usize { brace_depth = brace_depth - 1_usize; }
-            } else if tk == .LParen {
-                paren_depth = paren_depth +% 1_usize;
-            } else if tk == .RParen {
-                if paren_depth > 0_usize { paren_depth = paren_depth - 1_usize; }
-            } else if tk == .LBracket || tk == .DotBracket {
-                bracket_depth = bracket_depth +% 1_usize;
-            } else if tk == .RBracket {
-                if bracket_depth > 0_usize { bracket_depth = bracket_depth - 1_usize; }
+            if tk != .Comment {
+                has_code = true;
+                last = tk;
+                last_idx = ti2;
             }
             ti2 = ti2 +% 1_usize;
         }
+        prev_opened_block = last == .LBrace || last == .DotBrace;
+        if has_code {
+            unfinished = !ends_item(last) && !is_attribute_line(ts);
+            after_value = unfinished && ends_value(src, ts, last_idx);
+            prev_indent = indent;
+            prev_raw_line = last == .RawLine;
+            prev_heads_chain = first.kind == .RBrace
+                || tok_bytes_eq(src, &first, "else")
+                || tok_bytes_eq(src, &first, "if")
+                || tok_bytes_eq(src, &first, "comptime");
+        }
         prev_was_blank = false;
-        prev_opened_block = last_non_comment == .LBrace || last_non_comment == .DotBrace;
     }
 
+    scopes.destroy(alloc);
     line_toks.destroy(alloc);
     return;
 }

@@ -1155,6 +1155,126 @@ def test_m14_fmt_and_lsp(eonc: str):
         assert r_b.returncode == 0, f"Formatted file failed to build:\n{r_b.stderr}\n{fmt_txt}"
         assert subprocess.run([str(fmt_bin)]).returncode == 0
 
+        # Spacing and indentation rules. The second column is the canonical form of the first.
+        cases = [
+            # An enum literal after a keyword or an operator starts a value.
+            ("return.Bad;", "return .Bad;"),
+            ("if a==.Null||b!=.Zero{f();}", "if a == .Null || b != .Zero { f(); }"),
+            ("g(.A,.B);", "g(.A, .B);"),
+            ("let p=Point.{x:1_u32,y:2_u32};", "let p = Point.{ x: 1_u32, y: 2_u32 };"),
+            ("h(.{});", "h(.{});"),
+            ("x.y.z();", "x.y.z();"),
+            # Unary and binary operators.
+            ("if ! ok{return;}", "if !ok { return; }"),
+            ("let d=a-b*-c;", "let d = a - b * -c;"),
+            ("q(& mut v,&w,* p);", "q(&mut v, &w, *p);"),
+            ("let m=1.5e-3_f64+0xE_u32;", "let m = 1.5e-3_f64 + 0xE_u32;"),
+            ("let x=0x1.fp+3;let y=0xFF_u32.trunc.[u8]();", "let x = 0x1.fp+3; let y = 0xFF_u32.trunc.[u8]();"),
+            # Characters, labels and nested comments.
+            ("let c='\u00e9';let e='\\n';", "let c = '\u00e9'; let e = '\\n';"),
+            ("if c=='\\''||d==b'\\''{f('\\\\');}", "if c == '\\'' || d == b'\\'' { f('\\\\'); }"),
+            ("'outer:loop{break 'outer;}", "'outer: loop { break 'outer; }"),
+            ("a=b;/* x /* y */ z=1 */c=d;", "a = b; /* x /* y */ z=1 */ c = d;"),
+            # Types.
+            ("var t:[4] u8=[0_u8;4];", "var t: [4]u8 = [0_u8; 4];"),
+            ("var n:[2] [3] u8=z;", "var n: [2][3]u8 = z;"),
+            ("let k=tab[0_usize] as u32;", "let k = tab[0_usize] as u32;"),
+            # Closure parameters.
+            ("v()catch| e |{w(e);};", "v() catch |e| { w(e); };"),
+            ("let o=a|b;", "let o = a | b;"),
+            # Alignment made with two or more spaces is kept.
+            ("let a1   =  1_u32;  // one", "let a1   =  1_u32;  // one"),
+        ]
+        rules = td_p / "rules.eon"
+        rules.write_text("module demo.rules;\nfn f() {\n" + "".join(f"{a}\n" for a, _ in cases) + "}\n")
+        assert run_cmd([eonc, "fmt", str(rules)]).returncode == 0
+        got = rules.read_text().splitlines()[2:-1]
+        assert len(got) == len(cases), f"Formatter changed the number of lines:\n{rules.read_text()}"
+        for (src_line, want), line in zip(cases, got):
+            assert line == "    " + want, f"fmt: {src_line!r} gave {line!r}, expected {want!r}"
+
+        layout = (
+            "module demo.layout;\n"
+            "\n"
+            "pub enum Mode : u8 {\n"
+            "    Fast = 0,\n"
+            "    Safe = 1,\n"
+            "}\n"
+            "\n"
+            "fn twice(x: u32) -> u32\n"
+            "    where x > 5_u32\n"
+            "    ensures return * 2_u32 > 10_u32\n"
+            "{\n"
+            "    return *half(x);\n"
+            "}\n"
+            "\n"
+            "fn long_header(a: u32, b: u32) -> !BadInput {\n"
+            "    if a == 0_u32\n"
+            "        && b == 0_u32 {\n"
+            "        return .BadInput;\n"
+            "    }\n"
+            "    let sum = a\n"
+            "        +% b;\n"
+            "    let diff = a\n"
+            "        - b\n"
+            "        - (if a > b { 1_u32 } else { 0_u32 });\n"
+            "    if a > b {\n"
+            "        f();\n"
+            "    }\n"
+            "    *p = -1_i32;\n"
+            "    each(\n"
+            "        items,\n"
+            "        |item: *Item, k: u32| { item.k = k | 1_u32; },\n"
+            "    );\n"
+            "    push(.{\n"
+            "        id: sum,\n"
+            "        mode: .Fast,\n"
+            "    });\n"
+            "    let name = if sum == 1_u32 { 1_u32 }\n"
+            "        else if sum == 2_u32 { 2_u32 }\n"
+            "        else { 3_u32 };\n"
+            "    element\n"
+            "        .width(name)\n"
+            "        .height(sum);\n"
+            "    return;\n"
+            "}\n"
+        )
+        lay = td_p / "layout.eon"
+        lay.write_text(layout)
+        r_lay = run_cmd([eonc, "fmt", "--check", str(lay)])
+        assert r_lay.returncode == 0, "fmt --check rejected canonical layout"
+        # The same file without any indentation must come back unchanged.
+        lay.write_text("".join(line.lstrip() + "\n" for line in layout.splitlines()))
+        assert run_cmd([eonc, "fmt", str(lay)]).returncode == 0
+        assert lay.read_text() == layout, f"Formatter did not restore the layout:\n{lay.read_text()}"
+
+        # Text inside raw strings and block comments is kept byte for byte, trailing spaces of a raw string included.
+        verbatim = (
+            "module demo.verbatim;\n"
+            "\n"
+            "pub const DOC: *str =\n"
+            "    \\\\first  \"line\" \\n a=b  \n"
+            "    \\\\second\n"
+            ";\n"
+            "\n"
+            "/* text\n"
+            "  x=1\n"
+            "\n"
+            "\n"
+            "   /* inner */ y=2\n"
+            "*/\n"
+            "fn f() {\n"
+            "    show(\n"
+            "        \\\\one\n"
+            "        \\\\two\n"
+            "    );\n"
+            "}\n"
+        )
+        verb = td_p / "verbatim.eon"
+        verb.write_text(verbatim)
+        assert run_cmd([eonc, "fmt", str(verb)]).returncode == 0
+        assert verb.read_text() == verbatim, f"Formatter changed verbatim text:\n{verb.read_text()}"
+
         # Real-world idempotency check on copies of core/{math_vec,color,fmt}.eon
         core_copy = td_p / "core_fmt_test"
         core_copy.mkdir()
