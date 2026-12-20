@@ -1,13 +1,12 @@
 module utils.ehttpd;
 
-import core.io;
 import std.rt;
 import utils.linux;
 
 // An HTTP/1.1 and echo server for Linux without libc.
 //   - One thread per CPU core. `SO_REUSEPORT` distributes the connections.
 //   - Every thread has its own `io_uring` with 512 entries and memory for 256 connections.
-//   - An `Arena` per request, reset afterwards.
+//   - Every thread copies a request to its own scratch page before it parses the request.
 
 const MAX_CONNS: usize = 256_usize;
 const BUF_PER_CONN: usize = 2048_usize;
@@ -111,7 +110,7 @@ fn parse_http_request(req: *[u8]) -> ParsedReq {
     };
 }
 
-/// Build HTTP/1.1 response into the connection's static fiber buffer (using per-request Arena scratch).
+/// Writes the HTTP/1.1 response into the buffer of the connection.
 fn write_http_response(dst: *mut [u8], keep_alive: bool, is_quit: bool, req_id: u64) -> u32 {
     let resp = if is_quit {
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbye\n"
@@ -131,8 +130,8 @@ fn write_http_response(dst: *mut [u8], keep_alive: bool, is_quit: bool, req_id: 
     return n.trunc.[u32]();
 }
 
-/// Thread-per-core worker: owns its own `SO_REUSEPORT` listener, `io_uring` ring,
-/// static 256-slot connection fiber slab, and per-request `Arena` scratchpad.
+/// Serves connections on one CPU core. Every worker has its own listening socket, `io_uring`,
+/// connection buffers and scratch page.
 fn run_worker(ctl_and_id: usize) {
     let ctl = ctl_and_id & (~0xFFF_usize);
     let worker_id = ctl_and_id & 0xFFF_usize;
@@ -157,8 +156,8 @@ fn run_worker(ctl_and_id: usize) {
         _ = linux.atomic_add_u64_seq(ctl +% CTL_DONE, 1_u64);
         return;
     };
-    // Per-request scratch arena backed by 1 page (reset in O(1) on every HTTP request)
-    var req_arena_slab = linux.MmapSlab.init(4096_usize) catch {
+    // Holds the request that is being parsed
+    var scratch_page = linux.MmapSlab.init(4096_usize) catch {
         slab.destroy();
         ring.destroy();
         linux.sys_close(lfd);
@@ -173,9 +172,6 @@ fn run_worker(ctl_and_id: usize) {
         _ = ring.push_sqe(linux.IORING_OP_ACCEPT, lfd, 0_u64, 0_u32, 0_u32, pack_ud(TAG_ACCEPT, ai));
         ai = ai +% 1_usize;
     }
-
-    // Also demonstrate core.io.FiberContext metadata per worker
-    let _fctx = io.FiberContext.init(slab.addr_at(0_usize), BUF_PER_CONN.widen.[u64]());
 
     _ = linux.atomic_add_u64_seq(ctl +% CTL_READY, 1_u64);
 
@@ -235,15 +231,14 @@ fn run_worker(ctl_and_id: usize) {
                             conns[slot].send_len = rlen.trunc.[u32]();
                             _ = ring.push_sqe(linux.IORING_OP_SEND, conns[slot].fd, slab.addr_at(off), rlen.trunc.[u32](), 0_u32, pack_ud(TAG_SEND, slot));
                         } else {
-                            // Copy request header into per-request arena scratchpad (O(1) arena reset!)
                             let req_in = slab.slice_at(off, rlen);
-                            let scratch = req_arena_slab.mut_slice_at(0_usize, rlen);
+                            let scratch = scratch_page.mut_slice_at(0_usize, rlen);
                             var ci: usize = 0_usize;
                             while ci < scratch.len && ci < req_in.len {
                                 scratch[ci] = req_in[ci];
                                 ci = ci +% 1_usize;
                             }
-                            let parsed = parse_http_request(req_arena_slab.slice_at(0_usize, rlen));
+                            let parsed = parse_http_request(scratch_page.slice_at(0_usize, rlen));
                             conns[slot].keep_alive = parsed.keep_alive;
                             let out_buf = slab.mut_slice_at(off, BUF_PER_CONN);
                             let wlen = write_http_response(out_buf, parsed.keep_alive, parsed.is_quit, req_id);
@@ -288,7 +283,7 @@ fn run_worker(ctl_and_id: usize) {
         }
         ci = ci +% 1_usize;
     }
-    req_arena_slab.destroy();
+    scratch_page.destroy();
     slab.destroy();
     ring.destroy();
     linux.sys_close(lfd);
@@ -347,13 +342,7 @@ pub fn main(env: *mut Env) -> i32 ! OutOfMemory | MemError {
         i = i +% 1_usize;
     }
 
-    // Verify per-request Arena lifecycle under `--sanitize` on the main thread
-    var boot_arena = try Arena.init(alloc, 4096_usize);
-    errdefer boot_arena.destroy(alloc);
-    boot_arena.reset();
-
     let ctl = linux.sys_mmap_anon(4096_usize) catch {
-        boot_arena.destroy(alloc);
         rt.eprint_str("ehttpd: mmap ctl failed\n");
         return 1_i32;
     };
@@ -409,7 +398,6 @@ pub fn main(env: *mut Env) -> i32 ! OutOfMemory | MemError {
 
     let served = linux.atomic_load_u64_seq(ctl +% CTL_TOTAL_REQS);
     linux.sys_munmap(ctl, 4096_usize);
-    boot_arena.destroy(alloc);
 
     rt.print_str("ehttpd DONE reqs=");
     rt.print_u64(served);
