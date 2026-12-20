@@ -11,8 +11,8 @@ let diagCollection = null;
 
 function resolveCompilerPath() {
   const cfg = vscode.workspace.getConfiguration("eon");
-  const configured = cfg.get("compilerPath", "eonc");
-  if (configured && configured !== "eonc" && fs.existsSync(configured)) {
+  const configured = cfg.get("compilerPath", "eon");
+  if (configured && configured !== "eon" && fs.existsSync(configured)) {
     return configured;
   }
   const folders = vscode.workspace.workspaceFolders || [];
@@ -22,7 +22,7 @@ function resolveCompilerPath() {
       return local;
     }
   }
-  return configured || "eonc";
+  return configured || "eon";
 }
 
 function sendJsonRpc(msg) {
@@ -67,7 +67,7 @@ function handleMessage(msg) {
             ? vscode.DiagnosticSeverity.Information
             : vscode.DiagnosticSeverity.Error;
       const item = new vscode.Diagnostic(range, d.message || "", sev);
-      item.source = "eonc";
+      item.source = "eon";
       return item;
     });
     diagCollection.set(uri, diags);

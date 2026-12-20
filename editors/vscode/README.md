@@ -1,15 +1,20 @@
-# Eon Language Extension for VS Code / Cursor / VSCodium
+# Eon for VS Code
 
-Official zero-dependency editor extension for **Eon**:
+Support for Eon in VS Code, Cursor and VSCodium:
 
-- **Syntax highlighting** for Eon `v0.2` (`pool`, `view`, `linear`, `errdefer`, `@hal`, `@gpu`, `@stack(N)`, SIMD vectors, checked/wrapping operators).
-- **Wing file icons** (`Eon Wing File Icons` theme) — white/dark wing for `.eon`, `build.eon`, and `eon.lock`, plus amber TCB boundary wing for `.hal.eon`.
-- **Built-in `eonc lsp` integration** (zero `npm` dependencies required): live diagnostics, hover with DBM-proven ranges and `@stack(N)` frame sizes, go-to-definition, completion, and `eonc fmt` document formatting.
+- syntax highlighting,
+- errors while you type, completion, go to definition and formatting,
+- types, effects, stack use and proven value ranges when you hover over a name,
+- file icons, with a separate color for `.hal.eon` files.
 
-## Local Install
+## Installation
+
+Run this in the root of the repository and restart the editor:
 
 ```bash
-ln -s "$(pwd)/editors/vscode" "$HOME/.vscode/extensions/eon-lang"
+ln -s "$(pwd)/editors/vscode" ~/.vscode/extensions/eon-lang
 ```
 
-Then restart your editor and select **File Icon Theme -> Eon Wing File Icons** (or use the per-language icon automatically). Set `eon.compilerPath` if `eonc` is not in `$PATH` or `selfhost/out/eonc2_rel`.
+For the icons of all Eon files, choose **Eon Wing File Icons** as the file icon theme.
+
+The extension starts `selfhost/out/eonc2_rel` if the open folder contains it, and the `eon` command otherwise. Set `eon.compilerPath` to use another compiler.
