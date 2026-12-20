@@ -1,46 +1,68 @@
 # Contributing to Eon
 
-Thank you for your interest in Eon!
+Bug reports and pull requests are welcome. For larger changes, please open an issue first.
 
-## Core Engineering Rules
+## Rules
 
-1. **Frozen Bootstrap Seed (`compiler/`):**
-   - The Rust compiler in `compiler/` (`eonc0`, zero external crates, `#![forbid(unsafe_code)]`) is frozen as the **Stage 0 Bootstrap Seed** (see `compiler/BOOTSTRAP_SEED.md`).
-   - All new compiler passes, optimizer improvements, language features, and target backends belong in `selfhost/src/` written in 100% safe Eon (zero `@hal`, `raw`, `asm`, or `extern "C"`).
-   - Every change to `selfhost/src/` must remain compilable by `eonc0` so clean bootstrapping from source never breaks.
-2. **Zero-C Toolchain:**
-   - Do not introduce dependencies on `gcc`, `clang`, `ld`, `as`, or `libc` for compiling or running Eon user programs on Linux `x86_64`.
-3. **100% Deterministic Builds:**
-   - Multi-threaded compilation (`-j 1`, `-j 4`, `-j 12`, `auto`) and triple bootstrap (`Stage 2 == Stage 3`) must remain bit-for-bit identical in both `--dev` and `--release`.
-4. **Honest Benchmarks & Verification:**
-   - Never claim speedups without reproducible measurements (`bench/run_bench.py`) and identical output checksums.
+1. **The seed compiler is frozen.** `compiler/` contains the Rust compiler that starts the bootstrap. Changes go into `selfhost/src`. The seed has to be able to compile `selfhost/src`, so new language features cannot be used there. See [compiler/BOOTSTRAP_SEED.md](compiler/BOOTSTRAP_SEED.md).
+2. **The compiler is safe code.** `selfhost/src` has no `.hal.eon` files.
+3. **No C toolchain.** Building and running Eon programs on Linux must not need a C compiler, an assembler, a linker or libc.
+4. **The output is reproducible.** The same source gives the same bytes, whatever the number of threads, and the compiler has to reproduce itself.
+5. **Performance claims come with numbers.** Measure with `bench/run_bench.py`, which also checks that both programs compute the same result.
 
-## Local Development Workflow
+## Setting up
+
+You need what the [README](README.md#getting-started) lists, and these tools for the tests:
+
+- **Required:** `nm`, `objdump` and `readelf` from binutils, `qemu-aarch64`, `qemu-riscv64` and `spirv-val`.
+- **Optional:** a C compiler, `gdb`, `openssl`, `qemu-x86_64`, `qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-system-riscv64` and `wine`. Checks that need a missing tool are skipped.
+
+## Building and testing
+
+Build the seed compiler once:
 
 ```bash
-# 1. Build Stage 0 Bootstrap Seed (Rust)
 cargo build --release --manifest-path compiler/Cargo.toml
+```
 
-# 2. Run full Triple Bootstrap (eonc0 -> eonc1 -> eonc2 == eonc3)
+Build the compiler in release and in dev mode and check that it reproduces itself. The second command reuses the first stage:
+
+```bash
 python3 tools/bootstrap_stage3.py --release
 python3 tools/bootstrap_stage3.py --skip-stage1
+```
 
-# 3. Run UI tests & selfhost soundness regressions
-selfhost/out/eonc2_rel test tests/ui
+Run the regression tests, which include the tests of error messages in `tests/ui`:
+
+```bash
 python3 tests/selfhost/run_regressions.py --eonc selfhost/out/eonc2_rel
+```
 
-# 4. Run differential & soundness fuzzers
-python3 tests/fuzz/soundness_fuzz.py -n 1000 --jobs 6 --eonc selfhost/out/eonc2_rel
-python3 tests/fuzz/diff_backends.py --release --verify-opt -n 1000 --jobs 6 --eonc selfhost/out/eonc2_rel
+Run the fuzzers. The first one checks that broken programs are rejected, the second one compares the interpreter with dev and release builds:
 
-# 5. Boot EonOS-Micro in QEMU (requires qemu-system-x86_64)
+```bash
+python3 tests/fuzz/soundness_fuzz.py -n 1000 --jobs 4 --eonc selfhost/out/eonc2_rel
+python3 tests/fuzz/diff_backends.py -n 1000 --jobs 4 --release --verify-opt --eonc selfhost/out/eonc2_rel
+```
+
+The tests of `std` and of the libraries are ordinary packages. Run them from their directory, for example:
+
+```bash
+cd libs/eon_img/tests && ../../../selfhost/out/eonc2_rel run --release
+```
+
+The tests of `eon_dbus` need a message bus. Put `dbus-run-session --` in front of the command if there is none.
+
+If you changed the kernel or the code generator for x86_64, boot the kernel as well:
+
+```bash
 python3 kernel/run_qemu.py --eonc selfhost/out/eonc2_rel
 ```
 
-## Pull Request Checklist
+## Before you open a pull request
 
-- [ ] `compiler/` was not modified (unless fixing a verified Stage 0 seed build break).
-- [ ] `python3 tools/bootstrap_stage3.py --release` passes (`SHA-256(Stage 2) == SHA-256(Stage 3)`).
-- [ ] `python3 tests/selfhost/run_regressions.py --eonc selfhost/out/eonc2_rel` passes.
-- [ ] Differential and soundness fuzzers report `0` mismatches / `0` missed mutations.
-- [ ] All documentation and comments are written in clear technical English.
+- The bootstrap, the regression tests and both fuzzers pass.
+- A fixed bug has a test. Tests of error messages are in `tests/ui`, or in `tests/selfhost` if the seed compiler does not know the rule.
+- The code is formatted with `eon fmt`. Leave `tests/ui` as it is, because its tests refer to fixed lines and columns.
+- Changed `eon.lock` files are part of the commit. The compiler updates them when it builds a package whose dependencies have changed.
+- Comments and documents are written in plain English.

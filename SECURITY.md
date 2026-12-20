@@ -1,18 +1,25 @@
-# Security Policy
+# Security
 
-## Reporting a Vulnerability or Soundness Issue
+## Reporting a problem
 
-Eon treats compiler soundness bugs (e.g., bypassing borrow checking, linear resource leaks, DBM bounds/overflow proof holes, `@hal`/`raw` boundary escapes, `@stack(N)` under-estimation, or `.emi` cache staleness) as high-severity issues.
+The most serious bugs in Eon are soundness bugs: programs that the compiler accepts although they break a guarantee of the language. Examples are
 
-Please report security vulnerabilities or soundness bypasses responsibly:
+- a reference or a `linear` value that escapes the checks,
+- an index or a calculation that the verifier wrongly proves to be safe,
+- raw pointers or assembly in a file that is not a `.hal.eon` file,
+- more stack use than `@stack(N)` allows,
+- an incremental build that uses outdated code.
 
-1. **GitHub Security Advisories:** Use the repository's **Security -> Report a vulnerability** form (preferred for sensitive findings).
-2. **Public Soundness Issues:** For non-exploitable compiler soundness bugs, open a GitHub issue using the **Soundness Bug** template with:
-   - A minimal self-contained `.eon` reproducer.
-   - The compiler stage (`eonc0` vs `selfhost/out/eonc2_rel`) and flags (`--dev`, `--release`, `--sanitize`, `--emi-cache`, `-j N`).
-   - Expected diagnostic (`E0xxx` / `ZM-xx`) vs actual behavior.
+Please check the [known limitations](README.md#known-limitations) first, then open an issue with the **Soundness bug** form. Include
 
-## Scope & Guarantees
+- a small program that shows the problem,
+- the version of the compiler (`git rev-parse HEAD`) and the options you used,
+- what you expected, if possible with the error code, for example `E0118`.
 
-- Safe `.eon` modules forbid `raw`, inline `asm`, `extern "C"`, and raw pointer dereferences. All unsafe / OS / hardware operations are isolated in `.hal.eon` modules and auditable via `eonc build --audit-tcb`.
-- Eon is an actively developed systems language (pre-1.0). While verified by triple bootstrap, differential fuzzing, and soundness mutation fuzzing, it has not yet undergone a formal third-party security audit and should not yet be deployed in safety-critical production environments.
+If the problem should not be public yet, open an issue without the details and ask for a private way to send them.
+
+## What to expect
+
+Eon is experimental and has not been audited. The compiler is tested with a bootstrap, regression tests and two fuzzers, but known gaps remain. Do not rely on it where a bug could harm people or expose data.
+
+`eon build --audit-tcb` lists the unsafe code of a program, which is the part that the compiler cannot check.

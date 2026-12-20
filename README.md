@@ -79,7 +79,7 @@ error[E0109]: ZM-09: `linear` value `frame` dropped at scope exit without being 
 
 ## Getting started
 
-You need Linux on x86_64, Python 3, a Rust toolchain and about 7 GB of free memory. Rust is needed once, to build the bootstrap compiler.
+You need Linux on an x86_64 processor with AVX2, Python 3, a Rust toolchain and about 7 GB of free memory. Rust is needed once, to build the bootstrap compiler.
 
 ```bash
 git clone https://github.com/M0odPP/Eon.git
@@ -116,7 +116,11 @@ pub fn main(_env: *mut Env) -> i32 {
 | `eon fmt <path>` | Formats source files. `--check` only reports. |
 | `eon lsp` | Starts the language server, used by the [VS Code extension](editors/vscode). |
 
-Without a path, `build` and `run` use the `build.eon` in the current directory, or the only one under `apps/`. `eon run` passes everything after `--` to the program and returns its exit status. You can rebuild a program while it is running: the compiler writes a temporary file and renames it into place. Package builds cache per-module `.emi` artifacts under `out/.eon-cache/` (split by profile), and standalone `eon run` caches under `$XDG_CACHE_HOME/eon/run/`; pass `--rebuild` to force a clean build or `--no-cache` to bypass the cache.
+`eon build --help` lists all options. Without a path, `build` and `run` use the `build.eon` in the current directory, or the only one under `apps/`. `eon run` passes everything after `--` to the program and returns its exit status. You can rebuild a program while it is running: the compiler writes a temporary file and renames it into place.
+
+Builds are incremental. Packages keep their cache in `out/.eon-cache/`, and `eon run` on a single file keeps it in `$XDG_CACHE_HOME/eon/run/`. Use `--rebuild` to build everything again or `--no-cache` to build without the cache.
+
+Release builds for x86_64 use AVX2. For programs that have to run on processors without it, put `--target-cpu=baseline` after `--release`.
 
 ## Targets
 
@@ -139,7 +143,7 @@ eon build --release --target=x86_64-windows apps/eon_calc -o eon_calc.exe
 
 ## Performance
 
-The compiler builds its own 219,000 lines of Eon in release mode in about 17 seconds with a peak of 487 MiB of memory, measured on a Ryzen 5 5600H. Runtime comparisons with Rust are in [bench/BENCHMARKS.md](bench/BENCHMARKS.md). Read the [note on benchmarks](#known-limitations) first.
+The compiler builds its own 223,000 lines of Eon in release mode in about 16 seconds with a peak of 490 MiB of memory, measured on a Ryzen 5 5600H. Runtime comparisons with Rust are in [bench/BENCHMARKS.md](bench/BENCHMARKS.md). Read the [note on benchmarks](#known-limitations) first.
 
 ## Repository layout
 
@@ -148,9 +152,9 @@ The compiler builds its own 219,000 lines of Eon in release mode in about 17 sec
 | [`selfhost/`](selfhost/src) | The compiler, written in Eon |
 | [`compiler/`](compiler) | The frozen bootstrap compiler, written in Rust |
 | [`core/`](core), [`std/`](std) | The library for code without an operating system, and the standard library |
-| [`libs/`](libs) | Windowing, GPU rendering, text, UI, images, SVG, JSON, archives, D-Bus |
+| [`libs/`](libs) | Windowing, GPU rendering, text, UI, audio, images, SVG, JSON, archives, D-Bus, desktop integration |
 | [`apps/eon_calc/`](apps/eon_calc) | A desktop calculator built on those libraries |
-| [`kernel/`](kernel) | A small x86_64 kernel that boots in QEMU |
+| [`kernel/`](kernel) | A small kernel for x86_64 that boots in QEMU |
 | [`utils/`](utils) | `wc`, `grep` and an HTTP server that do not use libc |
 | [`examples/`](examples), [`bench/`](bench), [`tests/`](tests) | Example programs, benchmarks and test suites |
 
@@ -166,6 +170,8 @@ The compiler builds its own 219,000 lines of Eon in release mode in about 17 sec
 - `.bitcast()` accepts types it should reject, such as buffers, pool handles and capabilities.
 - `@size_of` can report less than the real size of a struct whose fields need padding.
 - The linker does not report missing symbols. The program crashes when it calls one.
+- An incremental build leaves out the debug information. Use `--rebuild` before you start a debugger.
+- The specification is ahead of the compiler. For example, hot reload, `spawn_fiber` and the errors E0123, E0130 and E0801 are described there but do not exist yet.
 - There is no package registry. Packages refer to each other by local path.
 - The benchmarks were written for this repository, and several use a different algorithm or explicit SIMD on the Eon side. Use them to spot regressions, not to compare languages.
 
@@ -175,4 +181,4 @@ The compiler builds its own 219,000 lines of Eon in release mode in about 17 sec
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). [`libs/eon_text`](libs/eon_text) contains the Liberation fonts under the [SIL Open Font License](libs/eon_text/OFL.txt). Programs built with `eon_ui` contain these fonts too.

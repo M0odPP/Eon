@@ -1,7 +1,7 @@
-# `compiler/` (`eonc0`) — Bootstrap Seed Only
+# The seed compiler
 
-As of **Phase 8** (Triple Bootstrap `SHA-256(eonc2) == SHA-256(eonc3)` verified bit-for-bit on Linux `x86_64`), the Rust compiler in `compiler/` is frozen in **Bootstrap Seed Only** mode.
+This directory contains `eonc0`, the first Eon compiler, written in Rust. Its only task is to start the bootstrap: it compiles the Eon compiler in [`selfhost/src`](../selfhost/src) for the first time.
 
-- Role: compile `selfhost/` (`eonc0` -> `eonc1`) as the reproducible Stage-0 seed.
-- Policy: all new compiler passes, the optimizing pipeline (`EIR-Opt` + `MachIR`, Phase 9), low-level Linux/microkernel features (Phase 10), and future target backends live exclusively in `selfhost/` written in 100% Safe Eon.
-- Verification: `python3 tools/bootstrap_stage3.py` verifies `eonc0 -> eonc1 -> eonc2 -> eonc3` and asserts `SHA-256(eonc2) == SHA-256(eonc3)`.
+`eonc0` is frozen. New features, optimizations and targets go into `selfhost/src`, which has to stay within the language that `eonc0` understands. This directory changes only if the bootstrap breaks without it.
+
+[`tools/bootstrap_stage3.py`](../tools/bootstrap_stage3.py) runs the whole bootstrap. `eonc0` builds `eonc1`, `eonc1` builds `eonc2`, and `eonc2` builds `eonc3`. The script fails unless `eonc2` and `eonc3` are identical.

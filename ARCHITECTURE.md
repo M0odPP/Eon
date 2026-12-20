@@ -1,114 +1,99 @@
-# Eon Architecture
+# Architecture
 
-This document provides a technical map of the Eon repository, compiler pipeline, multi-target native backends, `@gpu` shader pipeline, runtime/UI libraries, and verification infrastructure.
+This document explains how the compiler, the standard library and the other parts of the repository fit together. The language itself is described in the [specification](spec/00-philosophy-and-guarantees.md).
 
----
-
-## Repository Layout
-
-```text
-Eon/
-├── compiler/            # Stage 0 Bootstrap Seed (eonc0, Rust, 0 external crates, FROZEN)
-├── selfhost/            # Stage 1+ Self-Hosted Compiler (eonc, 100% safe Eon, 47 files, ~212k LOC)
-│   ├── build.eon        # Sandboxed self-host build manifest
-│   └── src/             # Frontend, DBM verifier, EIR-Opt, MachIR, x86_64/AArch64/RV64, linkers, @gpu, fmt, lsp
-├── core/                # Strict freestanding library (10 modules, 0 syscalls, kernels & nostd)
-├── std/                 # Multi-OS zero-C runtime over Capabilities & .hal.eon (Linux/Win/Darwin/Android)
-├── libs/                # Pure-Eon cross-platform graphics, text & GPUI-class UI stack (0 C, 0 OpenGL)
-│   ├── eon_win/         # Unified PlatformWindow (Wayland/X11, Win32, Cocoa, Android, UIKit, nostd fb)
-│   ├── eon_gpu/         # Focused GPUI UI-RHI (Vulkan 1.1+, Metal, pure-Eon SIMD software rasterizer)
-│   ├── eon_text/        # Pure-Eon TrueType parser, Bezier rasterizer, GlyphAtlas, UTF-8 shaper
-│   └── eon_ui/          # GPUI-class UI framework (SlotPool Entities, Flexbox + 2D Grid, widgets, animations)
-├── apps/                # Cross-platform Eon applications
-│   └── eon_calc/        # Cross-platform GUI calculator (0 @hal/raw/@target_*, builds for all 10 targets)
-├── assets/              # Official Eon brand SVG kit (assets/brand/) and Linux XDG icons/MIME (assets/linux/)
-├── editors/             # Official IDE integrations
-│   └── vscode/          # VS Code / Cursor / VSCodium extension (TextMate grammar, wing file icons, eonc lsp)
-├── kernel/              # EonOS-Micro: freestanding x86_64 microkernel (QEMU SMP + 4-level paging)
-├── utils/               # Zero-libc Linux utilities (ewc, egrep, ehttpd on io_uring) + Rust refs
-├── examples/            # End-to-end sample applications (layout_proto, json_parser, compiler_spike)
-├── bench/               # 12-workload Eon vs Safe Rust benchmark harness + BENCHMARKS.md
-├── tests/               # UI diagnostic suite, selfhost regressions, multi-arch & soundness fuzzers
-├── tools/               # Triple-bootstrap driver (bootstrap_stage3.py) & Stage 0/1 oracle
-└── spec/                # Eon v0.2 formal language specification & EBNF grammar
-```
-
----
-
-## Compiler Pipeline (`selfhost/src/`)
+## From source code to a program
 
 ```mermaid
 flowchart TD
-    SRC[".eon / .hal.eon + build.eon"] --> LEX["lexer.eon: UTF-8 + Trojan Source guard + SIMD lexer"]
-    LEX --> PAR["parser.eon + ast.eon: LL(1) / Pratt parser -> SoA AST Arena"]
-    PAR --> RES["resolve.eon + types.eon + target.eon: Module graph, TargetSpec, niche & SoA layout"]
-    RES --> CHK["check.eon + comptime.eon: Type checker & Comptime VM (@target_* dead-branch pruning)"]
-    CHK --> CFG["cfg.eon + borrow.eon + effects.eon: CFG, NLL Second-Class Borrows, linear + errdefer, effects"]
-    CFG --> EIR["eir.eon: SSA EIR + Layout Sharing + EIR-Lint (AST/CFG arenas released)"]
-    EIR --> VER["verify.eon: Relational DBM + Intervals + Known-Bits verifier"]
-    VER -->|--interp| INT["interp.eon: Reference SSA EIR interpreter (semantic oracle)"]
-    VER -->|@gpu| GPU["gpu_check.eon -> gpu_spirv.eon (SPIR-V 1.3) & gpu_msl.eon (MSL 2.4)"]
-    VER -->|--dev / --release / -Oz| OPT["eir_opt.eon: Mem2Reg, SROA, GVN-PRE, SCEV-lite, SLP + Loop Auto-Vec, SoA Fusion"]
-    OPT --> MIR["mach_ir.eon + mach_regalloc.eon: Target-neutral 32-reg MachIR & Linear Scan + IPRA"]
-    MIR -->|x86_64| X64["mach_isel.eon -> mach_opt_x64.eon -> mach_x64.eon + x64_asm.eon"]
-    MIR -->|aarch64| A64["mach_isel_a64.eon -> mach_a64.eon + a64_asm.eon"]
-    MIR -->|riscv64| RV64["mach_isel_rv64.eon -> mach_rv64.eon + rv64_asm.eon"]
-    X64 --> LNK["Native Zero-C Linkers: elf64.eon (GC+ICF+DWARF5) | pe_coff.eon | macho.eon (SHA-256) | apk.eon (v2 ECDSA)"]
-    A64 --> LNK
-    RV64 --> LNK
-    LNK -. "MB02 blobs, .emi libs & impl item diff" .-> EMI["emi.eon + build_sys.eon (eon.lock)"]
+    src["Source files"] --> parse["Lexer and parser"]
+    parse --> names["Name resolution and types"]
+    names --> check["Type checker and comptime"]
+    check --> cfg["Control-flow graph: borrows, linear values, effects"]
+    cfg --> eir["EIR, the intermediate code in SSA form"]
+    eir --> verify["Verifier: proves array bounds and arithmetic"]
+    verify --> interp["Interpreter"]
+    verify --> gpu["SPIR-V and Metal for @gpu functions"]
+    verify --> opt["Optimizer (release builds)"]
+    verify --> codegen["Code generators: x86_64, AArch64, RISC-V 64"]
+    opt --> codegen
+    codegen --> link["Linkers: ELF, PE, Mach-O, APK"]
 ```
 
-### Module Breakdown (`selfhost/src/`)
+1. **Parsing.** Files are parsed in parallel into one syntax tree. Modules from `core/` and `std/` are loaded when a program imports them.
+2. **Names and types.** The compiler builds the module graph, computes the layout of all types and checks every expression. Code in `comptime` runs in a small virtual machine.
+3. **Control flow.** Every function becomes a control-flow graph. On this graph the compiler checks references, `linear` values, pool handles and the effects of functions, for example `@noalloc`.
+4. **EIR.** The graphs are translated into EIR, the intermediate code of the compiler. It is in SSA form: every value is assigned once. `eir_lint` checks that it is well-formed.
+5. **Verification.** The verifier tracks the range of every value, the differences between values and their known bits. It uses them to prove that an index is in bounds and that arithmetic does not overflow. What it cannot prove is a compile error. The optimizer uses the same facts.
+6. **Optimization.** Release builds inline functions, keep values in registers, remove redundant loads and calculations, and vectorize loops.
+7. **Code generation.** The code generators write machine code directly. There is no assembler and no external linker.
 
-| Layer | Modules | Responsibilities |
-| :--- | :--- | :--- |
-| **Diagnostics & Target** | `span.eon`, `diag.eon`, `tok.eon`, `target.eon` | `SourceMap`, symbol `Interner`, `E0xxx`/`ZM-xx` diagnostics, `TargetSpec` (`3 CPUs x 6 OSes`) |
-| **Frontend** | `lexer.eon`, `parser.eon`, `ast.eon`, `resolve.eon`, `types.eon`, `check.eon`, `comptime.eon` | Parallel parsing, module graph, Zero-Mercy rules, `?T` niches & SoA `pool`, `comptime if @target_*` pruning |
-| **Analysis & Verification** | `cfg_ir.eon`, `cfg.eon`, `borrow.eon`, `effects.eon`, `verify.eon` | Second-class borrows (`view fn` / `view struct`), `linear` + `errdefer`, `ArenaPool` brands, `@stack(N)`, relational DBM + known-bits prover |
-| **Mid-Level SSA IR** | `eir.eon`, `eir_opt.eon`, `interp.eon` | SSA construction, `EIR-Lint`, Layout Sharing, in-place EIR compaction, GVN-PRE, SCEV-lite, SLP + loop auto-vectorization, `-Oz` inlining, reference interpreter |
-| **Target-Neutral MachIR & CPUs** | `mach_ir.eon`, `mach_regalloc.eon`, `mach_isel.eon`, `mach_opt_x64.eon`, `mach_x64.eon`, `x64_asm.eon`, `mach_isel_a64.eon`, `mach_a64.eon`, `a64_asm.eon`, `mach_isel_rv64.eon`, `mach_rv64.eon`, `rv64_asm.eon` | Target-neutral 32-register Linear Scan + IPRA, native codegen & assemblers for `x86_64` (SSE2/AVX2/FMA, SysV/Win64/EonCall), `AArch64` (ARMv8+NEON, AAPCS64), and `RISC-V 64` (RV64IMAFD, LP64D) |
-| **Zero-C Linkers & Packagers** | `elf64.eon`, `pe_coff.eon`, `macho.eon`, `apk.eon` | W^X `ELF64` (`EM_X86_64`/`EM_AARCH64`/`EM_RISCV`, PIE/Shared/Freestanding, function GC + Safe ICF, DWARF5), Windows `PE32+` (`.exe`/`.dll`/`.idata`/`.pdata`), macOS/iOS `Mach-O` + SHA-256 ad-hoc `LC_CODE_SIGNATURE` + `.app`, Android `ET_DYN` + binary `AXML` + `zipalign` + APK Signature Scheme v2 (ECDSA P-256) |
-| **Unified `@gpu` Compiler** | `gpu_check.eon`, `gpu_spirv.eon`, `gpu_msl.eon` | `@gpu` / `@layout(std430)` / SIMT barrier verifier, direct `EIR -> SPIR-V 1.3` (Vertex/Fragment/Compute, `spirv-val` verified), `EIR -> MSL 2.4`, `@embed_gpu_spirv` / `@embed_gpu_msl` |
-| **Developer Tooling** | `emi.eon`, `build_sys.eon`, `tcb_audit.eon`, `ui_test.eon`, `fmt.eon`, `lsp.eon`, `main.eon` | Item-level `.emi` interface diff (including `impl` methods) + library archives, `eon.lock`, `--audit-tcb`, `eonc fmt [--check]`, `eonc lsp` (JSON-RPC diagnostics, DBM/stack hover, definition, completion, formatting, quick-fixes) |
+The syntax tree and the control-flow graphs are released as soon as the next step has read them, which keeps the memory use low.
 
----
+## Source files of the compiler
 
-## Cross-Platform Graphics & GPUI-Class UI Stack (`libs/`)
+All files are in [`selfhost/src`](selfhost/src).
+
+| Files | Task |
+| :--- | :--- |
+| `main` | Command line, loading of files, packages, incremental builds |
+| `span`, `diag`, `tok` | Source positions, error messages, token kinds |
+| `lexer`, `parser`, `ast` | Syntax |
+| `resolve`, `types`, `check`, `comptime` | Names, types and layouts, type checker, execution of code at compile time |
+| `cfg`, `cfg_ir` | Control-flow graphs |
+| `borrow`, `effects` | References, linear values and pools; effects, recursion and stack use |
+| `eir`, `verify`, `interp` | Intermediate code, verifier, interpreter |
+| `eir_opt`, `eir_protect` | Optimizer, obfuscation for `@protect` |
+| `target` | Description of the supported targets |
+| `mach_ir`, `mach_regalloc` | Machine code with virtual registers, register allocation |
+| `mach_isel`, `mach_opt_x64`, `mach_x64`, `x64_asm` | x86_64 |
+| `mach_isel_a64`, `mach_opt_a64`, `mach_a64`, `a64_asm` | AArch64 |
+| `mach_isel_rv64`, `mach_opt_rv64`, `mach_rv64`, `rv64_asm` | RISC-V 64 |
+| `elf64`, `pe_coff`, `macho`, `apk_pkg` | Linkers for Linux and bare metal, Windows, macOS and iOS; Android packages |
+| `gpu_check`, `gpu_spirv`, `gpu_msl` | Rules for `@gpu` functions, SPIR-V 1.6 and Metal 2.4 |
+| `emi`, `build_sys` | Cache files and library archives, `build.eon` |
+| `tcb_audit`, `fmt`, `lsp`, `ui_test` | `--audit-tcb`, `eon fmt`, `eon lsp`, `eon test` |
+
+**Two ways to machine code.** Every architecture has a direct code generator that supports all of EIR. Dev builds use only this one. Release builds send a function through `mach_ir` and the register allocator, and fall back to the direct generator if the function contains something that this path does not support.
+
+**Runtime functions.** Programs for Linux do not need a C library. The compiler generates the program start, the memory allocator and the thread scheduler itself, mostly in the `*_asm` files, and links only the functions that a program uses. On Windows, macOS and iOS they call the system libraries.
+
+## Incremental builds
+
+Package builds and `eon run` for x86_64 Linux keep one `.emi` file per module. It contains the hash of the module, its public interface and its machine code. After a change the compiler rebuilds the functions that changed. If the interface of a module changed, the modules that import it are rebuilt too. The cache depends on the compiler, the options and the libraries, and every file has a checksum. If anything does not match, the compiler does a full build.
+
+`eon.lock` records a hash of the source files of every dependency.
+
+## Reproducible output
+
+Most steps use several threads, but their results are always put together in the order of the source code. The number of threads therefore does not change a single byte of the program.
+
+The compiler has to reproduce itself as well. [`tools/bootstrap_stage3.py`](tools/bootstrap_stage3.py) does this:
+
+1. `eonc0`, the frozen compiler in [`compiler/`](compiler) written in Rust, builds `eonc1`.
+2. `eonc1` builds `eonc2`.
+3. `eonc2` builds `eonc3`, which must be identical to `eonc2`.
+
+## Safe and unsafe code
+
+Code that dereferences raw pointers, uses inline assembly or calls C functions is allowed only in files that end in `.hal.eon` and declare the module as `@hal`. All other code is safe code. A package has to name all of these modules in its `build.eon` with `allow_hal`, its own and those of its dependencies. `eon build --audit-tcb` lists every such file of a program with its hash and the number of unsafe places.
+
+- The compiler in `selfhost/src` has no `.hal.eon` files.
+- [`core/`](core) makes no system calls, so it also works on bare metal. Atomics and hardware registers are in `.hal.eon` files.
+- [`std/`](std) is the interface to the operating system. Functions that open files or network connections or allocate memory take a capability such as `FsCap`, `NetCap` or `AllocCap`, which the program receives in `main`. Clocks, processes, threads, Unix sockets and shared libraries do not need one. `std` supports Linux in full, and Windows, macOS and Android in part.
+
+## Libraries
 
 ```mermaid
-flowchart TB
-    APP["apps/eon_calc (100% safe .eon — 0 @hal, 0 raw, 0 @target_*)"] --> UI["libs/eon_ui (GPUI-class framework)"]
-    UI --> TEXT["libs/eon_text (TrueType parser + Bezier rasterizer + R8 GlyphAtlas + UTF-8 shaper)"]
-    UI --> GPU["libs/eon_gpu (Focused UI-RHI + @gpu SPIR-V/MSL shaders — ZERO OpenGL)"]
-    UI --> WIN["libs/eon_win (Unified PlatformWindow + EventQueue)"]
-    GPU -->|Linux / Windows / Android| VK["Vulkan 1.1+ (dynamic loader, embedded SPIR-V)"]
-    GPU -->|macOS / iOS| MTL["Metal (ObjC runtime, embedded MSL)"]
-    GPU -->|nostd / CI / fallback| SOFT["eon_gpu_soft (100% pure-Eon SIMD software rasterizer)"]
-    WIN --> HAL["Thin .hal.eon Adapters: Wayland/X11 | Win32 | Cocoa | Android NativeActivity | UIKit | 3-arch nostd FB"]
+flowchart TD
+    calc["apps/eon_calc"] --> ui["eon_ui: elements, layout, input"]
+    ui --> text["eon_text: fonts and text layout"]
+    ui --> gpu["eon_gpu: drawing"]
+    ui --> win["eon_win: windows and events"]
+    text --> gpu
+    gpu --> win
 ```
 
-- **Zero C Toolchain, Zero OpenGL:** All 4 libraries compile and link natively via `eonc` with zero `gcc`/`clang`/`ld` and zero external C graphics/font/layout libraries.
-- **Zero Per-Frame Heap Allocations:** `eon_ui` drives a GPUI-identical 3-phase frame (`request_layout -> prepaint -> paint`) over reusable SoA arrays and `ArenaPool` / `SlotPool` storage, supporting `100,000` live Flexbox/Grid widgets in `< 8.3 ms` (`> 135 FPS`).
+`eon_win` opens windows with Wayland, X11, Win32, Cocoa, UIKit or Android, or draws to a framebuffer without an operating system. `eon_gpu` draws with Vulkan, Metal or in software. The application is the same on all of them.
 
----
-
-## Trust Boundary: `core/`, `std/`, and `.hal.eon`
-
-- **100% Safe `.eon` modules** cannot use `raw`, raw pointer dereferences, inline `asm`, or `extern "C"` (`E0111`).
-- **`.hal.eon` modules** explicitly isolate unsafe hardware/OS interfaces (`module ... @hal;`). Public functions in `.hal.eon` cannot leak raw pointer types into safe `.eon` modules (`E0801`).
-- **`eonc build --audit-tcb`** computes SHA-256 digests of every `.hal.eon` file in a build and counts all `raw`, `asm`, and `extern "C"` sites. Both `selfhost/src/` and `apps/eon_calc/src/` have **zero** `@hal`/`raw`/`asm`/`extern "C"` usage.
-- **`core/`** contains zero syscalls and compiles identically for freestanding bare-metal kernels (`EonOS-Micro`, `apps/eon_calc` on `nostd`) and hosted OS executables.
-- **`std/`** wraps OS primitives behind explicit `Env` capabilities (`AllocCap`, `FsCap`, `DirCap`, `ClockCap`, `IoCap`, `ArgsCap`) across Linux, Windows, macOS/iOS, and Android.
-
----
-
-## Multi-Threaded Determinism & Triple Bootstrap
-
-- **Memory-Bounded Parallelism:** Parsing, type checking, CFG/borrow/effect analysis, EIR lowering, DBM verification, optimization, and codegen scale adaptively (`1 / 4 / 8 / 12` workers or `-j N`) while releasing AST/CFG arenas immediately after EIR lowering and compacting EIR in-place to keep `selfhost/src` Peak RSS **below `450 MiB`**.
-- **Bit-Exact Determinism:** Every parallel pass merges results in canonical symbol/module order, guaranteeing `-j 1 == -j 4 == -j 12 == auto` bit-for-bit.
-- **Triple Bootstrap (`tools/bootstrap_stage3.py`):**
-  1. **Stage 1:** Frozen Rust seed (`eonc0`) compiles `selfhost/src/` -> `eonc1`.
-  2. **Stage 2:** `eonc1` compiles `selfhost/src/` -> `eonc2` / `eonc2_rel`.
-  3. **Stage 3:** `eonc2` / `eonc2_rel` compiles `selfhost/src/` -> `eonc3` / `eonc3_rel`.
-  4. **Assertion:** `SHA-256(Stage 2) == SHA-256(Stage 3)` bit-for-bit in both `--dev` and `--release`.
+The other libraries do not depend on these or on each other: `eon_archive`, `eon_audio`, `eon_dbus`, `eon_img`, `eon_json`, `eon_svg` and `eon_xdg`. Only `eon_audio` needs `.hal.eon` files.
