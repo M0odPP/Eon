@@ -143,7 +143,7 @@ eon build --release --target=x86_64-windows apps/eon_calc -o eon_calc.exe
 
 ## Performance
 
-The compiler builds its own 223,000 lines of Eon in release mode in about 16 seconds with a peak of 490 MiB of memory, measured on a Ryzen 5 5600H. Runtime comparisons with Rust are in [bench/BENCHMARKS.md](bench/BENCHMARKS.md). Read the [note on benchmarks](#known-limitations) first.
+The compiler builds its own 223,000 lines of Eon in release mode in about 16 seconds with a peak of about 500 MiB of memory, measured on a Ryzen 5 5600H. Runtime comparisons with Rust are in [bench/BENCHMARKS.md](bench/BENCHMARKS.md). Read the [note on benchmarks](#known-limitations) first.
 
 ## Repository layout
 
