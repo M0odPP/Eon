@@ -3291,17 +3291,109 @@ fn try_restore_cached_bin(
     return ok;
 }
 
+fn queue_evaluated_fn(
+    alloc: *mut AllocCap,
+    arena: *ast.AstArena,
+    decl_id: u32,
+    interner: *span.SymInterner,
+    work: *mut col.DynBuf[u32],
+) -> !OutOfMemory {
+    let d = arena.get_decl(decl_id) orelse { return; };
+    let f = arena.get_fn_decl(d.payload) orelse { return; };
+    if f.is_comptime || decl_has_gpu_attr(arena, d.attrs, interner) || decl_has_gpu_attr(arena, f.effects, interner) {
+        try work.push(alloc, decl_id);
+    }
+    return;
+}
+
+/// Shaders, comptime functions and constants are evaluated in the module that uses them, so the
+/// interface of a module needs the bodies of everything they call. Collects the ids of the functions
+/// of `unit` that shaders, comptime functions and constants mention, directly or through each other.
+fn collect_evaluated_fns(
+    alloc: *mut AllocCap,
+    src: *[u8],
+    arena: *ast.AstArena,
+    unit: *ast.UnitNode,
+    interner: *span.SymInterner,
+    out: *mut col.HashSetU64,
+) -> !OutOfMemory {
+    var by_name = try col.HashMap.[u32].init(alloc, 64_usize);
+    errdefer by_name.destroy(alloc);
+    var work = try col.DynBuf.[u32].init(alloc, 32_usize);
+    errdefer work.destroy(alloc);
+
+    let decls = arena.decl_list_range(unit.decls);
+    var di: usize = 0_usize;
+    while di < decls.len {
+        if let d = arena.get_decl(decls[di]) {
+            if d.kind == .Fn {
+                if let f = arena.get_fn_decl(d.payload) {
+                    try by_name.insert(alloc, f.name.sym.widen.[u64](), decls[di]);
+                }
+                try queue_evaluated_fn(alloc, arena, decls[di], interner, &mut work);
+            } else if d.kind == .Const {
+                try work.push(alloc, decls[di]);
+            } else if d.kind == .Impl {
+                if let im = arena.get_impl_decl(d.payload) {
+                    let sub_ids = arena.decl_list_range(im.decls);
+                    var mi: usize = 0_usize;
+                    while mi < sub_ids.len {
+                        if let sd = arena.get_decl(sub_ids[mi]) {
+                            if sd.kind == .Fn {
+                                try queue_evaluated_fn(alloc, arena, sub_ids[mi], interner, &mut work);
+                            }
+                        }
+                        mi = mi +% 1_usize;
+                    }
+                }
+            }
+        }
+        di = di +% 1_usize;
+    }
+
+    while work.len() > 0_usize {
+        let decl_id = work.pop() orelse { break; };
+        let d = arena.get_decl(decl_id) orelse { continue; };
+        let text = slice_u32(src, d.span.start, d.span.end);
+        var pos: usize = 0_usize;
+        while pos < text.len {
+            if !is_ident_byte_stub(text[pos]) {
+                pos = pos +% 1_usize;
+                continue;
+            }
+            var end = pos;
+            while end < text.len && is_ident_byte_stub(text[end]) {
+                end = end +% 1_usize;
+            }
+            if let sym = interner.lookup(text[pos..end]) {
+                if let callee = by_name.get(sym.widen.[u64]()) {
+                    if try out.insert(alloc, callee.widen.[u64]()) {
+                        try work.push(alloc, callee);
+                    }
+                }
+            }
+            pos = end;
+        }
+    }
+
+    work.destroy(alloc);
+    by_name.destroy(alloc);
+    return;
+}
+
 fn append_stub_fn_decl(
     alloc: *mut AllocCap,
     src: *[u8],
     arena: *ast.AstArena,
     d: *ast.DeclNode,
     fn_id: u32,
+    is_evaluated: bool,
     interner: *span.SymInterner,
     out: *mut str.StrBuf,
 ) -> !OutOfMemory {
     if let fn_n = arena.get_fn_decl(fn_id) {
-        let keep_full = fn_n.is_comptime
+        let keep_full = is_evaluated
+            || fn_n.is_comptime
             || fn_n.generics.len > 0_u32
             || decl_has_inline_attr(arena, d.attrs, interner)
             || decl_has_inline_attr(arena, fn_n.effects, interner)
@@ -3384,12 +3476,17 @@ fn extract_module_stub(
         ii = ii +% 1_usize;
     }
 
+    var evaluated = try col.HashSetU64.init(alloc, 16_usize);
+    errdefer evaluated.destroy(alloc);
+    try collect_evaluated_fns(alloc, src, arena, unit, interner, &mut evaluated);
+
     let decls = arena.decl_list_range(unit.decls);
     var di: usize = 0_usize;
     while di < decls.len {
         if let d = arena.get_decl(decls[di]) {
             if d.kind == .Fn {
-                try append_stub_fn_decl(alloc, src, arena, d, d.payload, interner, out_stub);
+                let is_evaluated = evaluated.contains(decls[di].widen.[u64]());
+                try append_stub_fn_decl(alloc, src, arena, d, d.payload, is_evaluated, interner, out_stub);
             } else if d.kind == .Sys {
                 try append_stub_sys_decl(alloc, src, arena, d, d.payload, interner, out_stub);
             } else if d.kind == .Impl {
@@ -3405,7 +3502,7 @@ fn extract_module_stub(
                                     while mi < sub_ids.len {
                                         if let sd = arena.get_decl(sub_ids[mi]) {
                                             if sd.kind == .Fn {
-                                                try append_stub_fn_decl(alloc, src, arena, sd, sd.payload, interner, out_stub);
+                                                try append_stub_fn_decl(alloc, src, arena, sd, sd.payload, false, interner, out_stub);
                                             } else {
                                                 try out_stub.push_bytes_grow(alloc, slice_u32(src, sd.span.start, sd.span.end));
                                                 try out_stub.push_byte_grow(alloc, b'\n');
@@ -3431,6 +3528,7 @@ fn extract_module_stub(
         }
         di = di +% 1_usize;
     }
+    evaluated.destroy(alloc);
     return;
 }
 
@@ -3505,8 +3603,47 @@ fn collect_unit_fn_hashes(
     return;
 }
 
+/// Marks in the import list of a file, next to the names of the modules. `@embed_gpu_spirv` finds its
+/// target by name, so a file that uses it depends on every module with shaders. A shader contains the
+/// code of the functions it calls, so a file with such functions is part of the shaders of others.
+fn push_import_mark(alloc: *mut AllocCap, out: *mut str.StrBuf, mark: *str) -> !OutOfMemory {
+    if out.len() > 0_usize {
+        try out.push_byte_grow(alloc, b'\n');
+    }
+    try out.push_str_grow(alloc, mark);
+    return;
+}
+
+fn file_embeds_shaders(manifest: *emi.IncProgramManifest, idx: usize) -> bool {
+    return imports_nl_contains_mod(manifest.file_imports(idx), "@embeds_gpu".as_bytes());
+}
+
+fn file_is_shader_code(manifest: *emi.IncProgramManifest, idx: usize) -> bool {
+    return imports_nl_contains_mod(manifest.file_imports(idx), "@gpu_code".as_bytes());
+}
+
+fn unit_has_shader(arena: *ast.AstArena, unit_id: u32, interner: *span.SymInterner) -> bool {
+    let unit = arena.get_unit(unit_id) orelse { return false; };
+    let decls = arena.decl_list_range(unit.decls);
+    var di: usize = 0_usize;
+    while di < decls.len {
+        if let d = arena.get_decl(decls[di]) {
+            if d.kind == .Fn {
+                if let f = arena.get_fn_decl(d.payload) {
+                    if decl_has_gpu_attr(arena, d.attrs, interner) || decl_has_gpu_attr(arena, f.effects, interner) {
+                        return true;
+                    }
+                }
+            }
+        }
+        di = di +% 1_usize;
+    }
+    return false;
+}
+
 fn format_unit_imports_nl(
     alloc: *mut AllocCap,
+    sm: *span.SourceMap,
     arena: *ast.AstArena,
     unit_id: u32,
     interner: *span.SymInterner,
@@ -3527,6 +3664,9 @@ fn format_unit_imports_nl(
             try out.push_bytes_grow(alloc, one.as_bytes());
         }
         i = i +% 1_usize;
+    }
+    if source_mentions_any_nl_sym(sm.file_text(unit.file), "embed_gpu_spirv\nembed_gpu_msl".as_bytes()) {
+        try push_import_mark(alloc, out, "@embeds_gpu");
     }
     one.destroy(alloc);
     return;
@@ -3818,6 +3958,7 @@ fn save_full_emi_caches(
     emi_cache_dir: *[u8],
     cap_opt: ?*mach_x64.CapturedProgramBlobs,
     elf_bytes: *[u8],
+    shader_code_mods: *col.HashSetU64,
 ) -> !OutOfMemory | Utf8Error {
     if emi_cache_dir.len == 0_usize || user_file_count == 0_usize {
         return;
@@ -3893,7 +4034,12 @@ fn save_full_emi_caches(
         if ui < user_file_count {
             imp_buf.clear();
             if can_inc_now {
-                try format_unit_imports_nl(alloc, arena, uid, interner, &mut imp_buf);
+                try format_unit_imports_nl(alloc, sm, arena, uid, interner, &mut imp_buf);
+                if let msym = interner.lookup(mod_name) {
+                    if shader_code_mods.contains(msym.widen.[u64]()) {
+                        try push_import_mark(alloc, &mut imp_buf, "@gpu_code");
+                    }
+                }
             }
             try manifest.add_file_ex(
                 alloc, fpath, mod_name, imp_buf.as_bytes(), fsz, fsec, fnsec, unit.is_hal, file_sha.bytes, copy iface_bytes,
@@ -4016,6 +4162,10 @@ fn mark_unchanged_fns_in_dirty_unit(
     var stub_fn_ids = try col.DynBuf.[u32].init(alloc, 32_usize);
     errdefer stub_fn_ids.destroy(alloc);
 
+    var evaluated = try col.HashSetU64.init(alloc, 16_usize);
+    errdefer evaluated.destroy(alloc);
+    try collect_evaluated_fns(alloc, src, arena, unit, interner, &mut evaluated);
+
     let ds = decl_ids.as_slice();
     var di: usize = 0_usize;
     while di < ds.len {
@@ -4025,7 +4175,8 @@ fn mark_unchanged_fns_in_dirty_unit(
                     let has_own_eff = decl_has_effect_attr(arena, d.attrs, interner)
                         || decl_has_effect_attr(arena, fn_n.effects, interner);
                     let priv_for_eff = has_eff_fns && !d.is_pub && !has_own_eff;
-                    let keep_full = fn_n.is_comptime
+                    let keep_full = evaluated.contains(ds[di].widen.[u64]())
+                        || fn_n.is_comptime
                         || fn_n.generics.len > 0_u32
                         || decl_has_inline_attr(arena, d.attrs, interner)
                         || decl_has_inline_attr(arena, fn_n.effects, interner)
@@ -4096,6 +4247,7 @@ fn mark_unchanged_fns_in_dirty_unit(
         si = si +% 1_usize;
     }
 
+    evaluated.destroy(alloc);
     stub_fn_ids.destroy(alloc);
     decl_ids.destroy(alloc);
     return;
@@ -4143,6 +4295,7 @@ fn inc_compile_partial_units(
     );
     errdefer eir_prog.destroy(alloc);
     try eir.populate_stable_syms(alloc, &mut eir_prog, &resolved, &tenv, interner);
+    var needs_full_build = false;
     if pre_err == 0_usize {
         let vr = if copts.opt.opt_level > 0_u8 {
             try verify.verify_program_with_facts_and_jobs(
@@ -4157,8 +4310,11 @@ fn inc_compile_partial_units(
         try eir.apply_layout_sharing(alloc, &mut eir_prog, &tenv);
         try eir_prog.release_verify_dump_meta(alloc);
         try gpu_check.validate_all_gpu_fns(alloc, &eir_prog, &tenv, interner, diags);
-        if !diags.has_errors() {
-            try materialize_embedded_gpu_shaders(alloc, &mut eir_prog, &tenv, interner, diags);
+        // The bodies of helpers in other modules are not in the cache.
+        needs_full_build = try gpu_check.any_shader_calls_cached_fn(alloc, &eir_prog);
+        if !diags.has_errors() && !needs_full_build {
+            let all_found = try materialize_embedded_gpu_shaders(alloc, &mut eir_prog, &tenv, interner, diags, true);
+            needs_full_build = !all_found;
         }
     }
 
@@ -4167,7 +4323,9 @@ fn inc_compile_partial_units(
     }
 
     var status: u8 = 0_u8;
-    if diags.has_errors() {
+    if needs_full_build {
+        status = 0_u8;
+    } else if diags.has_errors() {
         err_buf.clear();
         try diags.render_all(alloc, sm, err_buf);
         status = 2_u8;
@@ -5356,9 +5514,20 @@ fn try_incremental_emi_build(
                 let sym_hi = rqhi_s[rqi];
                 rqi = rqi +% 1_usize;
                 let src_mod = manifest.file_mod(src_fidx);
+                var src_has_shader = false;
+                let fdp_src = file_dirty_pos.as_slice();
+                if src_fidx < fdp_src.len {
+                    let src_pos = fdp_src[src_fidx].widen.[usize]();
+                    let duid_src = dirty_uids.as_slice();
+                    if src_pos < duid_src.len {
+                        src_has_shader = unit_has_shader(&arena, duid_src[src_pos], &interner);
+                    }
+                }
                 var cand_fi: usize = 0_usize;
                 while cand_fi < n_files && cutoff_ok && !rev_parse_err {
-                    if imports_nl_contains_mod(manifest.file_imports(cand_fi), src_mod) {
+                    if imports_nl_contains_mod(manifest.file_imports(cand_fi), src_mod)
+                        || (src_has_shader && file_embeds_shaders(&manifest, cand_fi))
+                    {
                         let fdp_ro = file_dirty_pos.as_slice();
                         let existing_pos = if cand_fi < fdp_ro.len { fdp_ro[cand_fi] } else { 0xFFFFFFFF_u32 };
                         if existing_pos != 0xFFFFFFFF_u32 {
@@ -5455,7 +5624,10 @@ fn try_incremental_emi_build(
                             }
                             let cmsym = try interner.intern(&mut env.alloc, mod_buf.as_bytes());
                             try loaded_mods.insert(&mut env.alloc, cmsym.widen.[u64](), 1_u8);
-                            if src_mode == STUB_DIFF_ALL || unit_has_inline_or_generic_decl(&arena, cuid, &interner) {
+                            if src_mode == STUB_DIFF_ALL
+                                || unit_has_inline_or_generic_decl(&arena, cuid, &interner)
+                                || unit_has_shader(&arena, cuid, &interner)
+                            {
                                 let irq_m2 = in_rev_q.as_mut_slice();
                                 if cand_fi < irq_m2.len && irq_m2[cand_fi] == 0_u8 {
                                     irq_m2[cand_fi] = 1_u8;
@@ -5470,6 +5642,16 @@ fn try_incremental_emi_build(
                     cand_fi = cand_fi +% 1_usize;
                 }
             }
+        }
+
+        // Interfaces do not show changes in the code that shaders of other modules contain.
+        var gci: usize = 0_usize;
+        while gci < dirty_idxs.len() && cutoff_ok {
+            let gc_s = dirty_idxs.as_slice();
+            if gci < gc_s.len && file_is_shader_code(&manifest, gc_s[gci]) {
+                cutoff_ok = false;
+            }
+            gci = gci +% 1_usize;
         }
 
         // Apply function-level early cutoff only to body-only dirty modules (full-recomp modules compile all fns).
@@ -5638,7 +5820,7 @@ fn try_incremental_emi_build(
                         break;
                     }
                     if is_full || iface_chg {
-                        try format_unit_imports_nl(&mut env.alloc, &arena, uid, &interner, &mut imp_buf);
+                        try format_unit_imports_nl(&mut env.alloc, &sm, &arena, uid, &interner, &mut imp_buf);
                         try manifest.set_file_hashes_and_imports(
                             &mut env.alloc, fidx, copy new_fsha.bytes, copy new_iface.bytes, imp_buf.as_bytes(),
                         );
@@ -5884,6 +6066,8 @@ fn compile_loaded_to_elf_file(
 
     var ct = try ctvm.CtArena.init(alloc);
     errdefer ct.destroy(alloc);
+    var shader_code_mods = try col.HashSetU64.init(alloc, 8_usize);
+    errdefer shader_code_mods.destroy(alloc);
     var pre_err: usize = 0_usize;
     var eir_prog = try build_lower_to_eir_stage(
         alloc, clock, arena, can_free_arena, unit_ids, &mut resolved, &mut tenv, &mut ct, interner, diags, profile_phases, jobs, &mut pre_err,
@@ -5920,7 +6104,8 @@ fn compile_loaded_to_elf_file(
         try eir_prog.release_verify_dump_meta(alloc);
         try gpu_check.validate_all_gpu_fns(alloc, &eir_prog, &tenv, interner, diags);
         if !diags.has_errors() {
-            try materialize_embedded_gpu_shaders(alloc, &mut eir_prog, &tenv, interner, diags);
+            _ = try materialize_embedded_gpu_shaders(alloc, &mut eir_prog, &tenv, interner, diags, false);
+            try gpu_check.collect_shader_code_modules(alloc, &eir_prog, &mut shader_code_mods);
         }
     }
     if can_free_arena {
@@ -6001,6 +6186,7 @@ fn compile_loaded_to_elf_file(
                             emi_cache_dir,
                             &cap,
                             cr.elf.bytes.as_slice(),
+                            &shader_code_mods,
                         );
                     } else {
                         try save_full_emi_caches(
@@ -6019,6 +6205,7 @@ fn compile_loaded_to_elf_file(
                             emi_cache_dir,
                             null,
                             cr.elf.bytes.as_slice(),
+                            &shader_code_mods,
                         );
                     }
                 }
@@ -6046,6 +6233,7 @@ fn compile_loaded_to_elf_file(
                         emi_cache_dir,
                         null,
                         cr.elf.bytes.as_slice(),
+                        &shader_code_mods,
                     );
                 }
                 cr
@@ -6154,6 +6342,7 @@ fn compile_loaded_to_elf_file(
         }
     }
 
+    shader_code_mods.destroy(alloc);
     eir_prog.destroy(alloc);
     ct.destroy(alloc);
     tenv.destroy(alloc);
@@ -8363,7 +8552,7 @@ fn run_loaded_interp(
         try eir_prog.release_verify_dump_meta(alloc);
         try gpu_check.validate_all_gpu_fns(alloc, &eir_prog, &tenv, interner, diags);
         if !diags.has_errors() {
-            try materialize_embedded_gpu_shaders(alloc, &mut eir_prog, &tenv, interner, diags);
+            _ = try materialize_embedded_gpu_shaders(alloc, &mut eir_prog, &tenv, interner, diags, false);
         }
     }
     if !diags.has_errors() {
@@ -8868,13 +9057,18 @@ fn find_gpu_fn_by_sym(eir_prog: *eir.EirProgram, sym: u32) -> ?u32 {
     return null;
 }
 
+/// Replaces `@embed_gpu_spirv` and `@embed_gpu_msl` with the code of the shader. An incremental build
+/// does not see every module: `is_partial` skips an unknown shader and returns false instead of
+/// reporting an error.
 fn materialize_embedded_gpu_shaders(
     alloc: *mut AllocCap,
     eir_prog: *mut eir.EirProgram,
     env: *types.TypeEnv,
     interner: *span.SymInterner,
     diags: *mut diag.DiagBag,
-) -> !OutOfMemory {
+    is_partial: bool,
+) -> bool ! OutOfMemory {
+    var all_found = true;
     var cache = try col.DynBuf.[EmbeddedShaderCacheEntry].init(alloc, 8_usize);
     errdefer cache.destroy(alloc);
 
@@ -8966,10 +9160,13 @@ fn materialize_embedded_gpu_shaders(
                                 im.ty0 = ret_ty;
                             }
                         } else {
-                            _ = try diags.emit_error(
-                                alloc, diag.E0821, isp,
-                                "`@embed_gpu_spirv`/`@embed_gpu_msl` target is not a known `@gpu` function",
-                            );
+                            all_found = false;
+                            if !is_partial {
+                                _ = try diags.emit_error(
+                                    alloc, diag.E0821, isp,
+                                    "`@embed_gpu_spirv`/`@embed_gpu_msl` target is not a known `@gpu` function",
+                                );
+                            }
                         }
                     }
                     ii = ii +% 1_u32;
@@ -8981,7 +9178,7 @@ fn materialize_embedded_gpu_shaders(
     }
 
     cache.destroy(alloc);
-    return;
+    return all_found;
 }
 
 fn cmd_emit_gpu(env: *mut Env, is_msl: bool) -> i32 ! OutOfMemory | Utf8Error {

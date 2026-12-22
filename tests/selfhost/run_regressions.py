@@ -317,6 +317,127 @@ def test_emi_user_error_tags_stable(eonc: str):
     print("[PASS] Error tags stay the same across incremental builds")
 
 
+def test_incremental_contracts(eonc: str):
+    """Calls into cached functions are checked against their `where` and `ensures` clauses."""
+    dep = (
+        "module app.dep;\n"
+        "pub struct Limit { pub max: usize; }\n"
+        "impl Limit {\n"
+        "    pub fn clamp(self: *Self, n: usize, max: usize) -> usize\n"
+        "        ensures return <= max\n"
+        "    { return if self.max < max { if n < self.max { n } else { self.max } } else { max }; }\n"
+        "}\n"
+        "pub fn at_most(n: usize, max: usize) -> usize\n"
+        "    ensures return <= max\n"
+        "{ return if n <= max { n } else { max }; }\n"
+        "pub fn pick(i: usize) -> u32\n"
+        "    where i < 4_usize\n"
+        "{\n"
+        "    let t: [4]u32 = [10_u32, 11_u32, 12_u32, 13_u32];\n"
+        "    return t[i];\n"
+        "}\n"
+    )
+
+    def main_text(index: int, code: int) -> str:
+        return (
+            "module app.main;\n"
+            "import app.dep;\n"
+            "fn local_at_most(n: usize, max: usize) -> usize\n"
+            "    ensures return <= max\n"
+            "{ return if n <= max { n } else { max }; }\n"
+            "fn local_pick(i: usize) -> u32\n"
+            "    where i < 4_usize\n"
+            "{ return dep.pick(i); }\n"
+            "pub fn main() -> i32 {\n"
+            "    let data: [5]u8 = [1_u8, 2_u8, 3_u8, 4_u8, 5_u8];\n"
+            "    let lim = dep.Limit.{ max: 3_usize };\n"
+            "    let a = data[0_usize..dep.at_most(9_usize, data.len)];\n"
+            "    let b = data[0_usize..lim.clamp(4_usize, data.len)];\n"
+            "    let c = data[0_usize..local_at_most(2_usize, data.len)];\n"
+            "    if a.len != 5_usize || b.len != 3_usize || c.len != 2_usize { return 1_i32; }\n"
+            f"    if dep.pick({index}_usize) != 13_u32 || local_pick({index}_usize) != 13_u32 {{ return 2_i32; }}\n"
+            f"    return {code}_i32;\n"
+            "}\n"
+        )
+
+    for flags in (["--dev"], ["--release"]):
+        with tempfile.TemporaryDirectory(prefix="eon_inc_contracts_") as td:
+            td_p = Path(td)
+            dep_path, main_path, exe = td_p / "dep.eon", td_p / "main.eon", td_p / "app"
+            cmd = [eonc, "build", *flags, "--emi-cache", str(td_p / "cache"), str(dep_path), str(main_path), "-o", str(exe)]
+            dep_path.write_text(dep)
+            for code in (40, 41):  # a full build, then only main.eon with dep.eon from the cache
+                main_path.write_text(main_text(3, code))
+                r = run_cmd(cmd)
+                assert r.returncode == 0, f"{flags}: `ensures` of a cached function was lost:\n{r.stderr}"
+                assert run_cmd([str(exe)]).returncode == code
+            main_path.write_text(main_text(4, 42))
+            r = run_cmd(cmd)
+            assert r.returncode != 0, f"{flags}: a call that breaks `where` of a cached function was accepted"
+            assert r.stderr.count("precondition") >= 2, r.stderr
+
+    print("[PASS] Contracts of cached functions in incremental builds")
+
+
+def test_incremental_shaders(eonc: str):
+    """Shaders keep the helpers they call when the helpers come from the cache."""
+    shaders = (
+        "module app.shaders;\n"
+        "import app.curve;\n"
+        "fn half(x: f32) -> f32 {{ return x * {factor}_f32; }}\n"
+        "fn quarter(x: f32) -> f32 {{ return half(half(x)); }}\n"
+        "@gpu(.Fragment)\n"
+        "pub fn fade_fs(@location(0) x: f32) -> f32x4 {{\n"
+        "    return f32x4.{{ quarter(x), curve.ease(x), 0.0_f32, 1.0_f32 }};\n"
+        "}}\n"
+    )
+    curve = "module app.curve;\npub fn ease(x: f32) -> f32 @noalloc @noblock {{ return x * x + {offset}_f32; }}\n"
+    main = (
+        "module app.main;\n"
+        "{shader_import}"
+        "import std.rt;\n"
+        "pub fn main() -> i32 {{\n"
+        "    let code = @embed_gpu_spirv({shader});\n"
+        "    var i: usize = 0_usize;\n"
+        "    while i < code.len {{ rt.print_u64(code[i].widen.[u64]()); rt.print_str(\" \"); i = i +% 1_usize; }}\n"
+        "    return {code}_i32;\n"
+        "}}\n"
+    )
+    # A shader can also be named by a string, without an import.
+    for shader, shader_import in (("shaders.fade_fs", "import app.shaders;\n"), ('"fade_fs"', "")):
+        with tempfile.TemporaryDirectory(prefix="eon_inc_shaders_") as td:
+            td_p = Path(td)
+            files = [td_p / name for name in ("curve.eon", "shaders.eon", "main.eon")]
+
+            def build(factor: str, offset: str, code: int, cache: Path) -> bytes:
+                texts = (
+                    curve.format(offset=offset),
+                    shaders.format(factor=factor),
+                    main.format(code=code, shader=shader, shader_import=shader_import),
+                )
+                for path, text in zip(files, texts):
+                    if not path.exists() or path.read_text() != text:
+                        path.write_text(text)
+                exe = cache.with_suffix(".exe")
+                r = run_cmd([eonc, "build", "--dev", "--emi-cache", str(cache), *map(str, files), "-o", str(exe)])
+                assert r.returncode == 0, r.stderr
+                r = run_cmd([str(exe)])
+                assert r.returncode == code, (r.returncode, r.stderr)
+                return bytes(int(b) for b in r.stdout.split())
+
+            steps = [("0.5", "1.0", 3), ("0.5", "1.0", 4), ("0.25", "1.0", 4), ("0.25", "2.0", 4)]
+            for n, step in enumerate(steps):
+                incremental = build(*step, td_p / "cache")
+                clean = build(*step, td_p / f"clean{n}")
+                assert incremental == clean, f"{shader}, step {n}: the shader differs from a clean build"
+                module = td_p / "fade.spv"
+                module.write_bytes(incremental)
+                r = run_cmd(["spirv-val", "--target-env", "vulkan1.3", str(module)])
+                assert r.returncode == 0, f"{shader}, step {n}: {r.stdout}{r.stderr}"
+
+    print("[PASS] Shaders with cached helper functions")
+
+
 def test_real_native_stack_budget(eonc: str):
     """@stack(N) must count the machine frame, the callees and the registers saved by @interrupt."""
     with tempfile.TemporaryDirectory(prefix="eon_stk_reg_") as td:
@@ -3156,6 +3277,8 @@ def main() -> int:
     test_emi_invalidation(eonc)
     test_emi_user_error_tags_stable(eonc)
     test_incremental_real_projects(eonc)
+    test_incremental_contracts(eonc)
+    test_incremental_shaders(eonc)
     test_real_native_stack_budget(eonc)
     test_inline_stack_limit(eonc)
     test_debug_info(eonc)
