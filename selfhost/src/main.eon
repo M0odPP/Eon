@@ -3614,6 +3614,190 @@ fn push_import_mark(alloc: *mut AllocCap, out: *mut str.StrBuf, mark: *str) -> !
     return;
 }
 
+/// The module of the type in `impl dom.Doc { ... }` or `impl Doc { ... }`, or an empty name when the type
+/// belongs to the module of the `impl` itself.
+fn format_impl_target_module(
+    alloc: *mut AllocCap,
+    arena: *ast.AstArena,
+    unit_id: u32,
+    impl_id: u32,
+    interner: *span.SymInterner,
+    out: *mut str.StrBuf,
+) -> !OutOfMemory {
+    out.clear();
+    let im = arena.get_impl_decl(impl_id) orelse { return; };
+    let target = arena.get_type(im.target_type) orelse { return; };
+    if target.kind != .Path { return; }
+    let segs = arena.idents_range(target.list);
+    if segs.len == 0_usize { return; }
+    let unit = arena.get_unit(unit_id) orelse { return; };
+    let imps = arena.imports_range(unit.imports);
+    var i: usize = 0_usize;
+    while i < imps.len {
+        let path = arena.idents_range(imps[i].path);
+        var is_source = false;
+        if segs.len == 1_usize {
+            if imps[i].tail_kind == .Items {
+                let items = arena.import_items_range(imps[i].items);
+                var k: usize = 0_usize;
+                while k < items.len {
+                    if items[k].name.sym == segs[0_usize].sym || items[k].alias.sym == segs[0_usize].sym {
+                        is_source = true;
+                    }
+                    k = k +% 1_usize;
+                }
+            }
+        } else if imps[i].tail_kind == .Alias {
+            is_source = imps[i].alias.sym == segs[0_usize].sym;
+        } else if imps[i].tail_kind == .None && path.len > 0_usize {
+            is_source = path[path.len - 1_usize].sym == segs[segs.len - 2_usize].sym;
+        }
+        if is_source {
+            try format_ident_range_dotted(alloc, arena, imps[i].path, interner, out);
+            return;
+        }
+        i = i +% 1_usize;
+    }
+    return;
+}
+
+/// Marks `@extends <module>` for the methods that a file adds to the types of other modules. Callers of
+/// such a method do not have to import the file.
+fn push_extends_marks(
+    alloc: *mut AllocCap,
+    arena: *ast.AstArena,
+    unit_id: u32,
+    interner: *span.SymInterner,
+    out: *mut str.StrBuf,
+) -> !OutOfMemory {
+    let unit = arena.get_unit(unit_id) orelse { return; };
+    var owner = try str.StrBuf.init(alloc, 48_usize);
+    errdefer owner.destroy(alloc);
+    let decls = arena.decl_list_range(unit.decls);
+    var di: usize = 0_usize;
+    while di < decls.len {
+        if let d = arena.get_decl(decls[di]) {
+            if d.kind == .Impl {
+                try format_impl_target_module(alloc, arena, unit_id, d.payload, interner, &mut owner);
+                if owner.len() > 0_usize {
+                    try push_import_mark(alloc, out, "@extends ");
+                    try out.push_bytes_grow(alloc, owner.as_bytes());
+                }
+            }
+        }
+        di = di +% 1_usize;
+    }
+    owner.destroy(alloc);
+    return;
+}
+
+/// Dependencies between the files of a program: `user` sees the declarations of `source`.
+linear struct FileEdges {
+    user: col.DynBuf[u32];
+    source: col.DynBuf[u32];
+    file_of: col.HashMap[u32]; // by the symbol of the module name
+}
+
+impl FileEdges {
+    /// Edges of the import lists. The module of a type also counts as a user of the files that extend the type.
+    fn collect(alloc: *mut AllocCap, manifest: *emi.IncProgramManifest, interner: *mut span.SymInterner) -> FileEdges ! OutOfMemory {
+        var user = try col.DynBuf.[u32].init(alloc, 256_usize);
+        errdefer user.destroy(alloc);
+        var source = try col.DynBuf.[u32].init(alloc, 256_usize);
+        errdefer source.destroy(alloc);
+        var file_of = try col.HashMap.[u32].init(alloc, 256_usize);
+        errdefer file_of.destroy(alloc);
+        let n = manifest.files.len();
+        var fi: usize = 0_usize;
+        while fi < n {
+            let sym = try interner.intern(alloc, manifest.file_mod(fi));
+            try file_of.insert(alloc, sym.widen.[u64](), fi.trunc.[u32]());
+            fi = fi +% 1_usize;
+        }
+        fi = 0_usize;
+        while fi < n {
+            let list = manifest.file_imports(fi);
+            var start: usize = 0_usize;
+            while start < list.len {
+                var end = start;
+                while end < list.len && list[end] != b'\n' { end = end +% 1_usize; }
+                if start < end && end <= list.len {
+                    let entry = list[start..end];
+                    let mark = "@extends ".as_bytes();
+                    let extends = str.starts_with(entry, mark);
+                    let name = if extends && mark.len <= entry.len { entry[mark.len..entry.len] } else { entry };
+                    if let sym = interner.lookup(name) {
+                        if let other = file_of.get(sym.widen.[u64]()) {
+                            try user.push(alloc, if extends { other } else { fi.trunc.[u32]() });
+                            try source.push(alloc, if extends { fi.trunc.[u32]() } else { other });
+                        }
+                    }
+                }
+                start = end +% 1_usize;
+            }
+            fi = fi +% 1_usize;
+        }
+        return FileEdges.{ user: user, source: source, file_of: file_of };
+    }
+
+    fn destroy(self: FileEdges, alloc: *mut AllocCap) {
+        let FileEdges.{ user, source, file_of } = self;
+        user.destroy(alloc);
+        source.destroy(alloc);
+        file_of.destroy(alloc);
+    }
+
+    /// Add the names of the modules that `mod_sym` sees, with the files that extend its types.
+    fn push_sources(
+        self: *Self,
+        alloc: *mut AllocCap,
+        mod_sym: u32,
+        manifest: *emi.IncProgramManifest,
+        interner: *mut span.SymInterner,
+        out: *mut col.DynBuf[u32],
+    ) -> !OutOfMemory {
+        let file = self.file_of.get(mod_sym.widen.[u64]()) orelse { return; };
+        let users = self.user.as_slice();
+        let sources = self.source.as_slice();
+        var e: usize = 0_usize;
+        while e < users.len && e < sources.len {
+            if users[e] == file {
+                let sym = try interner.intern(alloc, manifest.file_mod(sources[e].widen.[usize]()));
+                try out.push(alloc, sym);
+            }
+            e = e +% 1_usize;
+        }
+        return;
+    }
+
+    /// Mark every file that can see a declaration of `file`, also through the files between them. A method
+    /// can be called on a field of a type whose module the caller does not import.
+    fn mark_users(self: *Self, file: usize, marks: *mut [u8]) {
+        var i: usize = 0_usize;
+        while i < marks.len {
+            marks[i] = if i == file { 1_u8 } else { 0_u8 };
+            i = i +% 1_usize;
+        }
+        let users = self.user.as_slice();
+        let sources = self.source.as_slice();
+        var grew = true;
+        while grew {
+            grew = false;
+            var e: usize = 0_usize;
+            while e < users.len && e < sources.len {
+                let u = users[e].widen.[usize]();
+                let s = sources[e].widen.[usize]();
+                if s < marks.len && u < marks.len && marks[s] != 0_u8 && marks[u] == 0_u8 {
+                    marks[u] = 1_u8;
+                    grew = true;
+                }
+                e = e +% 1_usize;
+            }
+        }
+        return;
+    }
+}
+
 fn file_embeds_shaders(manifest: *emi.IncProgramManifest, idx: usize) -> bool {
     return imports_nl_contains_mod(manifest.file_imports(idx), "@embeds_gpu".as_bytes());
 }
@@ -3668,6 +3852,7 @@ fn format_unit_imports_nl(
     if source_mentions_any_nl_sym(sm.file_text(unit.file), "embed_gpu_spirv\nembed_gpu_msl".as_bytes()) {
         try push_import_mark(alloc, out, "@embeds_gpu");
     }
+    try push_extends_marks(alloc, arena, unit_id, interner, out);
     one.destroy(alloc);
     return;
 }
@@ -5498,7 +5683,16 @@ fn try_incremental_emi_build(
 
         // BFS transitive reverse-import closure whenever any dirty file's interface changed.
         var rev_parse_err = false;
+        let edges = try FileEdges.collect(&mut env.alloc, &manifest, &mut interner);
+        errdefer edges.destroy(&mut env.alloc);
         if cutoff_ok && any_iface_changed {
+            var is_user = try col.DynBuf.[u8].init(&mut env.alloc, n_files);
+            errdefer is_user.destroy(&mut env.alloc);
+            var ui0: usize = 0_usize;
+            while ui0 < n_files {
+                try is_user.push(&mut env.alloc, 0_u8);
+                ui0 = ui0 +% 1_usize;
+            }
             var rqi: usize = 0_usize;
             while rqi < rev_q.len() && cutoff_ok && !rev_parse_err {
                 let rq_s = rev_q.as_slice();
@@ -5513,7 +5707,7 @@ fn try_incremental_emi_build(
                 let sym_lo = rqlo_s[rqi];
                 let sym_hi = rqhi_s[rqi];
                 rqi = rqi +% 1_usize;
-                let src_mod = manifest.file_mod(src_fidx);
+                edges.mark_users(src_fidx, is_user.as_mut_slice());
                 var src_has_shader = false;
                 let fdp_src = file_dirty_pos.as_slice();
                 if src_fidx < fdp_src.len {
@@ -5525,7 +5719,8 @@ fn try_incremental_emi_build(
                 }
                 var cand_fi: usize = 0_usize;
                 while cand_fi < n_files && cutoff_ok && !rev_parse_err {
-                    if imports_nl_contains_mod(manifest.file_imports(cand_fi), src_mod)
+                    let uses = is_user.as_slice();
+                    if (cand_fi != src_fidx && cand_fi < uses.len && uses[cand_fi] != 0_u8)
                         || (src_has_shader && file_embeds_shaders(&manifest, cand_fi))
                     {
                         let fdp_ro = file_dirty_pos.as_slice();
@@ -5642,6 +5837,7 @@ fn try_incremental_emi_build(
                     cand_fi = cand_fi +% 1_usize;
                 }
             }
+            is_user.destroy(&mut env.alloc);
         }
 
         // Interfaces do not show changes in the code that shaders of other modules contain.
@@ -5697,22 +5893,28 @@ fn try_incremental_emi_build(
                 }
                 let cur_uid = u_s[scan_i];
                 scan_i = scan_i +% 1_usize;
-                var imp_ranges = try col.DynBuf.[ast.IdRange].init(&mut env.alloc, 8_usize);
-                errdefer imp_ranges.destroy(&mut env.alloc);
+                var wanted = try col.DynBuf.[u32].init(&mut env.alloc, 16_usize);
+                errdefer wanted.destroy(&mut env.alloc);
                 if let u = arena.get_unit(cur_uid) {
                     let imps = arena.imports_range(u.imports);
                     var k: usize = 0_usize;
                     while k < imps.len {
-                        try imp_ranges.push(&mut env.alloc, imps[k].path);
+                        try format_ident_range_dotted(&mut env.alloc, &arena, imps[k].path, &interner, &mut mod_buf);
+                        let isym = try interner.intern(&mut env.alloc, mod_buf.as_bytes());
+                        try wanted.push(&mut env.alloc, isym);
                         k = k +% 1_usize;
                     }
+                    try format_ident_range_dotted(&mut env.alloc, &arena, u.module_path, &interner, &mut mod_buf);
+                    let own = try interner.intern(&mut env.alloc, mod_buf.as_bytes());
+                    try edges.push_sources(&mut env.alloc, own, &manifest, &mut interner, &mut wanted);
                 }
-                let irs = imp_ranges.as_slice();
+                let ws = wanted.as_slice();
                 var k: usize = 0_usize;
-                while k < irs.len {
-                    try format_ident_range_dotted(&mut env.alloc, &arena, irs[k], &interner, &mut mod_buf);
+                while k < ws.len {
+                    let isym = ws[k];
+                    mod_buf.clear();
+                    try mod_buf.push_bytes_grow(&mut env.alloc, interner.get(isym));
                     if mod_buf.len() > 0_usize {
-                        let isym = try interner.intern(&mut env.alloc, mod_buf.as_bytes());
                         if !loaded_mods.contains(isym.widen.[u64]()) {
                             try loaded_mods.insert(&mut env.alloc, isym.widen.[u64](), 1_u8);
                             var sfid: u32 = 0_u32;
@@ -5750,7 +5952,7 @@ fn try_incremental_emi_build(
                     }
                     k = k +% 1_usize;
                 }
-                imp_ranges.destroy(&mut env.alloc);
+                wanted.destroy(&mut env.alloc);
             }
             vpath.destroy(&mut env.alloc);
         }
@@ -5900,6 +6102,7 @@ fn try_incremental_emi_build(
         imp_buf.destroy(&mut env.alloc);
         stub_buf.destroy(&mut env.alloc);
         mod_buf.destroy(&mut env.alloc);
+        edges.destroy(&mut env.alloc);
         loaded_mods.destroy(&mut env.alloc);
     }
 

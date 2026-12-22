@@ -379,6 +379,60 @@ def test_incremental_contracts(eonc: str):
     print("[PASS] Contracts of cached functions in incremental builds")
 
 
+def test_incremental_methods(eonc: str):
+    """Callers of a method are checked again when it changes, even if they do not import its module.
+
+    `main` reaches `Point` only through a field of `Holder`. `area` and `scale` live outside the module of
+    the type, and no file imports that module.
+    """
+    base = {
+        "point": "module app.point;\npub struct Point { pub x: u32; }\n"
+                 "impl Point {\n    pub fn add(self: *Self, k: u32) -> u32 { return self.x +% k; }\n}\n",
+        "extra": "module app.extra;\nimport app.point.{ Point };\n"
+                 "impl Point {\n    pub fn area(self: *Self) -> u32 { return self.x *% 10_u32; }\n}\n",
+        "extra_alias": "module app.extra_alias;\nimport app.point as p;\n"
+                       "impl p.Point {\n    pub fn scale(self: *Self) -> u32 { return self.x *% 100_u32; }\n}\n",
+        "holder": "module app.holder;\nimport app.point.{ Point };\npub struct Holder { pub at: Point; }\n"
+                  "impl Holder {\n    pub fn new() -> Holder { return Holder.{ at: Point.{ x: 1_u32 } }; }\n}\n",
+        "main": "module app.main;\nimport app.holder;\npub fn main() -> i32 {\n    let h = holder.Holder.new();\n"
+                "    return (h.at.add(2_u32) +% h.at.area() +% h.at.scale()).bitcast.[i32]();\n}\n",
+    }
+    steps = [  # file, old text, new text, exit code or None for an error
+        ("main", "add(2_u32)", "add(3_u32)", 114),
+        ("extra", "10_u32", "20_u32", 124),
+        ("point", "x +% k", "x +% k +% 1_u32", 125),
+        ("point", "k: u32) -> u32 {", "k: u32, _j: u32) -> u32 {", None),
+        ("point", ", _j: u32", "", 125),
+        ("extra", "self: *Self", "self: *Self, _k: u32", None),
+        ("extra", ", _k: u32", "", 125),
+        ("extra_alias", "scale", "scaled", None),
+        ("extra_alias", "scaled", "scale", 125),
+        ("point", "pub x: u32;", "pub pad: u32; pub x: u32;", None),
+    ]
+    for flags in (["--dev"], ["--release"]):
+        with tempfile.TemporaryDirectory(prefix="eon_inc_methods_") as td:
+            td_p = Path(td)
+            text, exe = dict(base), td_p / "app"
+            paths = {name: td_p / f"{name}.eon" for name in text}
+            for name, path in paths.items():
+                path.write_text(text[name])
+            cmd = [eonc, "build", *flags, "--emi-cache", str(td_p / "cache"), *map(str, paths.values()), "-o", str(exe)]
+            r = run_cmd(cmd)
+            assert r.returncode == 0, f"Methods {flags}: the first build failed:\n{r.stdout}\n{r.stderr}"
+            assert run_cmd([str(exe)]).returncode == 113
+            for name, old, new, code in steps:
+                assert old in text[name]
+                text[name] = text[name].replace(old, new)
+                paths[name].write_text(text[name])
+                r = run_cmd(cmd)
+                step = f"Methods {flags}: {name}: {old!r} -> {new!r}"
+                assert (r.returncode == 0) == (code is not None), f"{step}:\n{r.stdout}\n{r.stderr}"
+                if code is not None:
+                    got = run_cmd([str(exe)]).returncode
+                    assert got == code, f"{step}: exit code {got}, expected {code}"
+    print("[PASS] Incremental methods: callers follow changed signatures and methods outside the module of the type")
+
+
 def test_incremental_shaders(eonc: str):
     """Shaders keep the helpers they call when the helpers come from the cache."""
     shaders = (
@@ -3278,6 +3332,7 @@ def main() -> int:
     test_emi_user_error_tags_stable(eonc)
     test_incremental_real_projects(eonc)
     test_incremental_contracts(eonc)
+    test_incremental_methods(eonc)
     test_incremental_shaders(eonc)
     test_real_native_stack_budget(eonc)
     test_inline_stack_limit(eonc)
