@@ -101,6 +101,8 @@ pub linear struct CtArena {
     pub fields: col.DynBuf[CtField];
     pub str_bytes: col.DynBuf[u8];
     pub const_vals: col.HashMap[u32];
+    /// The value that was just worked out needs a constant whose own value is not known yet.
+    pub waits: bool;
 }
 
 impl CtArena {
@@ -121,11 +123,12 @@ impl CtArena {
             fields: fields,
             str_bytes: str_bytes,
             const_vals: const_vals,
+            waits: false,
         };
     }
 
     pub fn destroy(self: CtArena, alloc: *mut AllocCap) {
-        let CtArena.{ vals, elems, fields, str_bytes, const_vals } = self;
+        let CtArena.{ vals, elems, fields, str_bytes, const_vals, waits: _ } = self;
         vals.destroy(alloc);
         elems.destroy(alloc);
         fields.destroy(alloc);
@@ -155,6 +158,7 @@ impl CtArena {
             fields: fields,
             str_bytes: str_bytes,
             const_vals: const_vals,
+            waits: false,
         };
     }
 
@@ -2445,6 +2449,11 @@ impl CtComp {
                 return r;
             }
         }
+        if let td = self.prog.get_def(def_id) {
+            if td.kind == .Const {
+                self.ct.waits = true;
+            }
+        }
         let vv = try self.ct.add_void(self.alloc);
         try self.emit_load_const(r, vv, sp);
         return r;
@@ -2622,6 +2631,24 @@ impl CtComp {
     }
 
     @recursive
+    fn push_lanes(self: *mut Self, arena: *ast.AstArena, list: ast.IdRange) -> ast.IdRange ! OutOfMemory {
+        let lanes = arena.field_inits_range(list);
+        var regs = try col.DynBuf.[u32].init(self.alloc, lanes.len +% 1_usize);
+        errdefer regs.destroy(self.alloc);
+        var i: usize = 0_usize;
+        while i < lanes.len {
+            let r = try self.compile_expr(arena, lanes[i].value, types.TY_NONE);
+            try regs.push(self.alloc, r);
+            i = i +% 1_usize;
+        }
+        let start = self.st.code.reg_args.len().trunc.[u32]();
+        let cnt = regs.len().trunc.[u32]();
+        try self.st.code.reg_args.push_slice(self.alloc, regs.as_slice());
+        regs.destroy(self.alloc);
+        return ast.range_new(start, cnt);
+    }
+
+    @recursive
     fn compile_struct_lit(
         self: *mut Self,
         arena: *ast.AstArena,
@@ -2632,9 +2659,15 @@ impl CtComp {
         if st_ty == types.TY_ERROR && e.kind == .NamedStructLit && e.a != ast.NONE_ID {
             st_ty = try self.try_resolve_struct_lit_ty(arena, e.a);
         }
-        let range = try self.push_struct_lit_fields(arena, e.list);
+        // `f32x4.{ a, b, c, d }` is the only literal whose values have no names: its lanes in order.
+        let is_vec = fields_have_no_names(arena, e.list);
+        let range = if is_vec {
+            try self.push_lanes(arena, e.list)
+        } else {
+            try self.push_struct_lit_fields(arena, e.list)
+        };
         let dst = self.alloc_reg();
-        var op = ct_op_zero(.StructInit, e.span);
+        var op = ct_op_zero(if is_vec { .ArrayInit } else { .StructInit }, e.span);
         op.dst = dst;
         op.ty = st_ty;
         op.range = range;
@@ -4111,6 +4144,29 @@ pub fn eval_const_decl(
     );
 }
 
+fn fields_have_no_names(arena: *ast.AstArena, list: ast.IdRange) -> bool {
+    let fis = arena.field_inits_range(list);
+    return fis.len > 0_usize && !ast.ident_is_some(fis[0_usize].name);
+}
+
+/// The number that stands for a variant in memory. Compile-time values of enums only know the name.
+pub fn enum_variant_val(env: *types.TypeEnv, ty: types.TyId, sym: u32) -> ?types.IntVal {
+    let tn = env.get(ty);
+    if tn.kind != .Enum {
+        return null;
+    }
+    let meta = env.get_enum(tn.primary) orelse { return null; };
+    let vs = env.enum_variants_range(meta.variants);
+    var i: usize = 0_usize;
+    while i < vs.len {
+        if vs[i].name == sym {
+            return vs[i].val;
+        }
+        i = i +% 1_usize;
+    }
+    return null;
+}
+
 fn expr_needs_vm(arena: *ast.AstArena, expr_id: u32) -> bool {
     let e = arena.get_expr(expr_id) orelse { return false; };
     let kind = e.kind;
@@ -4137,6 +4193,92 @@ fn expr_needs_vm(arena: *ast.AstArena, expr_id: u32) -> bool {
         || kind == .Loop;
 }
 
+fn wraps_a_value(env: *types.TypeEnv, ty: types.TyId) -> bool {
+    let kind = env.get(ty).kind;
+    return kind == .Optional || kind == .ErrorUnion || kind == .FnPtr;
+}
+
+/// Whether the backends can write the constant down. They would read anything else as zeros.
+fn const_has_bytes(alloc: *mut AllocCap, ct: *CtArena, def_id: u32, env: *types.TypeEnv) -> bool ! OutOfMemory {
+    let cm = env.get_const(def_id) orelse { return true; };
+    if cm.ty == types.TY_ERROR || env.x64_layout(cm.ty).size == 0_usize {
+        return true;
+    }
+    if cm.has_int_val {
+        return !wraps_a_value(env, cm.ty);
+    }
+    let val_id = ct.get_const_val(def_id) orelse { return false; };
+    let kind = ct.get_val(val_id).kind;
+    if kind == .Str || kind == .TypeVal {
+        return true;
+    }
+    var bytes = try col.DynBuf.[u8].init(alloc, 64_usize);
+    errdefer bytes.destroy(alloc);
+    let ok = try encode_ct_val_bytes(alloc, ct, val_id, cm.ty, env, &mut bytes);
+    bytes.destroy(alloc);
+    return ok;
+}
+
+/// Works out one constant. `false`: it uses a constant whose value is not known yet.
+fn eval_const_def(
+    alloc: *mut AllocCap,
+    ct: *mut CtArena,
+    def_id: u32,
+    gctx: *types.GenericCtx,
+    arena: *ast.AstArena,
+    prog: *mut resolve.ResolvedProgram,
+    env: *mut types.TypeEnv,
+    interner: *mut span.SymInterner,
+    diags: *mut diag.DiagBag,
+) -> bool ! OutOfMemory {
+    var def_mod: u32 = resolve.MODULE_NONE;
+    var val_expr: u32 = ast.NONE_ID;
+    if let td = prog.get_def(def_id) {
+        def_mod = td.module_id;
+        if let decl = arena.get_decl(td.decl_id) {
+            if decl.kind == .Const {
+                if let cd = arena.get_const_decl(decl.payload) {
+                    val_expr = cd.value;
+                }
+            }
+        }
+    }
+    let e = arena.get_expr(val_expr) orelse { return true; };
+    let cm = env.get_const(def_id) orelse { return true; };
+    let ty = cm.ty;
+    let known_errors = diags.count();
+    if !cm.has_int_val || expr_needs_vm(arena, val_expr) {
+        ct.waits = false;
+        let val_opt = try eval_const_decl(
+            alloc, ct, val_expr, ty, def_mod, gctx, arena, prog, env, interner, diags,
+        );
+        if ct.waits {
+            diags.truncate(known_errors);
+            return false;
+        }
+        if let cv_id = val_opt {
+            try ct.set_const_val(alloc, def_id, cv_id);
+            let cv = ct.get_val(cv_id);
+            let num = if cv.kind == .EnumSym { enum_variant_val(env, ty, cv.sym) } else { ct.as_i128(cv_id) };
+            if let iv = num {
+                if let cidx = env.index.const_by_def.get(def_id.widen.[u64]()) {
+                    if let cmut = env.decls.consts.get_mut(cidx.widen.[usize]()) {
+                        cmut.has_int_val = true;
+                        cmut.int_val = iv;
+                    }
+                }
+            }
+        }
+    }
+    if diags.count() == known_errors && !(try const_has_bytes(alloc, ct, def_id, env)) {
+        _ = try diags.emit_error(
+            alloc, diag.E0520, e.span,
+            "a constant cannot hold this value; return it from a function instead",
+        );
+    }
+    return true;
+}
+
 pub fn eval_all_consts(
     alloc: *mut AllocCap,
     ct: *mut CtArena,
@@ -4148,63 +4290,58 @@ pub fn eval_all_consts(
 ) -> !OutOfMemory {
     let gctx = try types.GenericCtx.init(alloc);
     errdefer gctx.destroy(alloc);
+    var todo = try col.DynBuf.[u32].init(alloc, 256_usize);
+    errdefer todo.destroy(alloc);
     let def_cnt = prog.def_count();
     var di: u32 = 0_u32;
     while di < def_cnt {
-        var is_const = false;
-        var def_mod: u32 = resolve.MODULE_NONE;
-        var decl_id: u32 = ast.NONE_ID;
         if let td = prog.get_def(di) {
             if td.kind == .Const {
-                is_const = true;
-                def_mod = td.module_id;
-                decl_id = td.decl_id;
-            }
-        }
-        if is_const {
-            var has_unit = false;
-            if let mi = prog.get_module(def_mod) {
-                has_unit = mi.unit_id != resolve.UNIT_NONE;
-            }
-            if has_unit {
-                var val_expr: u32 = ast.NONE_ID;
-                if let decl = arena.get_decl(decl_id) {
-                    if decl.kind == .Const {
-                        if let cd = arena.get_const_decl(decl.payload) {
-                            val_expr = cd.value;
-                        }
-                    }
-                }
-                if val_expr != ast.NONE_ID {
-                    var cm_found = false;
-                    var cm_ty = types.TY_ERROR;
-                    var cm_has_int = false;
-                    if let cm = env.get_const(di) {
-                        cm_found = true;
-                        cm_ty = cm.ty;
-                        cm_has_int = cm.has_int_val;
-                    }
-                    if cm_found && (!cm_has_int || expr_needs_vm(arena, val_expr)) {
-                        if let cv_id = try eval_const_decl(
-                            alloc, ct, val_expr, cm_ty, def_mod, &gctx,
-                            arena, prog, env, interner, diags,
-                        ) {
-                            try ct.set_const_val(alloc, di, cv_id);
-                            if let iv = ct.as_i128(cv_id) {
-                                if let cidx = env.index.const_by_def.get(di.widen.[u64]()) {
-                                    if let cmut = env.decls.consts.get_mut(cidx.widen.[usize]()) {
-                                        cmut.has_int_val = true;
-                                        cmut.int_val = iv;
-                                    }
-                                }
-                            }
-                        }
+                if let mi = prog.get_module(td.module_id) {
+                    if mi.unit_id != resolve.UNIT_NONE {
+                        try todo.push(alloc, di);
                     }
                 }
             }
         }
         di = di +% 1_u32;
     }
+    // A constant may use one that stands further down or in another module: go round while that helps.
+    let known_errors = diags.count();
+    var left = todo.len();
+    while left > 0_usize {
+        var kept: usize = 0_usize;
+        var i: usize = 0_usize;
+        while i < left {
+            var def_id = 0_u32;
+            if let d = todo.get(i) {
+                def_id = d.*;
+            }
+            if !(try eval_const_def(alloc, ct, def_id, &gctx, arena, prog, env, interner, diags)) {
+                if let d = todo.get_mut(kept) {
+                    d.* = def_id;
+                }
+                kept = kept +% 1_usize;
+            }
+            i = i +% 1_usize;
+        }
+        if kept == left {
+            break;
+        }
+        left = kept;
+    }
+    var stuck = resolve.DEF_NONE;
+    if left > 0_usize {
+        if let d = todo.get(0_usize) {
+            stuck = d.*;
+        }
+    }
+    if diags.count() == known_errors {
+        if let td = prog.get_def(stuck) {
+            _ = try diags.emit_error(alloc, diag.E0520, td.span, "the value of this constant depends on itself");
+        }
+    }
+    todo.destroy(alloc);
     gctx.destroy(alloc);
     return;
 }
@@ -4391,11 +4528,13 @@ pub fn encode_ct_val_bytes(
         return true;
     }
     let n = ct.get_val(val_id);
+    // These hold more than the value itself: a tag or an address that is known only later.
+    if wraps_a_value(env, ty) {
+        return false;
+    }
+    let tk = env.get(ty).kind;
     match n.kind {
-        .Void => {
-            try push_zero_bytes(alloc, out, sz);
-            return true;
-        }
+        .Void => { return false; }
         .Bool => {
             try out.push(alloc, if n.i_lo != 0_u64 { 1_u8 } else { 0_u8 });
             if sz > 1_usize {
@@ -4423,7 +4562,8 @@ pub fn encode_ct_val_bytes(
             return true;
         }
         .EnumSym => {
-            try encode_int_le_bytes(alloc, n.i_lo, n.i_hi, sz, out);
+            let v = enum_variant_val(env, ty, n.sym) orelse { return false; };
+            try encode_int_le_bytes(alloc, v.lo, v.hi.bitcast.[u64](), sz, out);
             return true;
         }
         .Float => {
@@ -4431,8 +4571,10 @@ pub fn encode_ct_val_bytes(
             return true;
         }
         .Array => {
-            let tn = env.get(ty);
-            let elem_ty = if tn.kind == .Array || tn.kind == .Vec { tn.primary } else { n.ty };
+            if tk != .Array && tk != .Vec {
+                return false;
+            }
+            let elem_ty = env.get(ty).primary;
             let esz_raw = env.x64_layout(elem_ty).size;
             let esz = if esz_raw < 1_usize { 1_usize } else { esz_raw };
             let base_off = out.len();

@@ -478,6 +478,92 @@ def test_incremental_methods(eonc: str):
     print("[PASS] Incremental methods: callers follow changed signatures and methods outside the module of the type")
 
 
+def test_constants(eonc: str):
+    """Constants keep their value in every form, and a value that has no bytes is an error instead of zeros."""
+    theme = (
+        "module app.theme;\n"
+        "pub enum Kind { A, B, C, }\n"
+        "pub struct Look { pub colour: f32x4; pub kind: Kind; pub width: f32; }\n"
+        "pub const PAIR: [2]u32 = [7_u32, 42_u32];\n"
+        "pub const LOOKS: [2]Look = [\n"
+        "    Look.{ colour: f32x4.{ 1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32 }, kind: .B, width: 5.0_f32 },\n"
+        "    Look.{ colour: RED, kind: .C, width: 6.0_f32 },\n"
+        "];\n"
+        "pub const RED: f32x4 = f32x4.{ 9.0_f32, 8.0_f32, 7.0_f32, 6.0_f32 };\n"
+        "pub const BYTES: u8x16 = u8x16.{ 1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8,\n"
+        "    9_u8, 10_u8, 11_u8, 12_u8, 13_u8, 14_u8, 15_u8, 16_u8 };\n"
+    )
+    main = (
+        "module app.main;\n"
+        "import app.theme;\n"
+        "const FIRST: [2]u32 = theme.PAIR;\n"
+        "const LATER: [2]u32 = LAST;\n"
+        "const LAST: [2]u32 = [3_u32, 4_u32];\n"
+        "const KIND: theme.Kind = .C;\n"
+        "const KINDS: [3]theme.Kind = [.C, .B, .A];\n"
+        "const LANES: [2]f32x4 = [f32x4.{ 1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32 }; 2];\n"
+        "fn number(kind: theme.Kind) -> u32 @noalloc {\n"
+        "    match kind {\n"
+        "        .A => { return 1_u32; }\n"
+        "        .B => { return 2_u32; }\n"
+        "        .C => { return 3_u32; }\n"
+        "    }\n"
+        "}\n"
+        "fn sum(look: *theme.Look) -> f32 @noalloc {\n"
+        "    return look.colour.x + look.colour.w + look.width;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    if FIRST[1_usize] != 42_u32 || LATER[1_usize] != 4_u32 { return 1_i32; }\n"
+        "    if number(KIND) != 3_u32 || number(KINDS[1_usize]) != 2_u32 { return 2_i32; }\n"
+        "    let lanes = LANES;\n"
+        "    if lanes[1_usize].z != 3.0_f32 { return 3_i32; }\n"
+        "    if sum(&theme.LOOKS[0_usize]) != 10.0_f32 || sum(&theme.LOOKS[1_usize]) != 21.0_f32 { return 4_i32; }\n"
+        "    if number(theme.LOOKS[1_usize].kind) != 3_u32 { return 5_i32; }\n"
+        "    var total = 0_u32;\n"
+        "    for i in 0_usize..2_usize { total = total +% theme.PAIR[i]; }\n"
+        "    if total != 49_u32 || theme.PAIR[1_usize..2_usize][0_usize] != 42_u32 { return 8_i32; }\n"
+        "    let bytes = theme.BYTES;\n"
+        "    if bytes.y != 2_u8 { return 6_i32; }\n"
+        "    let kind: theme.Kind = comptime { let k: theme.Kind = .B; k };\n"
+        "    if number(kind) != 2_u32 { return 7_i32; }\n"
+        "    return 0_i32;\n"
+        "}\n"
+    )
+    build = 'module app.build;\npub fn build(b: *mut BuildCap) { b.set_out_dir("out"); b.add_exe("app", "src"); }\n'
+    refused = {
+        "optional": ("const X: ?u32 = 42_u32;\n", "(X orelse 1_u32).trunc.[i32]()", "a constant cannot hold this value"),
+        "function": (
+            "fn same(x: i32) -> i32 { return x; }\nconst X: fn(i32) -> i32 = same;\n", "X(1_i32)",
+            "a constant cannot hold this value",
+        ),
+        "itself": (
+            "const X: [2]i32 = Y;\nconst Y: [2]i32 = X;\n", "X[0_usize]", "the value of this constant depends on itself",
+        ),
+    }
+    with tempfile.TemporaryDirectory(prefix="eon-constants-") as td:
+        root = Path(td)
+        (root / "src").mkdir()
+        (root / "build.eon").write_text(build)
+        (root / "src/theme.eon").write_text(theme)
+        # The second round takes the unchanged module from the cache.
+        for extra in ("", "\nfn unused_before() -> i32 { return 0_i32; }\npub fn more() -> i32 { return unused_before(); }\n"):
+            (root / "src/main.eon").write_text(main + extra)
+            for mode in ("--dev", "--release"):
+                exe = root / f"app{mode}"
+                result = run_cmd([eonc, "build", mode, str(root), "-o", str(exe)])
+                assert result.returncode == 0, (mode, result.stdout, result.stderr)
+                result = run_cmd([str(exe)])
+                assert result.returncode == 0, (mode, "wrong constant", result.returncode)
+        result = run_cmd([eonc, "run", "--interp", "src"], cwd=root)
+        assert result.returncode == 0, ("--interp", result.returncode, result.stdout, result.stderr)
+        for name, (decls, value, message) in refused.items():
+            case = root / f"{name}.eon"
+            case.write_text(f"module app.{name};\n{decls}pub fn main() -> i32 {{ return {value}; }}\n")
+            result = run_cmd([eonc, "check", str(case)])
+            assert result.returncode != 0 and message in result.stdout + result.stderr, (name, result.stdout, result.stderr)
+    print("[PASS] Constants with vectors, enums and values of other modules")
+
+
 def test_incremental_shaders(eonc: str):
     """Shaders keep the helpers they call when the helpers come from the cache."""
     shaders = (
@@ -3379,6 +3465,7 @@ def main() -> int:
     test_long_analysis(eonc)
     test_incremental_contracts(eonc)
     test_incremental_methods(eonc)
+    test_constants(eonc)
     test_incremental_shaders(eonc)
     test_real_native_stack_budget(eonc)
     test_inline_stack_limit(eonc)

@@ -4218,6 +4218,44 @@ impl CfgBuilder {
         return try self.extend_place(bp, cfg_ir.proj_field(field.sym, 0_u32, expr_ty), expr_ty, sp);
     }
 
+    /// The constant that `module.NAME` means, if the name in front is a module.
+    fn module_const(self: *Self, base_id: u32, sym: u32) -> ?resolve.ScopeEntry {
+        let base = self.arena.get_expr(base_id) orelse { return null; };
+        if base.kind != .Ident {
+            return null;
+        }
+        if let _ = self.lookup_local(base.a) {
+            return null;
+        }
+        let owner = self.prog.lookup_in_module(self.module_id, base.a) orelse { return null; };
+        if owner.kind != .Module {
+            return null;
+        }
+        let target = self.prog.lookup_in_module(owner.target_id, sym) orelse { return null; };
+        if target.kind != .Def {
+            return null;
+        }
+        if let _ = self.env.get_const(target.target_id) {
+            return target;
+        }
+        return null;
+    }
+
+    /// Constants have no address: whoever needs a place gets a copy.
+    fn const_place(
+        self: *mut Self,
+        target: resolve.ScopeEntry,
+        expr_ty: types.TyId,
+        sp: span.Span,
+    ) -> u32 ! OutOfMemory {
+        let cop = try self.lower_scope_target_const(target, expr_ty);
+        let cty = self.operand_ty(cop);
+        let use_ty = if cty != types.TY_ERROR { cty } else { expr_ty };
+        let place = try self.new_temp_place(use_ty, sp);
+        try self.emit_assign(sp, place, cfg_ir.rvalue_use(cop));
+        return place;
+    }
+
     @recursive
     fn lower_place(self: *mut Self, expr_id: u32) -> u32 ! OutOfMemory {
         var has_e = false;
@@ -4247,12 +4285,7 @@ impl CfgBuilder {
                     return try self.make_captured_place(cap, e_span);
                 }
                 if let target = self.prog.lookup_in_module(self.module_id, e_a) {
-                    let cop = try self.lower_scope_target_const(target, expr_ty);
-                    let cty = self.operand_ty(cop);
-                    let use_ty = if cty != types.TY_ERROR { cty } else { expr_ty };
-                    let place = try self.new_temp_place(use_ty, e_span);
-                    try self.emit_assign(e_span, place, cfg_ir.rvalue_use(cop));
-                    return place;
+                    return try self.const_place(target, expr_ty, e_span);
                 }
                 return try self.new_temp_place(expr_ty, e_span);
             }
@@ -4279,7 +4312,12 @@ impl CfgBuilder {
                 };
                 return try self.extend_place(bp, cfg_ir.proj_deref(), deref_ty, e_span);
             }
-            .Field => { return try self.lower_place_field(e_a, e_ident, expr_ty, e_span); }
+            .Field => {
+                if let target = self.module_const(e_a, e_ident.sym) {
+                    return try self.const_place(target, expr_ty, e_span);
+                }
+                return try self.lower_place_field(e_a, e_ident, expr_ty, e_span);
+            }
             .Index => {
                 let bp = try self.lower_place(e_a);
                 let idx_ty = try self.expr_ty(e_b, types.TY_USIZE);
@@ -4654,22 +4692,25 @@ impl CfgBuilder {
             }
             .Str => { return try self.cfg.add_const_str_op(self.alloc, self.ct.str_slice(val_id)); }
             .EnumSym => {
-                let tv = types.IntVal.{ lo: cv.i_lo, hi: cv.i_hi.bitcast.[i64]() };
+                let tv = self.enum_variant_discriminant(ty, cv.sym);
                 return try self.cfg.add_const_op(self.alloc, cfg_ir.const_enum_tag(ty, cv.sym, tv));
             }
             .Array => {
+                let vn = self.env.get(ty);
+                let elem = if vn.kind == .Vec { vn.primary } else { cv.ty };
+                let kind = if vn.kind == .Vec { cfg_ir.agg_vec(elem, vn.u8_val) } else { cfg_ir.agg_array(elem) };
                 let n_elems = cv.range.len.widen.[usize]();
                 var ops = try col.DynBuf.[cfg_ir.CfgOperand].init(self.alloc, n_elems +% 1_usize);
                 errdefer ops.destroy(self.alloc);
                 var i: usize = 0_usize;
                 while i < n_elems {
                     if let eid = ct_elem_at(self.ct, cv.range, i) {
-                        try ops.push(self.alloc, try self.lower_ct_val(eid, cv.ty, sp));
+                        try ops.push(self.alloc, try self.lower_ct_val(eid, elem, sp));
                     }
                     i = i +% 1_usize;
                 }
                 let dst = try self.new_temp_place(ty, sp);
-                let agg_id = try self.cfg.add_aggregate_kind(self.alloc, cfg_ir.agg_array(cv.ty));
+                let agg_id = try self.cfg.add_aggregate_kind(self.alloc, kind);
                 let er = try self.cfg.add_operands(self.alloc, ops.as_slice());
                 try self.emit_assign(sp, dst, cfg_ir.rvalue_aggregate(agg_id, er));
                 ops.destroy(self.alloc);

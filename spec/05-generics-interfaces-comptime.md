@@ -140,6 +140,7 @@ const CRC32_TABLE: [256]u32 = comptime {
   1. **Complete purity and hermeticity:** `comptime` code has **no access** to the filesystem, network, clock, environment variables, or random numbers (except in `build.eon` with an explicit `BuildCap`). Builds are 100% reproducible!
   2. **Step limit (Fuel Limit):** by default, a `comptime` block is capped by a budget (e.g., `10_000_000` VM instructions; explicitly extensible via `@comptime_budget(...)`). An infinite loop in `comptime` never hangs the compiler — it immediately reports error `E0520`.
   3. **All Zero-Mercy checks apply inside `comptime` as well:** overflow or out-of-bounds array indexing inside `comptime` is an immediate compile error.
+  4. **No silent zeros:** a module constant either keeps its exact value or is error `E0520`. Constants may hold numbers, `bool`, strings, enums, vectors, arrays and structs of these, and may use constants that stand further down or in other modules. Optionals, error unions and function pointers cannot be constants.
 
 ---
 
