@@ -317,6 +317,51 @@ def test_emi_user_error_tags_stable(eonc: str):
     print("[PASS] Error tags stay the same across incremental builds")
 
 
+def test_long_analysis(eonc: str):
+    """The verifier only uses facts from an analysis that has settled.
+
+    Facts about single bits grow by one bit in each pass, so these loops need many passes. An analysis that was cut
+    off after 32 passes believed that the high bits stay zero, and the index was accepted without a check.
+    """
+    def program(registers: int, index: str) -> str:
+        names = [f"r{i}" for i in range(registers)]
+        steps = "".join(
+            f"        {name} = ({name} << 1_u32) | {'1_u64' if i == 0 else f'(r{i - 1} >> 63_u32)'};\n"
+            for i, name in reversed(list(enumerate(names)))
+        )
+        return (
+            "module main;\n"
+            "fn read(table: *[4]u64, n: u32) -> u64 {\n"
+            + "".join(f"    var {name}: u64 = 0_u64;\n" for name in names)
+            + "    var i: u32 = 0_u32;\n"
+            "    while i < n {\n" + steps + "        i = i +% 1_u32;\n    }\n"
+            f"    let at = ({names[-1]} >> 40_u32).widen.[usize]();\n"
+            f"{index}"
+            "}\n"
+            "pub fn main() -> i32 {\n"
+            "    let table: [4]u64 = [1_u64, 2_u64, 3_u64, 4_u64];\n"
+            "    return (read(&table, 41_u32) *% 10_u64 +% read(&table, 44_u32)).trunc.[u32]().bitcast.[i32]();\n"
+            "}\n"
+        )
+
+    unchecked = "    return table[at];\n"
+    checked = "    if at < 4_usize { return table[at]; }\n    return 7_u64;\n"
+    with tempfile.TemporaryDirectory() as td:
+        src, out = Path(td) / "main.eon", Path(td) / "prog"
+
+        def build(text: str):
+            src.write_text(text)
+            return subprocess.run([eonc, "build", "--release", str(src), "-o", str(out)], capture_output=True, text=True)
+
+        for registers in (1, 3, 20):
+            r = build(program(registers, unchecked))
+            assert r.returncode != 0 and "E0107" in r.stdout + r.stderr, (registers, r.stdout + r.stderr)
+        r = build(program(1, checked))
+        assert r.returncode == 0, r.stdout + r.stderr
+        r = subprocess.run([str(out)])
+        assert r.returncode == 27, r.returncode
+
+
 def test_incremental_contracts(eonc: str):
     """Calls into cached functions are checked against their `where` and `ensures` clauses."""
     dep = (
@@ -3331,6 +3376,7 @@ def main() -> int:
     test_emi_invalidation(eonc)
     test_emi_user_error_tags_stable(eonc)
     test_incremental_real_projects(eonc)
+    test_long_analysis(eonc)
     test_incremental_contracts(eonc)
     test_incremental_methods(eonc)
     test_incremental_shaders(eonc)

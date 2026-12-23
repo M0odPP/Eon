@@ -50,6 +50,7 @@ Unlike SMT solvers (Z3), which can stall exponentially on a single function:
       ...
   }
   ```
+* **Only settled facts count:** passes over the function repeat until no block changes. Facts about single bits can need one pass for each bit. A function that is still changing after 1024 passes is checked without flow facts, so its checks have to follow from the types alone.
 * **Stability and Determinism:** if code compiles today, it is guaranteed to compile tomorrow on any machine **at the same analysis level `@analysis(N)`** (§2.4); heuristics and timeouts (as in Z3) are **strictly forbidden**.
 
 ### 2.3. Fact Inference Rules (Path-Sensitive Facts)
