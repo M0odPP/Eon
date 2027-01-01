@@ -17,12 +17,6 @@
 
 Eon is a statically typed language for programs that need control over memory and latency: engines, user interfaces, command-line tools, kernels. The compiler is written in Eon and builds itself. It produces native executables for Linux, Windows, macOS, Android, iOS and bare metal without LLVM, a C compiler or an external linker.
 
-<p align="center">
-  <img src="assets/screenshots/eon_calc.png" width="640" alt="EonCalc in scientific mode with its calculation history">
-  <br>
-  <sub>EonCalc, a calculator written in Eon. Layout, text and rendering come from the libraries in <a href="libs">libs/</a>.</sub>
-</p>
-
 > [!WARNING]
 > Eon is experimental. The language still changes, and the checker has [known gaps](#known-limitations). Do not use it in production yet.
 
@@ -127,7 +121,7 @@ Release builds for x86_64 use AVX2. For programs that have to run on processors 
 Cross-compiling needs no extra tools:
 
 ```bash
-eon build --release --target=x86_64-windows apps/eon_calc -o eon_calc.exe
+eon build --release --target=x86_64-windows hello.eon -o hello.exe
 ```
 
 | | x86_64 | AArch64 | RISC-V 64 |
@@ -153,7 +147,6 @@ The compiler builds its own 223,000 lines of Eon in release mode in about 16 sec
 | [`compiler/`](compiler) | The frozen bootstrap compiler, written in Rust |
 | [`core/`](core), [`std/`](std) | The library for code without an operating system, and the standard library |
 | [`libs/`](libs) | Windowing, GPU rendering, text, UI, audio, images, SVG, JSON, archives, D-Bus, desktop integration |
-| [`apps/eon_calc/`](apps/eon_calc) | A desktop calculator built on those libraries |
 | [`kernel/`](kernel) | A small kernel for x86_64 that boots in QEMU |
 | [`utils/`](utils) | `wc`, `grep` and an HTTP server that do not use libc |
 | [`examples/`](examples), [`bench/`](bench), [`tests/`](tests) | Example programs, benchmarks and test suites |

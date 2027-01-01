@@ -9,7 +9,7 @@ Eon is experimental. The next goal is version 1.0, the first one with a stable l
 - It generates code for x86_64, AArch64 and RISC-V 64 and links executables for Linux, Windows, macOS, iOS, Android and bare metal. The [README](README.md#targets) shows how well each target is tested.
 - Functions marked `@gpu` are compiled to SPIR-V and Metal.
 - Builds are incremental, packages record their dependencies in `eon.lock`, and the formatter and the language server are part of the compiler.
-- There are libraries for windows, drawing, text, user interfaces, audio and common file formats, and [a calculator](apps/eon_calc) that uses them.
+- There are libraries for windows, drawing, text, user interfaces, audio and common file formats.
 - [A small kernel](kernel) boots in QEMU with two processors, and [a few command-line tools](utils) run without libc.
 
 ## Before 1.0

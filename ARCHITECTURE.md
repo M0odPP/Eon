@@ -86,8 +86,7 @@ Code that dereferences raw pointers, uses inline assembly or calls C functions i
 
 ```mermaid
 flowchart TD
-    calc["apps/eon_calc"] --> ui["eon_ui: elements, layout, input"]
-    ui --> text["eon_text: fonts and text layout"]
+    ui["eon_ui: elements, layout, input"] --> text["eon_text: fonts and text layout"]
     ui --> gpu["eon_gpu: drawing"]
     ui --> win["eon_win: windows and events"]
     text --> gpu
