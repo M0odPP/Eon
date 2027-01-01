@@ -235,7 +235,7 @@ def bench_http_server(name: str, cmd, port: int, loadgen: Path, conns: int, reqs
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eonc", default=str(ROOT / "selfhost/out/eonc2_rel"))
-    ap.add_argument("--save", default=str(ROOT / "utils/results/utils.json"))
+    ap.add_argument("--save", default=str(OUT_DIR / "utils.json"))
     args = ap.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
