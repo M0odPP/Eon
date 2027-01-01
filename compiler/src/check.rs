@@ -3230,7 +3230,7 @@ impl<'a> FnChecker<'a> {
             }
             Ty::Vec { elem, len } => {
                 // SIMD swizzle like `.x`..`.w`, `.xy`, `.zw`, `.yxwz`, `.r`..`.a`, `.rgba`
-                let is_xyzw = fname.chars().all(|c| matches!(c, 'x' | 'y' | 'z' | 'w'));
+                let is_xyzw = fname.chars().all(|c| matches!(c, 'w'..='z'));
                 let is_rgba = fname.chars().all(|c| matches!(c, 'r' | 'g' | 'b' | 'a'));
                 if !fname.is_empty() && (is_xyzw || is_rgba) {
                     let all_in_bounds = fname.chars().all(|c| {
